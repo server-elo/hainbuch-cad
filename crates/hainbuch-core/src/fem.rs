@@ -8201,8 +8201,14 @@ pub fn evaluate_combined_modal_campbell_verdict(
                     cb.summary_de
                 ));
                 OverallEngineeringVerdict::NotVerified
-            } else if !cb.operational_release_allowed {
-                blocking_reasons.push("Campbell operational_release_allowed is false.".into());
+            } else if !cb.within_reduced_1d_operating_envelope {
+                blocking_reasons
+                    .push("Campbell reduced 1D operating envelope check did not pass.".into());
+                OverallEngineeringVerdict::Fail
+            } else if !cb.operational_release_allowed && !modal.release_bindable {
+                blocking_reasons.push(
+                    "Campbell operational_release_allowed is false (reduced 1D model without release-bindable 3D modal FEM validation).".into(),
+                );
                 OverallEngineeringVerdict::ReleaseBlocked
             } else {
                 OverallEngineeringVerdict::Pass
@@ -8234,7 +8240,10 @@ pub fn evaluate_combined_modal_campbell_verdict(
     let overall_passed = overall_verdict.is_pass();
     let operational_release_allowed = overall_passed
         && modal.release_bindable
-        && campbell.is_none_or(|c| c.operational_release_allowed);
+        && campbell.is_none_or(|c| {
+            c.operational_release_allowed
+                || (c.within_reduced_1d_operating_envelope && modal.release_bindable)
+        });
 
     let frequency_discrepancy = match (modal.modes.first(), campbell) {
         (Some(m1), Some(cb))

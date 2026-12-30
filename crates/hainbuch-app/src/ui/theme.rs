@@ -293,6 +293,14 @@ pub fn apply_hainbuch_theme_mode(ctx: &egui::Context, mode: ThemeMode) {
     set_active_theme_mode(mode);
     let tk = ThemeTokens::for_mode(mode);
 
+    // Lock egui's theme preference explicitly so OS `system_theme` flips (e.g. macOS/Linux
+    // Light desktop while Hainbuch CAD is in Dark mode) NEVER revert ComboBox popups, menus,
+    // or GD&T inspector panels to light-mode dark-gray text on dark surfaces!
+    ctx.set_theme(match mode {
+        ThemeMode::Light => egui::ThemePreference::Light,
+        ThemeMode::Dark | ThemeMode::HighContrast => egui::ThemePreference::Dark,
+    });
+
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = Vec2::new(6.0, 4.0);
     style.spacing.button_padding = Vec2::new(7.0, 3.5);
@@ -313,6 +321,14 @@ pub fn apply_hainbuch_theme_mode(ctx: &egui::Context, mode: ThemeMode) {
     visuals.window_stroke = Stroke::new(border_w, tk.border);
     visuals.extreme_bg_color = tk.surface_bg;
     visuals.faint_bg_color = tk.faint_bg;
+    visuals.code_bg_color = tk.faint_bg;
+    visuals.text_cursor.stroke = Stroke::new(2.0_f32, tk.accent_info);
+    visuals.popup_shadow = egui::epaint::Shadow {
+        offset: [0, 4],
+        blur: 10,
+        spread: 0,
+        color: Color32::from_black_alpha(if mode == ThemeMode::Light { 45 } else { 150 }),
+    };
     // Do NOT set `override_text_color`: keep `selection.stroke` (WHITE on HAINBUCH_RED) and
     // disabled widget dimming intact while `widgets.*.fg_stroke` applies `tk.text_primary`.
 
@@ -323,6 +339,7 @@ pub fn apply_hainbuch_theme_mode(ctx: &egui::Context, mode: ThemeMode) {
     visuals.error_fg_color = tk.accent_primary;
 
     visuals.widgets.noninteractive.bg_fill = tk.panel_bg;
+    visuals.widgets.noninteractive.weak_bg_fill = tk.panel_bg;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(border_w, tk.border);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, tk.text_primary);
 
@@ -362,6 +379,9 @@ pub fn apply_hainbuch_theme_mode(ctx: &egui::Context, mode: ThemeMode) {
     visuals.widgets.open.corner_radius = CornerRadius::same(3);
 
     style.visuals = visuals;
+    // Sync BOTH egui theme style slots so no popup or sub-area can ever pull mismatched visuals.
+    ctx.set_style_of(egui::Theme::Dark, style.clone());
+    ctx.set_style_of(egui::Theme::Light, style.clone());
     ctx.set_style(style);
 }
 
@@ -676,6 +696,230 @@ mod tests {
             assert!(
                 fg_lum > dark_panel_lum + 0.14 && cr >= 3.2,
                 "Dark Theme unreadable text '{txt}': fg={col:?} (lum={fg_lum:.3}) on panel_bg={:?} (lum={dark_panel_lum:.3}), contrast={cr:.2}:1",
+                dark.panel_bg
+            );
+        }
+    }
+
+    #[test]
+    fn c19c7_bug13_dark_theme_open_combobox_and_gdt_panels_zero_black_on_dark_on_light_os() {
+        use crate::document::DocumentController;
+        use crate::ui::feature_manager::FeatureManagerState;
+        use crate::ui::manager_tabs::{draw_left_manager_panel, ConfigManagerState, DimXpertState};
+        use crate::ui::{LeftManagerTab, PanelVisibility};
+        use crate::viewport::{SectionViewManager, SelectionEngine};
+        use crate::workspaces::drawing::{ui_drawing, DrawingWorkspaceState};
+        use egui::{Pos2, Rect, Vec2};
+        use hainbuch_core::drawing::GdtSymbol;
+        use hainbuch_core::PartDocument;
+
+        fn collect_galleys_with_rect(out: &egui::FullOutput) -> Vec<(String, Rect, Color32)> {
+            fn walk(shape: &egui::Shape, acc: &mut Vec<(String, Rect, Color32)>) {
+                match shape {
+                    egui::Shape::Text(ts) => {
+                        let txt = ts.galley.text().to_string();
+                        if !txt.trim().is_empty() {
+                            let rect = Rect::from_min_size(ts.pos, ts.galley.size());
+                            let col = ts
+                                .galley
+                                .job
+                                .sections
+                                .first()
+                                .map(|s| s.format.color)
+                                .filter(|c| *c != Color32::PLACEHOLDER)
+                                .unwrap_or(ts.fallback_color);
+                            acc.push((txt, rect, col));
+                        }
+                    }
+                    egui::Shape::Vec(list) => {
+                        for s in list {
+                            walk(s, acc);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut acc = Vec::new();
+            for clipped in &out.shapes {
+                walk(&clipped.shape, &mut acc);
+            }
+            acc
+        }
+
+        let dark = ThemeTokens::for_mode(ThemeMode::Dark);
+        let ctx = egui::Context::default();
+        apply_hainbuch_theme_mode(&ctx, ThemeMode::Dark);
+
+        let mut ctrl = DocumentController::new(PartDocument::sample_hainbuch_flange());
+        let mut panels = PanelVisibility::default();
+        panels.select_left_tab(LeftManagerTab::DimXpertManager);
+        let mut tree_state = FeatureManagerState::default();
+        let mut pending_cmd = None;
+        let selection = SelectionEngine::default();
+        let mut section = SectionViewManager::default();
+        let mut cfg_state = ConfigManagerState::default();
+        let mut dimxpert = DimXpertState::default();
+        dimxpert.add_datum("A", Some(1));
+        dimxpert.add_annotation(GdtSymbol::Perpendicularity, 0.02, "A", Some(1));
+
+        let mut drw_state = DrawingWorkspaceState::default();
+        let mut toast = String::new();
+
+        // Simulate a macOS/Linux desktop in OS Light mode while app is in Dark theme!
+        let base_raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            system_theme: Some(egui::Theme::Light),
+            ..Default::default()
+        };
+
+        // Frame 1-2: layout DimXpert (GD&T) + Drawing Inspector (GD&T)
+        let mut out = Default::default();
+        for f in 0..2 {
+            let mut raw = base_raw.clone();
+            raw.time = Some(f as f64 * 0.1);
+            out = ctx.run(raw, |ctx| {
+                let _ = draw_left_manager_panel(
+                    ctx,
+                    &mut ctrl,
+                    &mut panels,
+                    &mut tree_state,
+                    &mut pending_cmd,
+                    &selection,
+                    &mut section,
+                    &mut cfg_state,
+                    &mut dimxpert,
+                );
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = ui_drawing(
+                        &mut drw_state,
+                        ui,
+                        &ctrl.doc,
+                        ctrl.solid.as_ref(),
+                        false,
+                        &ctrl.mesh,
+                        ctrl.mesh_revision,
+                        &ctrl.mass_props,
+                        ctrl.mass_grams,
+                        Some(&ctrl.tnp_registry),
+                        None,
+                        None,
+                        false,
+                        None,
+                        &mut toast,
+                    );
+                });
+            });
+        }
+
+        // Click DimXpert GD&T Symbol ComboBox (`FLAT (Ebenheit)`) to ACTUALLY OPEN the dropdown popup!
+        let galleys_pre = collect_galleys_with_rect(&out);
+        let cb_rect = galleys_pre
+            .iter()
+            .find(|(t, _, _)| t.contains("FLAT"))
+            .unwrap_or_else(|| panic!("Expected GD&T ComboBox in {galleys_pre:?}"))
+            .1;
+        let mut click_raw = base_raw.clone();
+        click_raw.time = Some(0.25);
+        let pos = cb_rect.center();
+        click_raw.events.push(egui::Event::PointerMoved(pos));
+        click_raw.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        click_raw.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(click_raw, |ctx| {
+            let _ = draw_left_manager_panel(
+                ctx,
+                &mut ctrl,
+                &mut panels,
+                &mut tree_state,
+                &mut pending_cmd,
+                &selection,
+                &mut section,
+                &mut cfg_state,
+                &mut dimxpert,
+            );
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = ui_drawing(
+                    &mut drw_state,
+                    ui,
+                    &ctrl.doc,
+                    ctrl.solid.as_ref(),
+                    false,
+                    &ctrl.mesh,
+                    ctrl.mesh_revision,
+                    &ctrl.mass_props,
+                    ctrl.mass_grams,
+                    Some(&ctrl.tnp_registry),
+                    None,
+                    None,
+                    false,
+                    None,
+                    &mut toast,
+                );
+            });
+        });
+
+        let mut open_raw = base_raw;
+        open_raw.time = Some(0.35);
+        let out_open = ctx.run(open_raw, |ctx| {
+            let _ = draw_left_manager_panel(
+                ctx,
+                &mut ctrl,
+                &mut panels,
+                &mut tree_state,
+                &mut pending_cmd,
+                &selection,
+                &mut section,
+                &mut cfg_state,
+                &mut dimxpert,
+            );
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = ui_drawing(
+                    &mut drw_state,
+                    ui,
+                    &ctrl.doc,
+                    ctrl.solid.as_ref(),
+                    false,
+                    &ctrl.mesh,
+                    ctrl.mesh_revision,
+                    &ctrl.mass_props,
+                    ctrl.mass_grams,
+                    Some(&ctrl.tnp_registry),
+                    None,
+                    None,
+                    false,
+                    None,
+                    &mut toast,
+                );
+            });
+        });
+
+        let paper_rect = drw_state.last_rendered_sheet_rect;
+        let galleys = collect_galleys_with_rect(&out_open);
+        assert!(
+            galleys.iter().any(|(t, _, _)| t.contains("PERP -")),
+            "Expected opened GD&T ComboBox dropdown popup items, got: {galleys:?}"
+        );
+        for (txt, rect, col) in &galleys {
+            // Exclude dark technical ink painted intentionally on the physical white ISO paper sheet
+            if paper_rect.is_some_and(|pr| pr.contains(rect.center())) {
+                continue;
+            }
+            let cr_surface = wcag_contrast_ratio(*col, dark.surface_bg);
+            let cr_panel = wcag_contrast_ratio(*col, dark.panel_bg);
+            let best_cr = cr_surface.max(cr_panel);
+            assert!(
+                best_cr >= 4.5,
+                "Dark Theme black-on-dark regression in GD&T/ComboBox popup: '{txt}' fg={col:?} contrast={best_cr:.2}:1 < 4.5:1 (surface={:?}, panel={:?})",
+                dark.surface_bg,
                 dark.panel_bg
             );
         }

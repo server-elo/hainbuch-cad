@@ -1169,6 +1169,7 @@ fn validate_iso_fanuc_modal_states(gcode: &str) -> Vec<String> {
     let mut g43_active_h: Option<u32> = None;
     let mut cutter_comp_active = false;
     let mut canned_cycle_active: Option<String> = None;
+    let mut canned_return_mode: Option<u32> = None;
     let mut tilted_plane_active = false;
     let mut spindle_on = false;
     let mut coolant_on = false;
@@ -1202,6 +1203,8 @@ fn validate_iso_fanuc_modal_states(gcode: &str) -> Vec<String> {
         let has_g95 = toks.iter().any(|t| is_g_code(t, 95));
         let has_g96 = toks.iter().any(|t| is_g_code(t, 96));
         let has_g97 = toks.iter().any(|t| is_g_code(t, 97));
+        let has_g98 = toks.iter().any(|t| is_g_code(t, 98));
+        let has_g99 = toks.iter().any(|t| is_g_code(t, 99));
         let has_g68_2 = toks.contains(&"G68.2");
         let has_g69 = toks.iter().any(|t| is_g_code(t, 69));
         let has_g00 = toks.iter().any(|t| is_g_code(t, 0));
@@ -1212,10 +1215,16 @@ fn validate_iso_fanuc_modal_states(gcode: &str) -> Vec<String> {
         let canned_tok = toks.iter().copied().find(|t| {
             is_g_code(t, 73)
                 || is_g_code(t, 74)
+                || is_g_code(t, 76)
                 || is_g_code(t, 81)
                 || is_g_code(t, 82)
                 || is_g_code(t, 83)
                 || is_g_code(t, 84)
+                || is_g_code(t, 85)
+                || is_g_code(t, 86)
+                || is_g_code(t, 87)
+                || is_g_code(t, 88)
+                || is_g_code(t, 89)
         });
         let has_m06 = toks.iter().any(|t| is_m_code(t, 6));
         let has_m05 = toks.iter().any(|t| is_m_code(t, 5));
@@ -1292,6 +1301,18 @@ fn validate_iso_fanuc_modal_states(gcode: &str) -> Vec<String> {
             );
         } else if has_g97 {
             spindle_speed_mode = Some(97);
+        }
+        if has_g98 && has_g99 {
+            push_modal_err(
+                &mut errors,
+                format!(
+                    "ISO/Fanuc Zeile {lineno}: Widerspruechliche Zyklus-Rueckzugsebenen G98 und G99 im selben Satz (Ref: ISO 6983-1 / FANUC 0i-MF Plus / 31i-B5)"
+                ),
+            );
+        } else if has_g98 {
+            canned_return_mode = Some(98);
+        } else if has_g99 {
+            canned_return_mode = Some(99);
         }
         if has_m05 {
             spindle_on = false;
@@ -1421,6 +1442,7 @@ fn validate_iso_fanuc_modal_states(gcode: &str) -> Vec<String> {
             active_tool = next_t;
             staged_tool = None;
             g43_active_h = None;
+            canned_return_mode = None;
             spindle_on = false;
             coolant_on = false;
             at_safe_retract = true;
@@ -1557,6 +1579,14 @@ fn validate_iso_fanuc_modal_states(gcode: &str) -> Vec<String> {
                 );
             }
             if let Some(cyc) = canned_tok {
+                if canned_return_mode.is_none() {
+                    push_modal_err(
+                        &mut errors,
+                        format!(
+                            "ISO/Fanuc Zeile {lineno}: Bohrzyklus {cyc} ohne aktiven Rueckzugsebenen-Modus G98 (Ausgangsebene) oder G99 (R-Ebene) (Ref: ISO 6983-1 / FANUC 0i-MF Plus / 31i-B5)"
+                        ),
+                    );
+                }
                 canned_cycle_active = Some(cyc.to_string());
             }
             at_safe_retract = false;
@@ -4358,7 +4388,7 @@ pub fn generate_cam_program(
                 em.move_to([h.cx, safe_y, h.cz], true, tool.feed_mm_min, 3);
                 let _ = writeln!(
                     em.gcode,
-                    "G83 X{:.3} Y{:.3} Z{:.3} R{:.3} Q4.0 F{:.0} (BOHRUNG {} D{:.1})",
+                    "G83 G98 X{:.3} Y{:.3} Z{:.3} R{:.3} Q4.0 F{:.0} (BOHRUNG {} D{:.1})",
                     h.cx,
                     -h.cz,
                     y_bot,
@@ -4686,7 +4716,7 @@ pub fn generate_cam_program(
                     let _ = writeln!(em.gcode, "M29 S{}", tap.rpm);
                     let _ = writeln!(
                         em.gcode,
-                        "{tap_cycle} X0.000 Y0.000 Z-{:.3} R2.000 F{:.2} (GEWINDE {} P={:.2}{})",
+                        "{tap_cycle} G99 X0.000 Y0.000 Z-{:.3} R2.000 F{:.2} (GEWINDE {} P={:.2}{})",
                         tap.depth_mm,
                         tap.feed_mm_min,
                         tap.designation,
@@ -4741,7 +4771,7 @@ pub fn generate_cam_program(
                     let _ = writeln!(em.gcode, "M29 S{}", tap.rpm);
                     let _ = writeln!(
                         em.gcode,
-                        "{tap_cycle} X{:.3} Y{:.3} Z{:.3} R{:.3} F{:.2} (GEWINDE {} P={:.2}{})",
+                        "{tap_cycle} G98 X{:.3} Y{:.3} Z{:.3} R{:.3} F{:.2} (GEWINDE {} P={:.2}{})",
                         tap.mc_x,
                         tap.mc_y,
                         y_bot,

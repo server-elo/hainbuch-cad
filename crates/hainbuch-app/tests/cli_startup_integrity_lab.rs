@@ -305,8 +305,11 @@ fn cli_help_long_and_short_exit_zero_instantly_without_gui() {
         declared.cycle_tag, declared.candidate_version
     );
     assert!(
-        !actual_header.contains("19C3") && !actual_header.contains("v19.25.7-Kandidat"),
-        "CLI --help must not emit stale 19C3 / v19.25.7-Kandidat metadata: {actual_header}"
+        !actual_header.contains("19C3")
+            && !actual_header.contains("v19.25.7-Kandidat")
+            && !actual_header.contains("19C6")
+            && !actual_header.contains("v19.25.11-Kandidat"),
+        "CLI --help must not emit stale 19C3 or 19C6 metadata: {actual_header}"
     );
     assert!(out_long.contains(".hcad"));
     assert!(out_long.contains(".hcproj"));
@@ -354,9 +357,31 @@ fn cli_version_long_and_short_exit_zero_matching_declared_docs() {
         validation.unwrap_err()
     );
     assert!(
-        !out_long.contains("19C3") && !out_long.contains("v19.25.7-Kandidat"),
-        "Real compiled binary --version must not emit stale 19C3 / v19.25.7-Kandidat: {out_long}"
+        !out_long.contains("19C3")
+            && !out_long.contains("v19.25.7-Kandidat")
+            && !out_long.contains("19C6")
+            && !out_long.contains("v19.25.11-Kandidat"),
+        "Real compiled binary --version must not emit stale 19C3 or 19C6 metadata: {out_long}"
     );
+
+    // Source-level SSOT guard: startup.rs must re-export from hainbuch_core::version with ZERO duplicate literals!
+    let startup_src =
+        std::fs::read_to_string(repo_root().join("crates/hainbuch-app/src/startup.rs"))
+            .expect("read crates/hainbuch-app/src/startup.rs");
+    let startup_prod = startup_src
+        .split("#[cfg(test)]")
+        .next()
+        .expect("startup.rs non-test section");
+    assert!(
+        startup_prod.contains("pub use hainbuch_core::version::"),
+        "startup.rs must strictly re-export version metadata from hainbuch_core::version"
+    );
+    for forbidden in ["\"19C3\"", "\"19C6\"", "\"19C7\"", "\"v19.25."] {
+        assert!(
+            !startup_prod.contains(forbidden),
+            "startup.rs non-test code must contain ZERO hardcoded {forbidden} literals"
+        );
+    }
 
     let (code_short, out_short, err_short, dur_short) = run_cli(&["-V"]);
     assert_eq!(code_short, 0, "stderr: {err_short}");
@@ -371,32 +396,38 @@ fn cli_version_long_and_short_exit_zero_matching_declared_docs() {
 #[test]
 fn stale_19c3_version_output_is_explicitly_rejected_against_declared_docs() {
     let declared = load_live_declared_candidate_from_repo_docs();
-    let stale_ver = "Hainbuch CAD 19.4.0 (Zyklus 19C3 / v19.25.7-Kandidat)\n";
-    let stale_help = "Hainbuch CAD 19.4.0 (Zyklus 19C3 / v19.25.7-Kandidat)\nParametrisches 3D-CAD- und Engineering-System\n";
+    for (stale_cycle, stale_candidate) in [
+        ("19C3", "v19.25.7-Kandidat"),
+        ("19C6", "v19.25.11-Kandidat"),
+    ] {
+        let stale_ver = format!("Hainbuch CAD 19.4.0 (Zyklus {stale_cycle} / {stale_candidate})\n");
+        let stale_help = format!(
+            "Hainbuch CAD 19.4.0 (Zyklus {stale_cycle} / {stale_candidate})\nParametrisches 3D-CAD- und Engineering-System\n"
+        );
 
-    let err = validate_version_surfaces_against_declared(
-        &CliVersionSurfaces {
-            version_stdout: stale_ver,
-            help_stdout: stale_help,
-        },
-        &declared,
-    )
-    .expect_err("Validator MUST reject deliberately stale 19C3 / v19.25.7-Kandidat output");
-
-    assert!(
-        err.contains("CLI --version drift") && err.contains("CLI --help header drift"),
-        "Error must report both --version and --help drift: {err}"
-    );
-    assert!(
-        err.contains("19C3") && err.contains("v19.25.7-Kandidat"),
-        "Error must name stale 19C3 / v19.25.7-Kandidat output: {err}"
-    );
-    assert!(
-        err.contains(&declared.cycle_tag) && err.contains(&declared.candidate_version),
-        "Error must name declared '{}' / '{}': {err}",
-        declared.cycle_tag,
-        declared.candidate_version
-    );
+        let err = validate_version_surfaces_against_declared(
+            &CliVersionSurfaces {
+                version_stdout: &stale_ver,
+                help_stdout: &stale_help,
+            },
+            &declared,
+        )
+        .expect_err("Validator MUST reject deliberately stale version/help output");
+        assert!(
+            err.contains("CLI --version drift") && err.contains("CLI --help header drift"),
+            "Error must report both --version and --help drift for {stale_cycle}: {err}"
+        );
+        assert!(
+            err.contains(stale_cycle) && err.contains(stale_candidate),
+            "Error must name stale {stale_cycle} / {stale_candidate} output: {err}"
+        );
+        assert!(
+            err.contains(&declared.cycle_tag) && err.contains(&declared.candidate_version),
+            "Error must name declared '{}' / '{}': {err}",
+            declared.cycle_tag,
+            declared.candidate_version
+        );
+    }
 
     // Also prove the parser itself fails closed when README.md and CHANGELOG.md disagree!
     let readme_19c5b = r#"> **Development Status & Release Distinction:**

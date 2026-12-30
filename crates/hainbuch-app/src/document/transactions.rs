@@ -145,6 +145,11 @@ pub struct DocumentController {
     pub autosave_status: AutosaveStatus,
     autosave_dirty_since: Option<std::time::Instant>,
     autosave_count: u64,
+    /// Tracks child features that were cascade-suppressed when a parent feature was suppressed,
+    /// so re-enabling the parent (and Undo/Redo) restores the complete suppression state & exact mass.
+    suppression_cascades: HashMap<FeatureId, Vec<FeatureId>>,
+    undo_cascades: Vec<HashMap<FeatureId, Vec<FeatureId>>>,
+    redo_cascades: Vec<HashMap<FeatureId, Vec<FeatureId>>>,
 }
 
 impl DocumentController {
@@ -184,6 +189,9 @@ impl DocumentController {
             autosave_status: AutosaveStatus::Idle,
             autosave_dirty_since: None,
             autosave_count: 0,
+            suppression_cascades: HashMap::new(),
+            undo_cascades: Vec::new(),
+            redo_cascades: Vec::new(),
         };
         ctrl.rebuild_no_autosave();
         ctrl
@@ -227,10 +235,28 @@ impl DocumentController {
     fn record_undo_entry(&mut self, snapshot: PartDocument, label: String) {
         self.undo.push(snapshot);
         self.undo_labels.push(label);
+        self.undo_cascades.push(self.suppression_cascades.clone());
         if self.undo_labels.len() > 50 {
             self.undo_labels.remove(0);
         }
+        if self.undo_cascades.len() > 50 {
+            self.undo_cascades.remove(0);
+        }
         self.redo_labels.clear();
+        self.redo_cascades.clear();
+    }
+
+    /// Records the exact list of previously-active child features that were cascade-suppressed
+    /// alongside `parent_id`, so re-enabling `parent_id` restores the complete feature tree state.
+    pub fn record_suppression_cascade(
+        &mut self,
+        parent_id: FeatureId,
+        cascaded_children: Vec<FeatureId>,
+    ) {
+        if !cascaded_children.is_empty() {
+            self.suppression_cascades
+                .insert(parent_id, cascaded_children);
+        }
     }
 
     /// Commits the active transaction as ONE atomic Undo step (or discards silently if unmodified).
@@ -513,6 +539,10 @@ impl DocumentController {
 
     /// Toggles feature suppression with DAG & rebuild validation through the unified Command Engine,
     /// pushing an Undo snapshot ONLY when it commits cleanly and actually modifies state.
+    ///
+    /// When re-enabling (`suppressed == false`) a parent feature that previously cascade-suppressed
+    /// dependent child features, restores those exact children atomically in ONE Undo step so
+    /// re-enable and Undo/Redo preserve the complete feature-tree state and exact mass.
     pub fn set_feature_suppressed_checked_with_undo(
         &mut self,
         feat_id: FeatureId,
@@ -524,6 +554,94 @@ impl DocumentController {
             .iter()
             .map(|f| (f.id, f.suppressed))
             .collect();
+
+        if !suppressed {
+            let recorded_children = self
+                .suppression_cascades
+                .get(&feat_id)
+                .cloned()
+                .unwrap_or_default();
+            if !recorded_children.is_empty() {
+                let mut candidate = self.doc.clone();
+                if candidate
+                    .set_feature_suppressed_checked(feat_id, false)
+                    .is_ok()
+                {
+                    let mut restored: Vec<FeatureId> = Vec::new();
+                    // Re-enable recorded cascade children in FeatureManager tree order
+                    let ordered_children: Vec<FeatureId> = candidate
+                        .features
+                        .iter()
+                        .filter(|f| f.suppressed && recorded_children.contains(&f.id))
+                        .map(|f| f.id)
+                        .collect();
+                    for cid in &ordered_children {
+                        if let Some(f) = candidate.feature_mut(*cid) {
+                            f.suppressed = false;
+                            restored.push(*cid);
+                        }
+                    }
+
+                    let deflection = self.mesh_quality_preset.deflection_mm();
+                    let mut new_cache = RebuildCache::default();
+                    let mut out = candidate.rebuild_incremental(&mut new_cache, deflection);
+
+                    // If any restored child still fails (e.g. another parent remains suppressed),
+                    // re-suppress only those failing children and re-verify cleanly.
+                    if out
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.severity == hainbuch_core::eval::Severity::Error)
+                    {
+                        let mut re_suppressed_any = false;
+                        for diag in &out.diagnostics {
+                            if diag.severity == hainbuch_core::eval::Severity::Error
+                                && restored.contains(&diag.feature_id)
+                            {
+                                if let Some(f) = candidate.feature_mut(diag.feature_id) {
+                                    f.suppressed = true;
+                                    re_suppressed_any = true;
+                                }
+                            }
+                        }
+                        if re_suppressed_any {
+                            restored.retain(|cid| {
+                                candidate.feature(*cid).is_some_and(|f| !f.suppressed)
+                            });
+                            new_cache = RebuildCache::default();
+                            out = candidate.rebuild_incremental(&mut new_cache, deflection);
+                        }
+                    }
+
+                    let still_has_err = out
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.severity == hainbuch_core::eval::Severity::Error);
+                    if !still_has_err {
+                        let label = if restored.is_empty() {
+                            format!("Feature #{feat_id} aktivieren")
+                        } else {
+                            format!(
+                                "Feature #{feat_id} (+ {} abhängige Features) aktivieren",
+                                restored.len()
+                            )
+                        };
+                        self.commit_staged_document_with_undo(candidate, out, new_cache, label);
+                        let remaining: Vec<FeatureId> = recorded_children
+                            .into_iter()
+                            .filter(|cid| !restored.contains(cid))
+                            .collect();
+                        if remaining.is_empty() {
+                            self.suppression_cascades.remove(&feat_id);
+                        } else {
+                            self.suppression_cascades.insert(feat_id, remaining);
+                        }
+                        return Ok(restored);
+                    }
+                }
+            }
+        }
+
         let opts = hainbuch_core::command_engine::CommandExecutionOptions {
             dry_run: false,
             auto_rollback_on_error: true,
@@ -537,7 +655,7 @@ impl DocumentController {
             &opts,
         )
         .map_err(|e| e.to_string())?;
-        let cascaded = if suppressed {
+        let cascaded: Vec<FeatureId> = if suppressed {
             self.doc
                 .features
                 .iter()
@@ -549,8 +667,12 @@ impl DocumentController {
                 .map(|f| f.id)
                 .collect()
         } else {
+            self.suppression_cascades.remove(&feat_id);
             Vec::new()
         };
+        if suppressed && !cascaded.is_empty() {
+            self.suppression_cascades.insert(feat_id, cascaded.clone());
+        }
         Ok(cascaded)
     }
 
@@ -798,6 +920,8 @@ impl DocumentController {
                 .pop()
                 .unwrap_or_else(|| "Aenderung".to_string());
             self.redo_labels.push(lbl);
+            self.redo_cascades.push(self.suppression_cascades.clone());
+            self.suppression_cascades = self.undo_cascades.pop().unwrap_or_default();
             self.doc = prev;
             self.dirty = true;
             self.rebuild();
@@ -827,6 +951,8 @@ impl DocumentController {
                     .pop()
                     .unwrap_or_else(|| "Aenderung".to_string());
                 self.redo_labels.push(lbl);
+                self.redo_cascades.push(self.suppression_cascades.clone());
+                self.suppression_cascades = self.undo_cascades.pop().unwrap_or_default();
                 self.doc = prev;
                 self.dirty = true;
                 undone += 1;
@@ -851,6 +977,8 @@ impl DocumentController {
                 .pop()
                 .unwrap_or_else(|| "Aenderung".to_string());
             self.undo_labels.push(lbl);
+            self.undo_cascades.push(self.suppression_cascades.clone());
+            self.suppression_cascades = self.redo_cascades.pop().unwrap_or_default();
             self.doc = next;
             self.dirty = true;
             self.rebuild();
@@ -883,30 +1011,78 @@ impl DocumentController {
     ) {
         if let Some(since) = self.autosave_dirty_since {
             if since.elapsed() >= std::time::Duration::from_millis(1500) {
-                let path = autosave::autosave_path();
-                if self.flush_autosave_to(&path).is_ok() {
-                    let sess = autosave::AutosaveSession {
-                        part: self.doc.clone(),
-                        assembly: assembly.cloned(),
-                        drawing: drawing.cloned(),
-                    };
-                    if let Err(err) = autosave::save_autosave_session(&sess) {
-                        self.autosave_status = AutosaveStatus::Failed(err);
-                    }
-                }
+                let dir = autosave::autosave_dir();
+                let _ = self.flush_autosave_session_in(&dir, std::process::id(), assembly, drawing);
             }
         }
     }
 
-    /// Durable autosave to an explicit target path (records `Saved` or `Failed` visibly, never silently ignored).
+    /// Durably flushes the unified Part + Assembly + Drawing autosave session into `dir` under
+    /// `pid`, setting `AutosaveStatus::Saved` **ONLY** when a non-empty,
+    /// `is_meaningful_recovery_snapshot()`-verified file was actually written to disk.
+    /// Empty documents/sessions keep `AutosaveStatus::Idle` (NEVER showing false `"Autosave OK"`).
+    pub fn flush_autosave_session_in(
+        &mut self,
+        dir: &std::path::Path,
+        pid: u32,
+        assembly: Option<&hainbuch_core::assembly::AssemblyDocument>,
+        drawing: Option<&hainbuch_core::drawing::DrawingDocument>,
+    ) -> Result<autosave::SaveAutosaveOutcome, String> {
+        let part_path = dir.join(format!("autosave_{pid}.hcpart"));
+        let sess_path = dir.join(format!("autosave_{pid}.hcsess"));
+        let part_outcome = match autosave::save_autosave_to_checked(&self.doc, &part_path) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                self.autosave_dirty_since = None;
+                self.autosave_status = AutosaveStatus::Failed(err.clone());
+                return Err(err);
+            }
+        };
+        let sess = autosave::AutosaveSession {
+            part: self.doc.clone(),
+            assembly: assembly.cloned(),
+            drawing: drawing.cloned(),
+        };
+        let sess_outcome = match autosave::save_autosave_session_to_checked(&sess, &sess_path) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                self.autosave_dirty_since = None;
+                self.autosave_status = AutosaveStatus::Failed(err.clone());
+                return Err(err);
+            }
+        };
+
+        self.autosave_dirty_since = None;
+        let written = matches!(part_outcome, autosave::SaveAutosaveOutcome::Written)
+            || matches!(sess_outcome, autosave::SaveAutosaveOutcome::Written);
+        if written {
+            self.autosave_count += 1;
+            self.autosave_status = AutosaveStatus::Saved {
+                saved_count: self.autosave_count,
+            };
+            Ok(autosave::SaveAutosaveOutcome::Written)
+        } else {
+            self.autosave_status = AutosaveStatus::Idle;
+            Ok(autosave::SaveAutosaveOutcome::SkippedEmpty)
+        }
+    }
+
+    /// Durable autosave to an explicit target path (records `Saved` ONLY when a verified snapshot
+    /// was written, `Idle` when skipped because document is empty, or `Failed` visibly on error).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn flush_autosave_to(&mut self, path: &std::path::Path) -> Result<(), String> {
-        match autosave::save_autosave_to(&self.doc, path) {
-            Ok(()) => {
+        match autosave::save_autosave_to_checked(&self.doc, path) {
+            Ok(autosave::SaveAutosaveOutcome::Written) => {
                 self.autosave_dirty_since = None;
                 self.autosave_count += 1;
                 self.autosave_status = AutosaveStatus::Saved {
                     saved_count: self.autosave_count,
                 };
+                Ok(())
+            }
+            Ok(autosave::SaveAutosaveOutcome::SkippedEmpty) => {
+                self.autosave_dirty_since = None;
+                self.autosave_status = AutosaveStatus::Idle;
                 Ok(())
             }
             Err(err) => {
@@ -1162,6 +1338,9 @@ impl DocumentController {
             self.undo = UndoHistory::default();
             self.undo_labels.clear();
             self.redo_labels.clear();
+            self.suppression_cascades.clear();
+            self.undo_cascades.clear();
+            self.redo_cascades.clear();
         }
         self.doc = new_doc;
         self.current_file = None;
@@ -1210,6 +1389,9 @@ impl DocumentController {
             self.undo = UndoHistory::default();
             self.undo_labels.clear();
             self.redo_labels.clear();
+            self.suppression_cascades.clear();
+            self.undo_cascades.clear();
+            self.redo_cascades.clear();
         }
         self.doc = new_doc;
         self.current_file = file;
@@ -1398,6 +1580,9 @@ impl DocumentController {
             self.undo = UndoHistory::default();
             self.undo_labels.clear();
             self.redo_labels.clear();
+            self.suppression_cascades.clear();
+            self.undo_cascades.clear();
+            self.redo_cascades.clear();
         }
         self.doc = new_doc;
         self.current_file = file;
@@ -2196,5 +2381,101 @@ DN110_Standard,110,26,42CrMo4
         assert_eq!(ctrl.undo_labels[1], "Datei geöffnet");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn c19c7_bug18_autosave_ok_guarantees_recoverable_snapshot_after_simulated_kill() {
+        let dir = std::env::temp_dir().join(format!(
+            "hainbuch_bug18_autosave_contract_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create isolated autosave dir");
+
+        // 1. Empty document: flush_autosave_to skips writing empty snapshot, so it MUST NOT
+        //    display false `AutosaveStatus::Saved` ("Autosave OK") when recovery would find nothing!
+        let mut empty_ctrl = DocumentController::new(PartDocument::empty("Leer"));
+        empty_ctrl.mark_autosave_dirty();
+        let empty_path = dir.join("autosave_881111.hcpart");
+        let _ = empty_ctrl.flush_autosave_to(&empty_path);
+        if matches!(empty_ctrl.autosave_status, AutosaveStatus::Saved { .. }) {
+            assert!(
+                autosave::has_recovery_autosave_in(&dir, Some(999_999), |_| false),
+                "CONTRACT VIOLATION: AutosaveStatus::Saved ('Autosave OK') was shown, yet simulated kill recovery finds NOTHING in {:?}!",
+                dir
+            );
+        }
+        assert_eq!(
+            empty_ctrl.autosave_status,
+            AutosaveStatus::Idle,
+            "Empty doc skipped autosave must remain AutosaveStatus::Idle, NEVER Saved!"
+        );
+
+        // 2. Non-empty document: flush_autosave_to writes verified snapshot -> AutosaveStatus::Saved
+        //    AND simulated kill (dead PID) GUARANTEES has_recovery_autosave_in == true and exact restore!
+        let mut real_ctrl = DocumentController::new(PartDocument::sample_hainbuch_flange());
+        real_ctrl.mark_autosave_dirty();
+        let real_path = dir.join("autosave_881112.hcpart");
+        real_ctrl
+            .flush_autosave_to(&real_path)
+            .expect("non-empty autosave write");
+        assert!(
+            matches!(real_ctrl.autosave_status, AutosaveStatus::Saved { .. }),
+            "Non-empty verified write must reach AutosaveStatus::Saved"
+        );
+        assert!(
+            autosave::has_recovery_autosave_in(&dir, Some(999_999), |_| false),
+            "Simulated kill after AutosaveStatus::Saved MUST guarantee recovery finds snapshot"
+        );
+        let restored = autosave::load_recovery_autosave_session_in(&dir, 999_999, |_| false)
+            .expect("recovery must restore exact part");
+        assert_eq!(restored.part.name, real_ctrl.doc.name);
+        assert_eq!(restored.part.features.len(), real_ctrl.doc.features.len());
+
+        // 3. Unified session flush: empty part + empty assembly -> Idle (no false "Autosave OK"),
+        //    empty part + real assembly -> Saved + recoverable after simulated kill!
+        let dir2 = std::env::temp_dir().join(format!(
+            "hainbuch_bug18_autosave_session_contract_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir2);
+        std::fs::create_dir_all(&dir2).expect("create isolated session dir");
+
+        let mut sess_ctrl = DocumentController::new(PartDocument::empty("LeerSession"));
+        sess_ctrl.mark_autosave_dirty();
+        let empty_asm = hainbuch_core::assembly::AssemblyDocument::empty("LeerAsm");
+        let empty_out = sess_ctrl
+            .flush_autosave_session_in(&dir2, 771_111, Some(&empty_asm), None)
+            .expect("empty session flush");
+        assert_eq!(empty_out, autosave::SaveAutosaveOutcome::SkippedEmpty);
+        assert_eq!(sess_ctrl.autosave_status, AutosaveStatus::Idle);
+        assert!(!autosave::has_recovery_autosave_in(
+            &dir2,
+            Some(999_999),
+            |_| false
+        ));
+
+        let real_asm = hainbuch_core::assembly::AssemblyDocument::sample_hainbuch_chuck_assembly();
+        sess_ctrl.mark_autosave_dirty();
+        let asm_out = sess_ctrl
+            .flush_autosave_session_in(&dir2, 771_112, Some(&real_asm), None)
+            .expect("assembly session flush");
+        assert_eq!(asm_out, autosave::SaveAutosaveOutcome::Written);
+        assert!(matches!(
+            sess_ctrl.autosave_status,
+            AutosaveStatus::Saved { .. }
+        ));
+        assert!(autosave::has_recovery_autosave_in(
+            &dir2,
+            Some(999_999),
+            |_| false
+        ));
+        let restored_asm_sess =
+            autosave::load_recovery_autosave_session_in(&dir2, 999_999, |_| false)
+                .expect("must recover assembly-only session after kill");
+        assert!(restored_asm_sess.assembly.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }

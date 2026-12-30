@@ -535,12 +535,47 @@ fn is_job_cancelled(cancel_flag: &AtomicBool, cancel_token: &CancellationToken) 
     cancel_flag.load(Ordering::Acquire) || cancel_token.is_cancelled()
 }
 
+/// Internal worker completion envelope carrying an optional pre-solved assembly output
+/// alongside [`FileLoadCompleted`] so Phase 1A keeps [`FileLoadPayload::Assembly`] &
+/// [`FileLoadCompleted`] 100% source-compatible while running the full OCCT assembly solve off
+/// the UI thread with cooperative cancellation and per-component progress.
+struct WorkerLoadEnvelope {
+    completed: FileLoadCompleted,
+    solved_assembly: Option<Box<hainbuch_core::assembly::AssemblyBuildOutput>>,
+}
+
 fn execute_open_path(
     path: PathBuf,
     deflection_mm: f64,
     cancel_flag: &AtomicBool,
     cancel_token: &CancellationToken,
     progress: &Arc<Mutex<FileLoadProgress>>,
+) -> (
+    Result<FileLoadPayload, FileLoadError>,
+    Option<Box<hainbuch_core::assembly::AssemblyBuildOutput>>,
+) {
+    let mut solved_assembly_out: Option<Box<hainbuch_core::assembly::AssemblyBuildOutput>> = None;
+    let res = execute_open_path_inner(
+        path,
+        deflection_mm,
+        cancel_flag,
+        cancel_token,
+        progress,
+        &mut solved_assembly_out,
+    );
+    if res.is_err() {
+        solved_assembly_out = None;
+    }
+    (res, solved_assembly_out)
+}
+
+fn execute_open_path_inner(
+    path: PathBuf,
+    deflection_mm: f64,
+    cancel_flag: &AtomicBool,
+    cancel_token: &CancellationToken,
+    progress: &Arc<Mutex<FileLoadProgress>>,
+    solved_assembly_out: &mut Option<Box<hainbuch_core::assembly::AssemblyBuildOutput>>,
 ) -> Result<FileLoadPayload, FileLoadError> {
     update_progress_stage(progress, "Datei wird geprüft...", 0.05, 1, 5);
     if is_job_cancelled(cancel_flag, cancel_token) {
@@ -675,7 +710,11 @@ fn execute_open_path(
             })
         }
         OpenFileKind::Assembly => {
-            update_progress_stage(progress, "Baugruppe wird geladen...", 0.40, 2, 3);
+            // Bind cooperative OCCT C++ cancellation so Esc / "Abbrechen" aborts immediately
+            // even mid-feature inside OpenCASCADE without waiting for the entire assembly!
+            let _occt_cancel_guard =
+                hainbuch_kernel::ScopedOcctCancelGuard::bind(cancel_token.kernel_flag());
+            update_progress_stage(progress, "Baugruppe wird eingelesen...", 0.16, 2, 5);
             let assembly = hainbuch_core::assembly::AssemblyDocument::load_from_file(&path)
                 .map_err(|err| FileLoadError {
                     title_de: "Baugruppe abgelehnt (Integritäts-/Dateifehler)".to_string(),
@@ -691,7 +730,59 @@ fn execute_open_path(
                 return Err(FileLoadError::cancelled_for(&path));
             }
 
-            update_progress_stage(progress, "Fertigstellung...", 0.96, 3, 3);
+            // Use assembly workspace default deflection floor (0.35 mm) + lightweight persistent
+            // SHA-256 disk mesh cache so each component builds AT MOST ONCE, updates live
+            // per-component progress ("Komponente i/N"), honors cooperative OCCT cancellation,
+            // and hits 100% cache on the final kinematic solve + future opens!
+            let asm_defl = deflection_mm.max(0.35);
+            let active_indices: Vec<usize> = assembly
+                .components
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, c)| (!c.suppressed).then_some(idx))
+                .collect();
+            let total_active = active_indices.len();
+            for (step, comp_idx) in active_indices.iter().enumerate() {
+                if is_job_cancelled(cancel_flag, cancel_token) {
+                    return Err(FileLoadError::cancelled_for(&path));
+                }
+                let comp = &assembly.components[*comp_idx];
+                let pct = 0.22 + 0.58 * (step as f32 / (total_active.max(1) as f32));
+                update_progress_stage(
+                    progress,
+                    &format!(
+                        "Baugruppe wird gelöst (Komponente {}/{total_active}: {})...",
+                        step + 1,
+                        comp.name
+                    ),
+                    pct,
+                    3,
+                    5,
+                );
+                let mut single_doc =
+                    hainbuch_core::assembly::AssemblyDocument::empty(assembly.name.clone());
+                single_doc.components.push(comp.clone());
+                let _ = single_doc.solve_and_build_lightweight(asm_defl, None);
+                if is_job_cancelled(cancel_flag, cancel_token) {
+                    return Err(FileLoadError::cancelled_for(&path));
+                }
+            }
+
+            update_progress_stage(
+                progress,
+                "Baugruppe wird gelöst (Kinematik & Verknüpfungen)...",
+                0.86,
+                4,
+                5,
+            );
+            let mut solved = assembly.solve_and_build_lightweight(asm_defl, None);
+            if is_job_cancelled(cancel_flag, cancel_token) {
+                return Err(FileLoadError::cancelled_for(&path));
+            }
+            crate::workspaces::assembly::ensure_component_world_meshes(&mut solved);
+
+            *solved_assembly_out = Some(Box::new(solved));
+            update_progress_stage(progress, "Fertigstellung...", 0.96, 5, 5);
             Ok(FileLoadPayload::Assembly { path, assembly })
         }
         OpenFileKind::Drawing => {
@@ -820,9 +911,10 @@ struct ActiveLoadState {
 pub struct BackgroundFileLoader {
     next_gen: u64,
     active: Option<ActiveLoadState>,
-    tx: Sender<FileLoadCompleted>,
-    rx: Receiver<FileLoadCompleted>,
+    tx: Sender<WorkerLoadEnvelope>,
+    rx: Receiver<WorkerLoadEnvelope>,
     handles: Vec<JoinHandle<()>>,
+    last_solved_assembly: Option<(u64, Box<hainbuch_core::assembly::AssemblyBuildOutput>)>,
 }
 
 impl Default for BackgroundFileLoader {
@@ -842,6 +934,7 @@ impl BackgroundFileLoader {
             tx,
             rx,
             handles: Vec::new(),
+            last_solved_assembly: None,
         }
     }
 
@@ -893,15 +986,36 @@ impl BackgroundFileLoader {
         deflection_mm: f64,
     ) -> u64 {
         self.spawn_load(path.clone(), move |cancel_flag, cancel_token, progress| {
-            execute_import_into_doc(
-                path,
-                base_doc,
-                deflection_mm,
-                cancel_flag,
-                cancel_token,
-                progress,
+            (
+                execute_import_into_doc(
+                    path,
+                    base_doc,
+                    deflection_mm,
+                    cancel_flag,
+                    cancel_token,
+                    progress,
+                ),
+                None,
             )
         })
+    }
+
+    /// Takes the pre-solved [`hainbuch_core::assembly::AssemblyBuildOutput`] produced on the
+    /// background worker thread for `generation` (immediately available after [`Self::poll`]
+    /// returns `Ok(FileLoadPayload::Assembly { .. })`, avoiding any synchronous UI-thread solve).
+    pub fn take_solved_assembly(
+        &mut self,
+        generation: u64,
+    ) -> Option<Box<hainbuch_core::assembly::AssemblyBuildOutput>> {
+        if self
+            .last_solved_assembly
+            .as_ref()
+            .is_some_and(|(g, _)| *g == generation)
+        {
+            self.last_solved_assembly.take().map(|(_, out)| out)
+        } else {
+            None
+        }
     }
 
     fn spawn_load<F>(&mut self, path: PathBuf, work: F) -> u64
@@ -910,12 +1024,15 @@ impl BackgroundFileLoader {
                 &AtomicBool,
                 &CancellationToken,
                 &Arc<Mutex<FileLoadProgress>>,
-            ) -> Result<FileLoadPayload, FileLoadError>
-            + Send
+            ) -> (
+                Result<FileLoadPayload, FileLoadError>,
+                Option<Box<hainbuch_core::assembly::AssemblyBuildOutput>>,
+            ) + Send
             + 'static,
     {
         self.reap_finished_handles();
         self.cancel_previous_silently();
+        self.last_solved_assembly = None;
 
         self.next_gen = self.next_gen.saturating_add(1);
         let generation = self.next_gen;
@@ -952,19 +1069,23 @@ impl BackgroundFileLoader {
                 let _occt_cancel_guard = hainbuch_kernel::ScopedOcctCancelGuard::bind(
                     worker_cancel_token.kernel_flag(),
                 );
-                let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    work(&worker_cancel_flag, &worker_cancel_token, &worker_progress)
-                })) {
-                    Ok(res) => res,
-                    Err(_) => Err(FileLoadError {
-                        title_de: "Interner Fehler beim Laden".to_string(),
-                        detail_de: format!(
-                            "Beim Laden von '{}' ist ein unerwarteter interner Fehler aufgetreten. Das aktuelle Dokument bleibt unverändert.",
-                            worker_path.display()
+                let (result, solved_assembly) =
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        work(&worker_cancel_flag, &worker_cancel_token, &worker_progress)
+                    })) {
+                        Ok(pair) => pair,
+                        Err(_) => (
+                            Err(FileLoadError {
+                                title_de: "Interner Fehler beim Laden".to_string(),
+                                detail_de: format!(
+                                    "Beim Laden von '{}' ist ein unerwarteter interner Fehler aufgetreten. Das aktuelle Dokument bleibt unverändert.",
+                                    worker_path.display()
+                                ),
+                                cancelled: false,
+                            }),
+                            None,
                         ),
-                        cancelled: false,
-                    }),
-                };
+                    };
 
                 let completed = FileLoadCompleted {
                     generation,
@@ -973,8 +1094,11 @@ impl BackgroundFileLoader {
                     result,
                 };
 
-                if let Err(mpsc::SendError(undelivered)) = tx.send(completed) {
-                    cleanup_dropped_payload(&undelivered.result);
+                if let Err(mpsc::SendError(undelivered)) = tx.send(WorkerLoadEnvelope {
+                    completed,
+                    solved_assembly,
+                }) {
+                    cleanup_dropped_payload(&undelivered.completed.result);
                 }
             }) {
             Ok(handle) => {
@@ -991,7 +1115,10 @@ impl BackgroundFileLoader {
                         cancelled: false,
                     }),
                 };
-                let _ = self.tx.send(completed);
+                let _ = self.tx.send(WorkerLoadEnvelope {
+                    completed,
+                    solved_assembly: None,
+                });
             }
         }
 
@@ -1025,9 +1152,10 @@ impl BackgroundFileLoader {
     /// generations is drained and cleaned up (including `.hcproj` temp dirs) without delivery.
     pub fn invalidate_active_silently(&mut self) {
         self.cancel_previous_silently();
+        self.last_solved_assembly = None;
         self.reap_finished_handles();
         while let Ok(stale) = self.rx.try_recv() {
-            cleanup_dropped_payload(&stale.result);
+            cleanup_dropped_payload(&stale.completed.result);
         }
     }
 
@@ -1059,7 +1187,8 @@ impl BackgroundFileLoader {
         self.reap_finished_handles();
         loop {
             match self.rx.try_recv() {
-                Ok(mut completed) => {
+                Ok(envelope) => {
+                    let mut completed = envelope.completed;
                     let is_current = self
                         .active
                         .as_ref()
@@ -1077,6 +1206,11 @@ impl BackgroundFileLoader {
                     if was_cancelled && completed.result.is_ok() {
                         cleanup_dropped_payload(&completed.result);
                         completed.result = Err(FileLoadError::cancelled_for(&completed.path));
+                        self.last_solved_assembly = None;
+                    } else if let Some(solved) = envelope.solved_assembly {
+                        self.last_solved_assembly = Some((completed.generation, solved));
+                    } else {
+                        self.last_solved_assembly = None;
                     }
 
                     return Some(completed);
@@ -1095,8 +1229,9 @@ impl Drop for BackgroundFileLoader {
     fn drop(&mut self) {
         self.cancel_active();
         self.active = None;
-        while let Ok(completed) = self.rx.try_recv() {
-            cleanup_dropped_payload(&completed.result);
+        self.last_solved_assembly = None;
+        while let Ok(envelope) = self.rx.try_recv() {
+            cleanup_dropped_payload(&envelope.completed.result);
         }
         // Detach or join already-finished handles cleanly without leaking temp directories.
         // Remaining running worker threads will observe `SendError` on `tx.send()` and clean up
@@ -1185,14 +1320,18 @@ mod tests {
             hcasm_path.is_file(),
             "expected assembly example at {hcasm_path:?}"
         );
-        let gen2 = loader.start_open(hcasm_path.clone(), 0.15);
+        let gen2 = loader.start_open(hcasm_path.clone(), 0.25);
         assert_ne!(gen2, gen1);
-        let done2 = wait_for_loader(&mut loader, Duration::from_secs(15));
+        let done2 = wait_for_loader(&mut loader, Duration::from_secs(60));
         assert_eq!(done2.generation, gen2);
         match done2.result {
             Ok(FileLoadPayload::Assembly { path, assembly }) => {
                 assert_eq!(path, hcasm_path);
                 assert!(!assembly.components.is_empty());
+                let solved = loader
+                    .take_solved_assembly(gen2)
+                    .expect("async assembly open must deliver pre-solved AssemblyBuildOutput");
+                assert!(!solved.components.is_empty());
             }
             Ok(_) => panic!("expected FileLoadPayload::Assembly"),
             Err(err) => panic!("unexpected assembly load error: {err:?}"),
@@ -1719,5 +1858,75 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn c19c7_bug4_async_assembly_open_solves_in_background_with_progress_and_cancel() {
+        let hcasm_path = examples_dir().join("hainbuch_toplus_mini_65_ap140_10000747.hcasm");
+        assert!(hcasm_path.is_file());
+
+        let mut loader = BackgroundFileLoader::new();
+        let gen = loader.start_open(hcasm_path.clone(), 0.25);
+        let mut saw_phases: Vec<String> = Vec::new();
+        let mut max_stage_total: u8 = 0;
+
+        let deadline = Instant::now() + Duration::from_secs(180);
+        let done = loop {
+            if let Some(p) = loader.progress() {
+                max_stage_total = max_stage_total.max(p.stage_total);
+                if saw_phases.last().map(String::as_str) != Some(p.phase_de.as_str()) {
+                    saw_phases.push(p.phase_de.clone());
+                }
+            }
+            if let Some(done) = loader.poll() {
+                break done;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timeout loading assembly; saw_phases={saw_phases:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(done.generation, gen);
+        assert!(
+            done.result.is_ok(),
+            "assembly open failed: {:?}",
+            done.result.err()
+        );
+        assert!(
+            max_stage_total >= 4
+                && saw_phases
+                    .iter()
+                    .any(|ph| ph.contains("gelöst") || ph.contains("Komponente")),
+            "Async .hcasm load must solve assembly off UI thread with per-component progress (stage_total={max_stage_total}, phases={saw_phases:?})"
+        );
+        let solved = loader
+            .take_solved_assembly(gen)
+            .expect("solved AssemblyBuildOutput must be ready immediately after async open");
+        assert!(
+            !solved.components.is_empty(),
+            "Solved assembly must contain built components"
+        );
+        assert!(
+            solved
+                .components
+                .iter()
+                .any(|c| !c.mesh.positions.is_empty()),
+            "Solved assembly components must have world meshes ready for 3D rendering"
+        );
+
+        // Also verify cooperative cancellation mid-assembly-solve returns cancelled without hanging!
+        let cancel_gen = loader.start_open(hcasm_path, 0.25);
+        loader.cancel_active();
+        let cancel_done = wait_for_loader(&mut loader, Duration::from_secs(30));
+        assert_eq!(cancel_done.generation, cancel_gen);
+        match cancel_done.result {
+            Err(err) => assert!(err.cancelled, "expected cancelled error, got {err:?}"),
+            Ok(_) => panic!("cancelled assembly load must NEVER return Ok"),
+        }
+        assert!(
+            loader.take_solved_assembly(cancel_gen).is_none(),
+            "cancelled assembly load must NOT expose solved output"
+        );
     }
 }

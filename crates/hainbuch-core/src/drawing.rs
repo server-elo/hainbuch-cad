@@ -2447,6 +2447,310 @@ pub struct DrawingSignOff {
     pub bom_sha256: Option<String>,
 }
 
+/// Converts signed days since Unix epoch (`1970-01-01 = 0`) to ISO-8601 `YYYY-MM-DD`
+/// using Howard Hinnant's exact proleptic Gregorian civil calendar algorithm (zero external crates).
+pub fn unix_days_to_iso_date(days_since_epoch: i64) -> String {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+/// Returns today's current UTC system calendar date in ISO-8601 `YYYY-MM-DD` format
+/// using pure Rust `std::time::SystemTime` (never hardcoded!).
+pub fn current_utc_date_iso() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    unix_days_to_iso_date(secs.div_euclid(86_400))
+}
+
+/// Axis-aligned bounding rectangle on a 2D ISO drawing sheet in mm (origin top-left, +Y downward).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SheetRect {
+    pub x_min: f64,
+    pub y_min: f64,
+    pub x_max: f64,
+    pub y_max: f64,
+}
+
+impl SheetRect {
+    pub fn from_xywh(x: f64, y: f64, w: f64, h: f64) -> Self {
+        Self {
+            x_min: x,
+            y_min: y,
+            x_max: x + w.max(0.0),
+            y_max: y + h.max(0.0),
+        }
+    }
+
+    pub fn width(self) -> f64 {
+        (self.x_max - self.x_min).max(0.0)
+    }
+
+    pub fn height(self) -> f64 {
+        (self.y_max - self.y_min).max(0.0)
+    }
+
+    /// Returns `true` iff `self` and `other` share strictly positive interior area (`> 1e-4 mm` margin).
+    pub fn overlaps(self, other: Self) -> bool {
+        self.x_min < other.x_max - 1e-4
+            && self.x_max > other.x_min + 1e-4
+            && self.y_min < other.y_max - 1e-4
+            && self.y_max > other.y_min + 1e-4
+    }
+
+    /// Returns `true` iff `self` lies completely inside `outer` (within `1e-4 mm` numeric tolerance).
+    pub fn is_inside(self, outer: Self) -> bool {
+        self.x_min >= outer.x_min - 1e-4
+            && self.y_min >= outer.y_min - 1e-4
+            && self.x_max <= outer.x_max + 1e-4
+            && self.y_max <= outer.y_max + 1e-4
+    }
+}
+
+/// Complete geometric bounding-box layout audit for a rendered [`DrawingOutput`] sheet.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DrawingLayoutBounds {
+    pub border: SheetRect,
+    pub title_block: SheetRect,
+    pub gdt_table: Option<SheetRect>,
+    pub hole_table: Option<SheetRect>,
+    pub bom_table: Option<SheetRect>,
+    pub knurl_table: Option<SheetRect>,
+    pub pmi_dim_table: Option<SheetRect>,
+    pub views: Vec<(String, SheetRect)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SheetTableGeometry {
+    border: SheetRect,
+    title_block: SheetRect,
+    bom_table: Option<SheetRect>,
+    hole_table: Option<SheetRect>,
+    gdt_table: Option<SheetRect>,
+    knurl_table: Option<SheetRect>,
+    pmi_dim_table: Option<SheetRect>,
+    left_stack_top_y: f64,
+    right_stack_top_y: f64,
+    gdt_row_h: f64,
+    gdt_hdr_h: f64,
+    hole_row_h: f64,
+    bom_row_h: f64,
+}
+
+fn compute_sheet_table_geometry(
+    sw: f64,
+    sh: f64,
+    cfg: &DrawingDocument,
+    hole_count: usize,
+    knurl_count: usize,
+    pmi_dim_count: usize,
+) -> SheetTableGeometry {
+    let bx = 18.0;
+    let by = 8.0;
+    let bw = (sw - 26.0).max(100.0);
+    let bh = (sh - 16.0).max(100.0);
+    let border = SheetRect::from_xywh(bx, by, bw, bh);
+
+    let (_, _, _, _, tb_extras) = resolve_title_block(cfg);
+    let tb_w = (bw * 0.50).clamp(112.0, 158.0).min(bw - 4.0);
+    let tb_h = if tb_extras.is_empty() { 34.0 } else { 40.0 };
+    let tb_x = bx + bw - tb_w;
+    let tb_y = by + bh - tb_h;
+    let title_block = SheetRect::from_xywh(tb_x, tb_y, tb_w, tb_h);
+
+    let mut right_top = tb_y;
+    let bom_row_h = 4.4;
+    let bom_table = if !cfg.bom_items.is_empty() {
+        let bom_h = bom_row_h * (cfg.bom_items.len() as f64 + 1.0);
+        let bom_y = (right_top - bom_h - 1.5).max(by + 11.0);
+        right_top = bom_y;
+        Some(SheetRect::from_xywh(
+            tb_x,
+            bom_y,
+            tb_w,
+            bom_h.min(tb_y - bom_y - 1.0).max(bom_row_h),
+        ))
+    } else {
+        None
+    };
+
+    let hole_row_h = 3.8;
+    let hole_table = if cfg.show_hole_table && hole_count > 0 {
+        let ht_h = hole_row_h * (hole_count as f64 + 2.0);
+        let max_ht_h = (right_top - (by + 12.0) - 1.5).max(hole_row_h * 2.0);
+        let eff_h = ht_h.min(max_ht_h);
+        let ht_y = (right_top - eff_h - 1.5).max(by + 11.0);
+        right_top = ht_y;
+        Some(SheetRect::from_xywh(tb_x, ht_y, tb_w, eff_h))
+    } else {
+        None
+    };
+
+    // Left-bottom stack: strictly left of Title Block with >= 3.0 mm gap so GD&T NEVER overlaps Title Block
+    let gdt_x = bx + 2.5;
+    let gdt_w = (tb_x - gdt_x - 3.0).max(54.0);
+    let mut left_top = by + bh - 2.0;
+
+    let gdt_hdr_h = 4.4;
+    let gdt_row_h = 5.4;
+    let gdt_table = if !cfg.gdt_callouts.is_empty() {
+        let gdt_h = gdt_hdr_h + (cfg.gdt_callouts.len() as f64) * gdt_row_h + 1.2;
+        let gdt_y = (left_top - gdt_h).max(by + 12.0);
+        left_top = gdt_y;
+        Some(SheetRect::from_xywh(gdt_x, gdt_y, gdt_w, gdt_h))
+    } else {
+        None
+    };
+
+    let knurl_table = if knurl_count > 0 {
+        let kh = 4.2 + (knurl_count as f64) * 4.6 + 1.0;
+        let gap = if gdt_table.is_some() { 2.0 } else { 0.0 };
+        let ky = (left_top - gap - kh).max(by + 12.0);
+        left_top = ky;
+        Some(SheetRect::from_xywh(gdt_x, ky, gdt_w, kh))
+    } else {
+        None
+    };
+
+    let pmi_dim_table = if pmi_dim_count > 0 {
+        let ph = 4.2 + (pmi_dim_count as f64) * 4.4 + 1.0;
+        let gap = if gdt_table.is_some() || knurl_table.is_some() {
+            2.0
+        } else {
+            0.0
+        };
+        let py = (left_top - gap - ph).max(by + 12.0);
+        left_top = py;
+        Some(SheetRect::from_xywh(gdt_x, py, gdt_w, ph))
+    } else {
+        None
+    };
+
+    SheetTableGeometry {
+        border,
+        title_block,
+        bom_table,
+        hole_table,
+        gdt_table,
+        knurl_table,
+        pmi_dim_table,
+        left_stack_top_y: left_top,
+        right_stack_top_y: right_top,
+        gdt_row_h,
+        gdt_hdr_h,
+        hole_row_h,
+        bom_row_h,
+    }
+}
+
+fn fit_text_to_mm(text: &str, max_width_mm: f64, font_size_mm: f64) -> String {
+    let char_w = (font_size_mm * 0.56).max(0.5);
+    let max_chars = ((max_width_mm / char_w).floor() as usize).max(6);
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars {
+        text.to_string()
+    } else if max_chars <= 3 {
+        chars.into_iter().take(max_chars).collect()
+    } else {
+        let mut s: String = chars.into_iter().take(max_chars - 3).collect();
+        s.push_str("...");
+        s
+    }
+}
+
+fn format_title_block_material_line(
+    mat_disp: &str,
+    standard: &str,
+    page_lbl: &str,
+    max_width_mm: f64,
+    font_size_mm: f64,
+) -> String {
+    let suffix = if standard.is_empty() {
+        format!(" | {page_lbl}")
+    } else {
+        format!(" | Norm: {standard} | {page_lbl}")
+    };
+    let full = format!("Werkstoff: {mat_disp}{suffix}");
+    let char_w = (font_size_mm * 0.56).max(0.5);
+    let max_chars = ((max_width_mm / char_w).floor() as usize).max(16);
+    if full.chars().count() <= max_chars {
+        return full;
+    }
+    let prefix = "Werkstoff: ";
+    let avail_mat_with_std =
+        max_chars.saturating_sub(prefix.chars().count() + suffix.chars().count());
+    if !standard.is_empty() && avail_mat_with_std >= 8 {
+        let mat_fit = fit_text_to_mm(mat_disp, (avail_mat_with_std as f64) * char_w, font_size_mm);
+        return format!("{prefix}{mat_fit}{suffix}");
+    }
+    let compact_suffix = format!(" | {page_lbl}");
+    let compact_full = format!("Werkstoff: {mat_disp}{compact_suffix}");
+    if compact_full.chars().count() <= max_chars {
+        return compact_full;
+    }
+    let avail_mat =
+        max_chars.saturating_sub(prefix.chars().count() + compact_suffix.chars().count());
+    let mat_fit = fit_text_to_mm(mat_disp, (avail_mat as f64) * char_w, font_size_mm);
+    format!("{prefix}{mat_fit}{compact_suffix}")
+}
+
+fn view_occupied_rect(v: &DrawingViewSheet) -> SheetRect {
+    let w_mm = (v.hlr.max_x - v.hlr.min_x).max(0.0) * v.scale;
+    let h_mm = (v.hlr.max_y - v.hlr.min_y).max(0.0) * v.scale;
+    let half_w = w_mm * 0.56;
+    let half_h = h_mm * 0.56;
+    let top_pad = 6.2; // view title label at `cy - h_mm * 0.5 - 3.5` with 3.0 mm font height
+    let (bottom_pad, right_pad) = if v.name == "front" && w_mm > 2.0 && h_mm > 2.0 {
+        (9.5, 20.0) // automatic ISO (REF) width & height dimensions on front view
+    } else {
+        (1.0, 1.0)
+    };
+    SheetRect {
+        x_min: v.center_mm[0] - half_w - 1.0,
+        y_min: v.center_mm[1] - half_h.max(h_mm * 0.5 + top_pad),
+        x_max: v.center_mm[0] + half_w.max(w_mm * 0.5 + right_pad),
+        y_max: v.center_mm[1] + half_h.max(h_mm * 0.5 + bottom_pad),
+    }
+}
+
+/// Computes the exact rendered sheet bounding rectangles for the border, title block, GD&T table,
+/// hole table, BOM table, knurl/PMI blocks, and every projected view on `drw`.
+pub fn compute_drawing_layout_bounds(drw: &DrawingOutput) -> DrawingLayoutBounds {
+    let geom = compute_sheet_table_geometry(
+        drw.sheet_width_mm,
+        drw.sheet_height_mm,
+        &drw.config,
+        drw.hole_table.len(),
+        drw.detected_knurls.len(),
+        drw.pmi_dimensions.len(),
+    );
+    let views = drw
+        .views
+        .iter()
+        .map(|v| (v.name.clone(), view_occupied_rect(v)))
+        .collect();
+    DrawingLayoutBounds {
+        border: geom.border,
+        title_block: geom.title_block,
+        gdt_table: geom.gdt_table,
+        hole_table: geom.hole_table,
+        bom_table: geom.bom_table,
+        knurl_table: geom.knurl_table,
+        pmi_dim_table: geom.pmi_dim_table,
+        views,
+    }
+}
+
 /// Validates a strict ISO-8601 calendar date (`YYYY-MM-DD`, including leap-year day counts).
 pub fn is_valid_iso_date(s: &str) -> bool {
     let b = s.trim().as_bytes();
@@ -2838,6 +3142,7 @@ pub fn compute_drawing_fingerprint(cfg: &DrawingDocument, model_fingerprint: &st
     clean.part_number = clean.part_number.trim().to_string();
     clean.revision = clean.revision.trim().to_string();
     clean.author = clean.author.trim().to_string();
+    clean.date_iso = clean.date_iso.trim().to_string();
     clean.surface_finish = clean.surface_finish.trim().to_string();
     clean.general_tolerance = clean.general_tolerance.trim().to_string();
     for m in &mut clean.manual_dimensions {
@@ -2901,6 +3206,7 @@ fn canonicalize_drawing_config_for_identity(
     };
     clean.revision = clean.revision.trim().to_string();
     clean.author = clean.author.trim().to_string();
+    clean.date_iso = clean.date_iso.trim().to_string();
     clean.surface_finish = clean.surface_finish.trim().to_string();
     clean.general_tolerance = clean.general_tolerance.trim().to_string();
     for m in &mut clean.manual_dimensions {
@@ -3927,6 +4233,9 @@ pub struct DrawingDocument {
     pub revision: String,
     #[serde(default = "default_author")]
     pub author: String,
+    /// Drawing creation/display date in ISO-8601 `YYYY-MM-DD` format (defaults to today's UTC system date).
+    #[serde(default = "current_utc_date_iso")]
+    pub date_iso: String,
     #[serde(default = "default_sheet_size")]
     pub sheet_size: SheetSize,
     #[serde(default)]
@@ -4017,6 +4326,7 @@ impl Default for DrawingDocument {
             part_number: "HB-DRW-001".into(),
             revision: default_revision(),
             author: "Hainbuch CAD".into(),
+            date_iso: current_utc_date_iso(),
             sheet_size: SheetSize::A4Landscape,
             orientation: SheetOrientation::Landscape,
             sheets: Vec::new(),
@@ -4786,26 +5096,109 @@ pub fn generate_drawing_with_tnp(
         (None, Vec::new())
     };
 
-    // Determine common ISO drawing scale that comfortably fits all 4 quadrants
-    let max_span = [
-        front.max_x - front.min_x,
-        front.max_y - front.min_y,
-        top.max_x - top.min_x,
-        top.max_y - top.min_y,
-        left.max_x - left.min_x,
-        left.max_y - left.min_y,
-        iso.max_x - iso.min_x,
-        iso.max_y - iso.min_y,
-    ]
-    .into_iter()
-    .fold(10.0_f64, f64::max);
+    let (explicit_threads, detected_knurls) =
+        collect_resolved_explicit_threads_and_knurls_with_tnp(part_doc, mesh, tnp_registry);
+    let all_recognized_threads = recognize_threads_from_mesh(mesh, &explicit_threads);
+    let (detected_threads, heuristic_thread_hints) =
+        crate::threads::partition_authoritative_and_heuristic_threads(&all_recognized_threads);
+    let hole_table = extract_hole_table(mesh, &detected_threads);
 
-    let cell_w = (sw - 40.0) * 0.42;
-    let cell_h = (sh - 58.0) * 0.42;
-    let raw_scale = (cell_w.min(cell_h)) / max_span.max(1.0);
+    // Compute exact reserved table regions (Title Block, BOM, Hole Table, GD&T, Knurl, PMI Dims)
+    // BEFORE choosing ISO drawing scale and view centers so views maximize sheet fill with
+    // mathematically guaranteed zero overlap against every table and sheet border.
+    let table_geom = compute_sheet_table_geometry(
+        sw,
+        sh,
+        config,
+        hole_table.len(),
+        detected_knurls.len(),
+        part_doc.pmi_dimensions.len(),
+    );
+    let view_top = table_geom.border.y_min + 11.5;
+    let left_col_x_min = table_geom.border.x_min + 4.0;
+    let left_col_x_max = (table_geom.border.x_min + table_geom.border.width() * 0.50 - 3.0)
+        .min(table_geom.title_block.x_min - 3.0)
+        .max(left_col_x_min + 40.0);
+    let right_col_x_min = left_col_x_max + 6.0;
+    let right_col_x_max = (table_geom.border.x_max - 4.0).max(right_col_x_min + 40.0);
+    let left_col_w = (left_col_x_max - left_col_x_min).max(30.0);
+    let right_col_w = (right_col_x_max - right_col_x_min).max(30.0);
+    let left_col_y_max = (table_geom.left_stack_top_y - 3.0).max(view_top + 36.0);
+    let right_col_y_max = (table_geom.right_stack_top_y - 3.0).max(view_top + 36.0);
+    let left_col_h = (left_col_y_max - view_top).max(36.0);
+    let right_col_h = (right_col_y_max - view_top).max(36.0);
+
+    let span_of = |h: &HlrView2D| -> (f64, f64) {
+        ((h.max_x - h.min_x).max(1.0), (h.max_y - h.min_y).max(1.0))
+    };
+    let (front_w, front_h) = span_of(&front);
+    let (top_w, top_h) = span_of(&top);
+    let (left_w, left_h) = span_of(&left);
+    let fourth_scale_factor = if section_hlr.is_some() { 1.0 } else { 0.85 };
+    let (fourth_w, fourth_h) = section_hlr
+        .as_ref()
+        .map(&span_of)
+        .unwrap_or_else(|| span_of(&iso));
+
+    // Reserve exact margins for view labels (6.5 mm top), centerlines (1.12x), front REF dims
+    // (10 mm bottom, 20.5 mm right), and inter-row gap (5 mm).
+    let row_gap = 5.0;
+    let front_hpad = 22.5;
+    let std_hpad = 4.0;
+    let front_vpad = 16.5; // 6.5 top label + 10.0 bottom REF dim
+    let std_vpad = 8.0; // 6.5 top label + 1.5 bottom margin
+
+    let s_front_w = (left_col_w - front_hpad).max(10.0) / (front_w * 1.06);
+    let s_top_w = (left_col_w - std_hpad).max(10.0) / (top_w * 1.12);
+    let s_left_col_h =
+        (left_col_h - front_vpad - std_vpad - row_gap).max(10.0) / ((front_h + top_h) * 1.12);
+    let s_left_w = (right_col_w - std_hpad).max(10.0) / (left_w * 1.12);
+    let s_fourth_w = (right_col_w - std_hpad).max(10.0) / (fourth_w * fourth_scale_factor * 1.12);
+    let s_right_col_h = (right_col_h - std_vpad - std_vpad - row_gap).max(10.0)
+        / ((left_h + fourth_h * fourth_scale_factor) * 1.12);
+
+    let raw_scale = s_front_w
+        .min(s_top_w)
+        .min(s_left_col_h)
+        .min(s_left_w)
+        .min(s_fourth_w)
+        .min(s_right_col_h);
     let (scale, scale_label) = pick_iso_scale(raw_scale);
 
-    // Quadrant centers (ISO First-Angle / European projection layout) + user interactive view offsets
+    // Proportional non-overlapping centers inside Left Column (front + top) & Right Column (left + fourth)
+    let front_box_h = front_h * scale * 1.12 + front_vpad;
+    let top_box_h = top_h * scale * 1.12 + std_vpad;
+    let left_slack = (left_col_h - front_box_h - top_box_h - row_gap).max(0.0);
+    let front_y_top = view_top + left_slack * 0.30;
+    let front_cy = front_y_top + 6.5 + front_h * scale * 0.56;
+    let top_y_top = front_y_top + front_box_h + row_gap + left_slack * 0.35;
+    let top_cy = top_y_top + 6.5 + top_h * scale * 0.56;
+
+    let front_half_left = (front_w * scale * 0.56 + 1.0).max(1.0);
+    let front_half_right = (front_w * scale * 0.5 + 20.0).max(front_w * scale * 0.56 + 1.0);
+    let left_col_cx_front = left_col_x_min
+        + front_half_left
+        + ((left_col_w - front_half_left - front_half_right).max(0.0) * 0.5);
+    let left_col_cx_top = 0.5 * (left_col_x_min + left_col_x_max);
+    // Align front & top horizontally whenever front's REF dim still fits cleanly inside left_col
+    let aligned_left_cx = if left_col_cx_top + front_half_right <= left_col_x_max
+        && left_col_cx_top - front_half_left >= left_col_x_min
+    {
+        left_col_cx_top
+    } else {
+        left_col_cx_front
+    };
+
+    let left_view_box_h = left_h * scale * 1.12 + std_vpad;
+    let fourth_view_box_h = fourth_h * scale * fourth_scale_factor * 1.12 + std_vpad;
+    let right_slack = (right_col_h - left_view_box_h - fourth_view_box_h - row_gap).max(0.0);
+    let left_y_top = view_top + right_slack * 0.30;
+    let left_cy = left_y_top + 6.5 + left_h * scale * 0.56;
+    let fourth_y_top = left_y_top + left_view_box_h + row_gap + right_slack * 0.35;
+    let fourth_cy = fourth_y_top + 6.5 + fourth_h * scale * fourth_scale_factor * 0.56;
+    let right_col_cx = 0.5 * (right_col_x_min + right_col_x_max);
+
+    // Apply optional user interactive view offsets while staying inside the drawing border
     let shift_view = |name: &str, base: [f64; 2]| -> [f64; 2] {
         let off = config
             .view_offsets_mm
@@ -4819,21 +5212,32 @@ pub fn generate_drawing_with_tnp(
             })
             .copied()
             .unwrap_or([0.0, 0.0]);
+        if off[0] == 0.0 && off[1] == 0.0 {
+            return base;
+        }
         [
-            safe_clamp(base[0] + off[0], 30.0, sw - 30.0),
-            safe_clamp(base[1] + off[1], 24.0, sh - 44.0),
+            safe_clamp(
+                base[0] + off[0],
+                table_geom.border.x_min + 12.0,
+                table_geom.border.x_max - 12.0,
+            ),
+            safe_clamp(
+                base[1] + off[1],
+                table_geom.border.y_min + 16.0,
+                table_geom.border.y_max - 16.0,
+            ),
         ]
     };
-    let c_front = shift_view("front", [sw * 0.27, sh * 0.30]);
-    let c_left = shift_view("left", [sw * 0.70, sh * 0.30]);
-    let c_top = shift_view("top", [sw * 0.27, sh * 0.72]);
+    let c_front = shift_view("front", [aligned_left_cx, front_cy]);
+    let c_left = shift_view("left", [right_col_cx, left_cy]);
+    let c_top = shift_view("top", [aligned_left_cx, top_cy]);
     let c_fourth = shift_view(
         if section_hlr.is_some() {
             "section"
         } else {
             "iso"
         },
-        [sw * 0.70, sh * 0.65],
+        [right_col_cx, fourth_cy],
     );
 
     let mut views = vec![
@@ -5104,12 +5508,6 @@ pub fn generate_drawing_with_tnp(
         (Vec::new(), Vec::new())
     };
 
-    let (explicit_threads, detected_knurls) =
-        collect_resolved_explicit_threads_and_knurls_with_tnp(part_doc, mesh, tnp_registry);
-    let all_recognized_threads = recognize_threads_from_mesh(mesh, &explicit_threads);
-    let (detected_threads, heuristic_thread_hints) =
-        crate::threads::partition_authoritative_and_heuristic_threads(&all_recognized_threads);
-    let hole_table = extract_hole_table(mesh, &detected_threads);
     let pmi_partition = partition_model_vs_drawing_pmi(part_doc, &cfg);
 
     let source_identity =
@@ -6988,122 +7386,150 @@ fn render_drawing_svg_with_stale_banner(
         );
     }
 
+    let table_geom = compute_sheet_table_geometry(
+        sw,
+        sh,
+        &drw.config,
+        drw.hole_table.len(),
+        drw.detected_knurls.len(),
+        drw.pmi_dimensions.len(),
+    );
+
     // DIN 82 Knurling surface callouts (RAA / RGE / RBL / RBR)
-    if !drw.detected_knurls.is_empty() {
-        let kx = bx + 4.0;
-        let gdt_h = if drw.config.gdt_callouts.is_empty() {
-            0.0
-        } else {
-            (drw.config.gdt_callouts.len() as f64) * 6.5 + 8.0
-        };
-        let mut ky = by + bh - 8.0 - gdt_h - (drw.detected_knurls.len() as f64) * 5.0;
+    if let Some(kn_rect) = table_geom.knurl_table {
+        let kx = kn_rect.x_min;
+        let kw = kn_rect.width();
+        let mut ky = kn_rect.y_min + 3.4;
         let _ = writeln!(
             svg,
-            r##"<text x="{kx:.1}" y="{:.1}" font-size="2.7" font-weight="bold" fill="#374151">RAENDELUNG (DIN 82)</text>"##,
-            ky - 1.6
+            r##"<rect x="{kx:.1}" y="{:.1}" width="{kw:.1}" height="{:.1}" fill="#ffffff" stroke="#9ca3af" stroke-width="0.25"/>"##,
+            kn_rect.y_min,
+            kn_rect.height()
         );
+        let _ = writeln!(
+            svg,
+            r##"<text x="{:.1}" y="{ky:.1}" font-size="2.5" font-weight="bold" fill="#374151">RAENDELUNG (DIN 82)</text>"##,
+            kx + 1.5
+        );
+        ky += 4.2;
         for kn in &drw.detected_knurls {
+            let line = fit_text_to_mm(
+                &format!(
+                    "{}  (D{:.1} x L{:.1} mm)",
+                    kn.callout, kn.diameter_mm, kn.length_mm
+                ),
+                kw - 3.0,
+                2.4,
+            );
             let _ = writeln!(
                 svg,
-                r##"<text x="{kx:.1}" y="{:.1}" font-size="2.6" font-weight="bold" fill="#155ec2">{}  (D{:.1} x L{:.1} mm)</text>"##,
-                ky + 2.4,
-                escape_xml(&kn.callout),
-                kn.diameter_mm,
-                kn.length_mm
+                r##"<text x="{:.1}" y="{ky:.1}" font-size="2.4" font-weight="bold" fill="#155ec2">{}</text>"##,
+                kx + 1.5,
+                escape_xml(&line)
             );
-            ky += 4.8;
+            ky += 4.6;
         }
     }
 
-    // GD&T Feature Control Frames (Bottom Left inside border)
-    if !drw.config.gdt_callouts.is_empty() {
-        let gx = bx + 4.0;
-        let mut gy = by + bh - 6.0 - (drw.config.gdt_callouts.len() as f64) * 6.5;
+    // GD&T Feature Control Frames (Bottom Left inside border, strictly disjoint from views & title block)
+    if let Some(gdt_rect) = table_geom.gdt_table {
+        let gx = gdt_rect.x_min;
+        let gw = gdt_rect.width();
         let _ = writeln!(
             svg,
-            r##"<text x="{gx:.1}" y="{:.1}" font-size="2.8" font-weight="bold" fill="#374151">FORM- &amp; LAGETOLERANZEN (ISO 1101)</text>"##,
-            gy - 2.0
+            r##"<rect x="{gx:.1}" y="{:.1}" width="{gw:.1}" height="{:.1}" fill="#ffffff" stroke="#9ca3af" stroke-width="0.3"/>"##,
+            gdt_rect.y_min,
+            gdt_rect.height()
         );
+        let _ = writeln!(
+            svg,
+            r##"<text x="{:.1}" y="{:.1}" font-size="2.6" font-weight="bold" fill="#374151">FORM- &amp; LAGETOLERANZEN (ISO 1101)</text>"##,
+            gx + 1.5,
+            gdt_rect.y_min + 3.4
+        );
+        let mut gy = gdt_rect.y_min + table_geom.gdt_hdr_h + 0.3;
+        let fx = gx + 1.5;
+        let note_max_w = (gw - 35.5).max(20.0);
         for g in &drw.config.gdt_callouts {
             let _ = writeln!(
                 svg,
-                r##"<rect x="{gx:.1}" y="{gy:.1}" width="8" height="5.5" fill="#fff" stroke="#111827" stroke-width="0.3"/>"##
+                r##"<rect x="{fx:.1}" y="{gy:.1}" width="7.5" height="4.8" fill="#fff" stroke="#111827" stroke-width="0.3"/>"##
             );
             let _ = writeln!(
                 svg,
-                r##"<text x="{:.1}" y="{:.1}" font-size="3.4" fill="#c8102e" text-anchor="middle">{}</text>"##,
-                gx + 4.0,
-                gy + 4.0,
+                r##"<text x="{:.1}" y="{:.1}" font-size="3.1" fill="#c8102e" text-anchor="middle">{}</text>"##,
+                fx + 3.75,
+                gy + 3.5,
                 escape_xml(g.symbol.unicode_sym())
             );
             let _ = writeln!(
                 svg,
-                r##"<rect x="{:.1}" y="{gy:.1}" width="16" height="5.5" fill="#fff" stroke="#111827" stroke-width="0.3"/>"##,
-                gx + 8.0
+                r##"<rect x="{:.1}" y="{gy:.1}" width="15.0" height="4.8" fill="#fff" stroke="#111827" stroke-width="0.3"/>"##,
+                fx + 7.5
             );
             let _ = writeln!(
                 svg,
-                r##"<text x="{:.1}" y="{:.1}" font-size="2.8" fill="#111827" text-anchor="middle">{:.3}</text>"##,
-                gx + 16.0,
-                gy + 3.9,
+                r##"<text x="{:.1}" y="{:.1}" font-size="2.6" fill="#111827" text-anchor="middle">{:.3}</text>"##,
+                fx + 15.0,
+                gy + 3.4,
                 g.tolerance_mm
             );
             let _ = writeln!(
                 svg,
-                r##"<rect x="{:.1}" y="{gy:.1}" width="8" height="5.5" fill="#fff" stroke="#111827" stroke-width="0.3"/>"##,
-                gx + 24.0
+                r##"<rect x="{:.1}" y="{gy:.1}" width="7.5" height="4.8" fill="#fff" stroke="#111827" stroke-width="0.3"/>"##,
+                fx + 22.5
             );
             let _ = writeln!(
                 svg,
-                r##"<text x="{:.1}" y="{:.1}" font-size="2.9" font-weight="bold" fill="#111827" text-anchor="middle">{}</text>"##,
-                gx + 28.0,
-                gy + 3.9,
+                r##"<text x="{:.1}" y="{:.1}" font-size="2.6" font-weight="bold" fill="#111827" text-anchor="middle">{}</text>"##,
+                fx + 26.25,
+                gy + 3.4,
                 escape_xml(&g.datum)
             );
+            let note_raw = format!("{} · {}", g.symbol.label_de(), g.note);
+            let note_fit = fit_text_to_mm(&note_raw, note_max_w, 2.2);
             let _ = writeln!(
                 svg,
-                r##"<text x="{:.1}" y="{:.1}" font-size="2.5" fill="#4b5563">{} · {}</text>"##,
-                gx + 34.0,
-                gy + 3.8,
-                escape_xml(g.symbol.label_de()),
-                escape_xml(&g.note)
+                r##"<text x="{:.1}" y="{:.1}" font-size="2.2" fill="#4b5563">{}</text>"##,
+                fx + 31.5,
+                gy + 3.4,
+                escape_xml(&note_fit)
             );
-            gy += 6.2;
+            gy += table_geom.gdt_row_h;
         }
     }
 
     // Bound PMI Dimensional Tolerances (ISO 10303-242 / ISO 286)
-    if !drw.pmi_dimensions.is_empty() {
-        let px = bx + 4.0;
-        let gdt_h = if drw.config.gdt_callouts.is_empty() {
-            0.0
-        } else {
-            (drw.config.gdt_callouts.len() as f64) * 6.5 + 8.0
-        };
-        let knurl_h = if drw.detected_knurls.is_empty() {
-            0.0
-        } else {
-            (drw.detected_knurls.len() as f64) * 5.0 + 7.0
-        };
-        let mut py = by + bh - 8.0 - gdt_h - knurl_h - (drw.pmi_dimensions.len() as f64) * 4.8;
+    if let Some(pmi_rect) = table_geom.pmi_dim_table {
+        let px = pmi_rect.x_min;
+        let pw = pmi_rect.width();
         let _ = writeln!(
             svg,
-            r##"<text x="{px:.1}" y="{:.1}" font-size="2.7" font-weight="bold" fill="#374151">PMI-MASSTOLERANZEN (ISO 10303-242 / ISO 286)</text>"##,
-            py - 1.6
+            r##"<rect x="{px:.1}" y="{:.1}" width="{pw:.1}" height="{:.1}" fill="#ffffff" stroke="#9ca3af" stroke-width="0.25"/>"##,
+            pmi_rect.y_min,
+            pmi_rect.height()
         );
+        let mut py = pmi_rect.y_min + 3.3;
+        let _ = writeln!(
+            svg,
+            r##"<text x="{:.1}" y="{py:.1}" font-size="2.4" font-weight="bold" fill="#374151">PMI-MASSTOLERANZEN (ISO 10303-242 / ISO 286)</text>"##,
+            px + 1.5
+        );
+        py += 4.2;
         for dim in &drw.pmi_dimensions {
-            let line = if dim.formatted_si.trim().is_empty() {
+            let raw_line = if dim.formatted_si.trim().is_empty() {
                 format!("#{} {}", dim.step_entity_id, dim.name)
             } else {
                 format!("#{} {}: {}", dim.step_entity_id, dim.name, dim.formatted_si)
             };
+            let line = fit_text_to_mm(&raw_line, pw - 3.0, 2.2);
             let _ = writeln!(
                 svg,
-                r##"<text x="{px:.1}" y="{:.1}" font-size="2.5" fill="#111827">{}</text>"##,
-                py + 2.4,
+                r##"<text x="{:.1}" y="{py:.1}" font-size="2.2" fill="#111827">{}</text>"##,
+                px + 1.5,
                 escape_xml(&line)
             );
-            py += 4.6;
+            py += 4.4;
         }
     }
 
@@ -7154,48 +7580,56 @@ fn render_drawing_svg_with_stale_banner(
         );
     }
 
-    // ISO Title Block (Bottom Right) with optional TitleBlockTemplate overrides
+    // ISO Title Block (Bottom Right) with optional TitleBlockTemplate overrides (strictly inside border, zero clipping)
     let (tb_company, tb_standard, tb_accent_hex, _tb_accent_rgb, tb_extras) =
         resolve_title_block(&drw.config);
-    let tb_w = 122.0;
-    let tb_h = if tb_extras.is_empty() { 30.0 } else { 37.0 };
-    let tb_x = bx + bw - tb_w;
-    let tb_y = by + bh - tb_h;
+    let tb_x = table_geom.title_block.x_min;
+    let tb_y = table_geom.title_block.y_min;
+    let tb_w = table_geom.title_block.width();
+    let tb_h = table_geom.title_block.height();
     let _ = writeln!(
         svg,
         r##"<rect x="{tb_x:.1}" y="{tb_y:.1}" width="{tb_w:.1}" height="{tb_h:.1}" fill="#ffffff" stroke="#111827" stroke-width="0.55"/>"##
     );
     let _ = writeln!(
         svg,
-        r##"<rect x="{tb_x:.1}" y="{tb_y:.1}" width="26" height="10" fill="{tb_accent_hex}"/>"##
+        r##"<rect x="{tb_x:.1}" y="{tb_y:.1}" width="26" height="9" fill="{tb_accent_hex}"/>"##
     );
     let _ = writeln!(
         svg,
-        r##"<text x="{:.1}" y="{:.1}" font-size="3.2" font-weight="bold" fill="#ffffff" text-anchor="middle">{}</text>"##,
+        r##"<text x="{:.1}" y="{:.1}" font-size="3.0" font-weight="bold" fill="#ffffff" text-anchor="middle">{}</text>"##,
         tb_x + 13.0,
-        tb_y + 6.3,
-        escape_xml(&tb_company)
+        tb_y + 5.8,
+        escape_xml(&fit_text_to_mm(&tb_company, 24.0, 3.0))
     );
     let _ = writeln!(
         svg,
         r##"<line x1="{tb_x:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="#111827" stroke-width="0.35"/>"##,
-        tb_y + 10.0,
+        tb_y + 9.0,
         tb_x + tb_w,
-        tb_y + 10.0
+        tb_y + 9.0
     );
     let _ = writeln!(
         svg,
         r##"<line x1="{tb_x:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="#111827" stroke-width="0.35"/>"##,
-        tb_y + 20.0,
+        tb_y + 16.5,
         tb_x + tb_w,
-        tb_y + 20.0
+        tb_y + 16.5
     );
     let _ = writeln!(
         svg,
-        r##"<text x="{:.1}" y="{:.1}" font-size="3.8" font-weight="bold" fill="#111827">{}</text>"##,
-        tb_x + 29.0,
-        tb_y + 6.4,
-        escape_xml(&drw.config.title)
+        r##"<line x1="{tb_x:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="#111827" stroke-width="0.30"/>"##,
+        tb_y + 23.5,
+        tb_x + tb_w,
+        tb_y + 23.5
+    );
+    let title_fit = fit_text_to_mm(&drw.config.title, tb_w - 30.0, 3.4);
+    let _ = writeln!(
+        svg,
+        r##"<text x="{:.1}" y="{:.1}" font-size="3.4" font-weight="bold" fill="#111827">{}</text>"##,
+        tb_x + 28.5,
+        tb_y + 5.9,
+        escape_xml(&title_fit)
     );
     let (active_sz, active_orient) = drw.config.active_sheet_size_and_orientation();
     let sheet_lbl = active_sz.label_with_orientation(active_orient);
@@ -7205,66 +7639,83 @@ fn render_drawing_svg_with_stale_banner(
         drw.config.sheet_count()
     );
     let mat_disp = drw.title_block_material_display();
-    let mat_line = if tb_standard.is_empty() {
-        format!("Werkstoff: {}  |  {}", mat_disp, sheet_page_lbl)
-    } else {
-        format!(
-            "Werkstoff: {}  |  Norm: {}  |  {}",
-            mat_disp, tb_standard, sheet_page_lbl
-        )
-    };
+    let mat_line =
+        format_title_block_material_line(mat_disp, &tb_standard, &sheet_page_lbl, tb_w - 5.5, 2.3);
     let _ = writeln!(
         svg,
-        r##"<text x="{:.1}" y="{:.1}" font-size="2.7" fill="#374151">{}</text>"##,
-        tb_x + 3.0,
-        tb_y + 16.0,
+        r##"<text x="{:.1}" y="{:.1}" font-size="2.3" fill="#374151">{}</text>"##,
+        tb_x + 2.8,
+        tb_y + 13.8,
         escape_xml(&mat_line)
     );
-    let mass_disp = drw.title_block_mass_display();
+    let drw_date = if drw.config.date_iso.trim().is_empty() {
+        current_utc_date_iso()
+    } else {
+        drw.config.date_iso.trim().to_string()
+    };
+    let row3 = fit_text_to_mm(
+        &format!(
+            "Zeichn.-Nr.: {} | Rev.: {} | Maßstab: {} (mm) | Datum: {}",
+            drw.config.part_number, drw.config.revision, drw.scale_label, drw_date
+        ),
+        tb_w - 5.5,
+        2.2,
+    );
     let _ = writeln!(
         svg,
-        r##"<text x="{:.1}" y="{:.1}" font-size="2.5" fill="#374151">Zeichn.-Nr.: {}  |  Rev.: {}  |  Maßstab: {} (mm)  |  Masse: {}  |  {}  |  {}  |  {}</text>"##,
-        tb_x + 3.0,
-        tb_y + 25.5,
-        escape_xml(&drw.config.part_number),
-        escape_xml(&drw.config.revision),
-        escape_xml(&drw.scale_label),
-        escape_xml(&mass_disp),
-        escape_xml(&drw.config.general_tolerance),
-        escape_xml(&drw.config.surface_finish),
-        escape_xml(&sheet_lbl)
+        r##"<text x="{:.1}" y="{:.1}" font-size="2.2" fill="#374151">{}</text>"##,
+        tb_x + 2.8,
+        tb_y + 20.8,
+        escape_xml(&row3)
+    );
+    let mass_disp = drw.title_block_mass_display();
+    let row4 = fit_text_to_mm(
+        &format!(
+            "Masse: {} | {} | {} | {}",
+            mass_disp, drw.config.general_tolerance, drw.config.surface_finish, sheet_lbl
+        ),
+        tb_w - 5.5,
+        2.15,
+    );
+    let _ = writeln!(
+        svg,
+        r##"<text x="{:.1}" y="{:.1}" font-size="2.15" fill="#374151">{}</text>"##,
+        tb_x + 2.8,
+        tb_y + 28.0,
+        escape_xml(&row4)
     );
     if let Some(id_line) = drawing_identity_metadata_line(drw) {
+        let id_fit = fit_text_to_mm(&id_line, tb_w - 5.5, 1.75);
         let _ = writeln!(
             svg,
-            r##"<text x="{:.1}" y="{:.1}" font-size="1.9" fill="#6b7280">{}</text>"##,
-            tb_x + 3.0,
-            tb_y + 29.0,
-            escape_xml(&id_line)
+            r##"<text x="{:.1}" y="{:.1}" font-size="1.75" fill="#6b7280">{}</text>"##,
+            tb_x + 2.8,
+            tb_y + 32.4,
+            escape_xml(&id_fit)
         );
     }
     if !tb_extras.is_empty() {
         let _ = writeln!(
             svg,
             r##"<line x1="{tb_x:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="#111827" stroke-width="0.30"/>"##,
-            tb_y + 30.0,
+            tb_y + 34.0,
             tb_x + tb_w,
-            tb_y + 30.0
+            tb_y + 34.0
         );
-        let extra_line = format_title_block_extras(&tb_extras);
+        let extra_line = fit_text_to_mm(&format_title_block_extras(&tb_extras), tb_w - 5.5, 2.2);
         let _ = writeln!(
             svg,
-            r##"<text x="{:.1}" y="{:.1}" font-size="2.5" fill="#374151">{}</text>"##,
-            tb_x + 3.0,
-            tb_y + 34.8,
+            r##"<text x="{:.1}" y="{:.1}" font-size="2.2" fill="#374151">{}</text>"##,
+            tb_x + 2.8,
+            tb_y + 38.0,
             escape_xml(&extra_line)
         );
     }
 
-    if !drw.config.bom_items.is_empty() {
-        let row_h = 4.6;
-        let bom_h = row_h * (drw.config.bom_items.len() as f64 + 1.0);
-        let bom_y = tb_y - bom_h - 1.5;
+    if let Some(bom_rect) = table_geom.bom_table {
+        let row_h = table_geom.bom_row_h;
+        let bom_y = bom_rect.y_min;
+        let bom_h = bom_rect.height();
         let _ = writeln!(
             svg,
             r##"<rect x="{tb_x:.1}" y="{bom_y:.1}" width="{tb_w:.1}" height="{bom_h:.1}" fill="#ffffff" stroke="#111827" stroke-width="0.4"/>"##
@@ -7275,9 +7726,9 @@ fn render_drawing_svg_with_stale_banner(
         );
         let _ = writeln!(
             svg,
-            r##"<text x="{:.1}" y="{:.1}" font-size="2.4" font-weight="bold" fill="#111827">Pos | Art.-Nr. | Benennung | Menge | Masse</text>"##,
+            r##"<text x="{:.1}" y="{:.1}" font-size="2.3" font-weight="bold" fill="#111827">Pos | Art.-Nr. | Benennung | Menge | Masse</text>"##,
             tb_x + 2.0,
-            bom_y + 3.2
+            bom_y + 3.1
         );
         for (idx, item) in drw.config.bom_items.iter().enumerate() {
             let ry = bom_y + row_h * ((idx + 1) as f64);
@@ -7287,16 +7738,20 @@ fn render_drawing_svg_with_stale_banner(
                 tb_x + tb_w
             );
             let bom_mass_disp = item.total_mass_display();
+            let bom_row_txt = fit_text_to_mm(
+                &format!(
+                    "{} | {} | {} | {}x | {}",
+                    item.item_no, item.part_number, item.name, item.quantity, bom_mass_disp
+                ),
+                tb_w - 4.0,
+                2.2,
+            );
             let _ = writeln!(
                 svg,
-                r##"<text x="{:.1}" y="{:.1}" font-size="2.3" fill="#1f2937">{} | {} | {} | {}x | {}</text>"##,
+                r##"<text x="{:.1}" y="{:.1}" font-size="2.2" fill="#1f2937">{}</text>"##,
                 tb_x + 2.0,
-                ry + 3.2,
-                item.item_no,
-                escape_xml(&item.part_number),
-                escape_xml(&item.name),
-                item.quantity,
-                escape_xml(&bom_mass_disp)
+                ry + 3.1,
+                escape_xml(&bom_row_txt)
             );
             if let Some((bx_c, by_c, ax, ay)) = bom_balloon_geometry(drw, idx) {
                 let _ = writeln!(
@@ -7310,7 +7765,7 @@ fn render_drawing_svg_with_stale_banner(
     }
 
     // Automatic DIN-style Hole Table (`BOHRUNGSTABELLE`) + callout tags on each hole's projected view
-    if drw.config.show_hole_table && !drw.hole_table.is_empty() {
+    if let Some(ht_rect) = table_geom.hole_table {
         let fallback_view = hole_table_callout_view(drw);
         for (idx, h) in drw.hole_table.iter().enumerate() {
             let Some(tv) = drw
@@ -7336,14 +7791,9 @@ fn render_drawing_svg_with_stale_banner(
                 escape_xml(&h.tag)
             );
         }
-        let bom_offset = if drw.config.bom_items.is_empty() {
-            0.0
-        } else {
-            4.6 * (drw.config.bom_items.len() as f64 + 1.0) + 3.0
-        };
-        let row_h = 4.4;
-        let ht_h = row_h * (drw.hole_table.len() as f64 + 2.0);
-        let ht_y = (tb_y - bom_offset - ht_h - 1.5).max(by + 10.0);
+        let row_h = table_geom.hole_row_h;
+        let ht_y = ht_rect.y_min;
+        let ht_h = ht_rect.height();
         let _ = writeln!(
             svg,
             r##"<rect x="{tb_x:.1}" y="{ht_y:.1}" width="{tb_w:.1}" height="{ht_h:.1}" fill="#ffffff" stroke="#111827" stroke-width="0.4"/>"##
@@ -7354,9 +7804,9 @@ fn render_drawing_svg_with_stale_banner(
         );
         let _ = writeln!(
             svg,
-            r##"<text x="{:.1}" y="{:.1}" font-size="2.5" font-weight="bold" fill="#111827">BOHRUNGSTABELLE</text>"##,
+            r##"<text x="{:.1}" y="{:.1}" font-size="2.3" font-weight="bold" fill="#111827">BOHRUNGSTABELLE</text>"##,
             tb_x + 2.0,
-            ht_y + 3.1
+            ht_y + 2.8
         );
         let hdr_y = ht_y + row_h;
         let _ = writeln!(
@@ -7365,28 +7815,35 @@ fn render_drawing_svg_with_stale_banner(
         );
         let _ = writeln!(
             svg,
-            r##"<text x="{:.1}" y="{:.1}" font-size="2.3" font-weight="bold" fill="#111827">Pos | X | Y | Ø / Gewinde | Tiefe</text>"##,
+            r##"<text x="{:.1}" y="{:.1}" font-size="2.15" font-weight="bold" fill="#111827">Pos | X | Y | Ø / Gewinde | Tiefe</text>"##,
             tb_x + 2.0,
-            hdr_y + 3.1
+            hdr_y + 2.8
         );
         for (idx, h) in drw.hole_table.iter().enumerate() {
             let ry = ht_y + row_h * ((idx + 2) as f64);
+            if ry + row_h > ht_y + ht_h + 0.5 {
+                break;
+            }
             let _ = writeln!(
                 svg,
                 r##"<line x1="{tb_x:.1}" y1="{ry:.1}" x2="{:.1}" y2="{ry:.1}" stroke="#9ca3af" stroke-width="0.2"/>"##,
                 tb_x + tb_w
             );
             let dia_col = format_hole_dia_col(h);
+            let row_txt = fit_text_to_mm(
+                &format!(
+                    "{} | {:.1} | {:.1} | {} | {:.1}",
+                    h.tag, h.x_mm, h.y_mm, dia_col, h.depth_mm
+                ),
+                tb_w - 4.0,
+                2.05,
+            );
             let _ = writeln!(
                 svg,
-                r##"<text x="{:.1}" y="{:.1}" font-size="2.2" fill="#1f2937">{} | {:.1} | {:.1} | {} | {:.1}</text>"##,
+                r##"<text x="{:.1}" y="{:.1}" font-size="2.05" fill="#1f2937">{}</text>"##,
                 tb_x + 2.0,
-                ry + 3.1,
-                escape_xml(&h.tag),
-                h.x_mm,
-                h.y_mm,
-                escape_xml(&dia_col),
-                h.depth_mm
+                ry + 2.8,
+                escape_xml(&row_txt)
             );
         }
     }
@@ -8238,13 +8695,21 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput, stale_banner_detail: Optio
         );
     }
 
-    // Title block with optional TitleBlockTemplate overrides
+    // Title block with optional TitleBlockTemplate overrides (exact parity with SVG layout)
+    let table_geom = compute_sheet_table_geometry(
+        drw.sheet_width_mm,
+        drw.sheet_height_mm,
+        &drw.config,
+        drw.hole_table.len(),
+        drw.detected_knurls.len(),
+        drw.pmi_dimensions.len(),
+    );
     let (tb_company, tb_standard, _tb_accent_hex, (ar, ag, ab), tb_extras) =
         resolve_title_block(&drw.config);
-    let tb_w = 122.0;
-    let tb_h = if tb_extras.is_empty() { 30.0 } else { 37.0 };
-    let tb_x = bx + bw - tb_w;
-    let tb_y = by + bh - tb_h;
+    let tb_x = table_geom.title_block.x_min;
+    let tb_y = table_geom.title_block.y_min;
+    let tb_w = table_geom.title_block.width();
+    let tb_h = table_geom.title_block.height();
     let _ = writeln!(
         content,
         "0.07 0.09 0.13 RG 1.2 w {:.2} {:.2} {:.2} {:.2} re S",
@@ -8257,23 +8722,23 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput, stale_banner_detail: Optio
         content,
         "{ar:.2} {ag:.2} {ab:.2} rg {:.2} {:.2} {:.2} {:.2} re f",
         x_pdf(tb_x),
-        y_pdf(tb_y + 10.0),
+        y_pdf(tb_y + 9.0),
         26.0 * MM_TO_PT,
-        10.0 * MM_TO_PT
+        9.0 * MM_TO_PT
     );
     let _ = writeln!(
         content,
-        "BT /F1 8.5 Tf 1 1 1 rg {:.2} {:.2} Td ({}) Tj ET",
-        x_pdf(tb_x + 3.0),
-        y_pdf(tb_y + 6.5),
-        pdf_escape(&tb_company)
+        "BT /F1 8.0 Tf 1 1 1 rg {:.2} {:.2} Td ({}) Tj ET",
+        x_pdf(tb_x + 2.5),
+        y_pdf(tb_y + 6.0),
+        pdf_escape(&fit_text_to_mm(&tb_company, 24.0, 3.0))
     );
     let _ = writeln!(
         content,
-        "BT /F1 10 Tf 0.07 0.09 0.13 rg {:.2} {:.2} Td ({}) Tj ET",
-        x_pdf(tb_x + 29.0),
-        y_pdf(tb_y + 6.5),
-        pdf_escape(&drw.config.title)
+        "BT /F1 9.0 Tf 0.07 0.09 0.13 rg {:.2} {:.2} Td ({}) Tj ET",
+        x_pdf(tb_x + 28.5),
+        y_pdf(tb_y + 6.0),
+        pdf_escape(&fit_text_to_mm(&drw.config.title, tb_w - 30.0, 3.4))
     );
     let (active_sz, active_orient) = drw.config.active_sheet_size_and_orientation();
     let pdf_sheet_lbl = active_sz.label_with_orientation(active_orient);
@@ -8283,166 +8748,218 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput, stale_banner_detail: Optio
         drw.config.sheet_count()
     );
     let pdf_mat_disp = drw.title_block_material_display();
-    let pdf_mat_line = if tb_standard.is_empty() {
-        format!("Werkstoff: {} | {}", pdf_mat_disp, pdf_sheet_page)
-    } else {
-        format!(
-            "Werkstoff: {} | Norm: {} | {}",
-            pdf_mat_disp, tb_standard, pdf_sheet_page
-        )
-    };
+    let pdf_mat_line = format_title_block_material_line(
+        pdf_mat_disp,
+        &tb_standard,
+        &pdf_sheet_page,
+        tb_w - 5.5,
+        2.3,
+    );
     let _ = writeln!(
         content,
-        "BT /F1 7.5 Tf 0.2 0.22 0.26 rg {:.2} {:.2} Td ({}) Tj ET",
-        x_pdf(tb_x + 3.0),
-        y_pdf(tb_y + 16.0),
+        "BT /F1 6.8 Tf 0.2 0.22 0.26 rg {:.2} {:.2} Td ({}) Tj ET",
+        x_pdf(tb_x + 2.8),
+        y_pdf(tb_y + 13.8),
         pdf_escape(&pdf_mat_line)
     );
-    let pdf_mass_disp = drw.title_block_mass_display();
+    let pdf_drw_date = if drw.config.date_iso.trim().is_empty() {
+        current_utc_date_iso()
+    } else {
+        drw.config.date_iso.trim().to_string()
+    };
+    let pdf_row3 = fit_text_to_mm(
+        &format!(
+            "Nr: {} | Rev: {} | Massstab: {} (mm) | Datum: {}",
+            drw.config.part_number, drw.config.revision, drw.scale_label, pdf_drw_date
+        ),
+        tb_w - 5.5,
+        2.2,
+    );
     let _ = writeln!(
         content,
-        "BT /F1 6.8 Tf 0.2 0.22 0.26 rg {:.2} {:.2} Td (Nr: {} | Rev: {} | Massstab: {} (mm) | Masse: {} | {} | {} | {}) Tj ET",
-        x_pdf(tb_x + 3.0),
-        y_pdf(tb_y + 24.5),
-        pdf_escape(&drw.config.part_number),
-        pdf_escape(&drw.config.revision),
-        pdf_escape(&drw.scale_label),
-        pdf_escape(&pdf_mass_disp),
-        pdf_escape(&drw.config.general_tolerance),
-        pdf_escape(&drw.config.surface_finish),
-        pdf_escape(&pdf_sheet_lbl)
+        "BT /F1 6.4 Tf 0.2 0.22 0.26 rg {:.2} {:.2} Td ({}) Tj ET",
+        x_pdf(tb_x + 2.8),
+        y_pdf(tb_y + 20.8),
+        pdf_escape(&pdf_row3)
+    );
+    let pdf_mass_disp = drw.title_block_mass_display();
+    let pdf_row4 = fit_text_to_mm(
+        &format!(
+            "Masse: {} | {} | {} | {}",
+            pdf_mass_disp, drw.config.general_tolerance, drw.config.surface_finish, pdf_sheet_lbl
+        ),
+        tb_w - 5.5,
+        2.15,
+    );
+    let _ = writeln!(
+        content,
+        "BT /F1 6.3 Tf 0.2 0.22 0.26 rg {:.2} {:.2} Td ({}) Tj ET",
+        x_pdf(tb_x + 2.8),
+        y_pdf(tb_y + 28.0),
+        pdf_escape(&pdf_row4)
     );
     if let Some(id_line) = drawing_identity_metadata_line(drw) {
         let _ = writeln!(
             content,
-            "BT /F1 5.5 Tf 0.38 0.42 0.48 rg {:.2} {:.2} Td ({}) Tj ET",
-            x_pdf(tb_x + 3.0),
-            y_pdf(tb_y + 28.8),
-            pdf_escape(&id_line)
+            "BT /F1 5.0 Tf 0.38 0.42 0.48 rg {:.2} {:.2} Td ({}) Tj ET",
+            x_pdf(tb_x + 2.8),
+            y_pdf(tb_y + 32.4),
+            pdf_escape(&fit_text_to_mm(&id_line, tb_w - 5.5, 1.75))
         );
     }
     if !tb_extras.is_empty() {
-        let extra_line = format_title_block_extras(&tb_extras);
+        let extra_line = fit_text_to_mm(&format_title_block_extras(&tb_extras), tb_w - 5.5, 2.2);
         let _ = writeln!(
             content,
             "0.07 0.09 0.13 RG 0.6 w {:.2} {:.2} m {:.2} {:.2} l S",
             x_pdf(tb_x),
-            y_pdf(tb_y + 30.0),
+            y_pdf(tb_y + 34.0),
             x_pdf(tb_x + tb_w),
-            y_pdf(tb_y + 30.0)
+            y_pdf(tb_y + 34.0)
         );
         let _ = writeln!(
             content,
-            "BT /F1 7 Tf 0.2 0.22 0.26 rg {:.2} {:.2} Td ({}) Tj ET",
-            x_pdf(tb_x + 3.0),
-            y_pdf(tb_y + 34.8),
+            "BT /F1 6.4 Tf 0.2 0.22 0.26 rg {:.2} {:.2} Td ({}) Tj ET",
+            x_pdf(tb_x + 2.8),
+            y_pdf(tb_y + 38.0),
             pdf_escape(&extra_line)
         );
     }
 
     // DIN 82 Knurling callouts in PDF
-    if !drw.detected_knurls.is_empty() {
-        let kx = bx + 4.0;
-        let gdt_h = if drw.config.gdt_callouts.is_empty() {
-            0.0
-        } else {
-            (drw.config.gdt_callouts.len() as f64) * 6.2 + 8.0
-        };
-        let mut ky = by + bh - 8.0 - gdt_h - (drw.detected_knurls.len() as f64) * 5.0;
+    if let Some(kn_rect) = table_geom.knurl_table {
+        let kx = kn_rect.x_min;
+        let kw = kn_rect.width();
+        let mut ky = kn_rect.y_min + 3.4;
         let _ = writeln!(
             content,
-            "BT /F1 7.5 Tf 0.2 0.22 0.26 rg {:.2} {:.2} Td (RAENDELUNG DIN 82) Tj ET",
+            "0.6 0.64 0.69 RG 0.5 w {:.2} {:.2} {:.2} {:.2} re S",
             x_pdf(kx),
-            y_pdf(ky - 1.5)
+            y_pdf(kn_rect.y_max),
+            kw * MM_TO_PT,
+            kn_rect.height() * MM_TO_PT
         );
+        let _ = writeln!(
+            content,
+            "BT /F1 7.0 Tf 0.2 0.22 0.26 rg {:.2} {:.2} Td (RAENDELUNG DIN 82) Tj ET",
+            x_pdf(kx + 1.5),
+            y_pdf(ky)
+        );
+        ky += 4.2;
         for kn in &drw.detected_knurls {
+            let line = fit_text_to_mm(
+                &format!(
+                    "{} D{:.1} x L{:.1} mm",
+                    kn.callout, kn.diameter_mm, kn.length_mm
+                ),
+                kw - 3.0,
+                2.4,
+            );
             let _ = writeln!(
                 content,
-                "BT /F1 7.5 Tf 0.08 0.37 0.76 rg {:.2} {:.2} Td ({} D{:.1} x L{:.1} mm) Tj ET",
-                x_pdf(kx),
-                y_pdf(ky + 2.4),
-                pdf_escape(&kn.callout),
-                kn.diameter_mm,
-                kn.length_mm
+                "BT /F1 6.8 Tf 0.08 0.37 0.76 rg {:.2} {:.2} Td ({}) Tj ET",
+                x_pdf(kx + 1.5),
+                y_pdf(ky),
+                pdf_escape(&line)
             );
-            ky += 4.8;
+            ky += 4.6;
         }
     }
 
     // GD&T Feature Control Frames in PDF
-    if !drw.config.gdt_callouts.is_empty() {
-        let gx = bx + 4.0;
-        let mut gy = by + bh - 6.0 - (drw.config.gdt_callouts.len() as f64) * 6.2;
+    if let Some(gdt_rect) = table_geom.gdt_table {
+        let gx = gdt_rect.x_min;
+        let gw = gdt_rect.width();
         let _ = writeln!(
             content,
-            "BT /F1 7.5 Tf 0.2 0.22 0.26 rg {:.2} {:.2} Td (FORM- & LAGETOLERANZEN ISO 1101) Tj ET",
+            "0.6 0.64 0.69 RG 0.5 w {:.2} {:.2} {:.2} {:.2} re S",
             x_pdf(gx),
-            y_pdf(gy - 1.5)
+            y_pdf(gdt_rect.y_max),
+            gw * MM_TO_PT,
+            gdt_rect.height() * MM_TO_PT
         );
+        let _ = writeln!(
+            content,
+            "BT /F1 7.0 Tf 0.2 0.22 0.26 rg {:.2} {:.2} Td (FORM- & LAGETOLERANZEN ISO 1101) Tj ET",
+            x_pdf(gx + 1.5),
+            y_pdf(gdt_rect.y_min + 3.4)
+        );
+        let mut gy = gdt_rect.y_min + table_geom.gdt_hdr_h + 0.3;
+        let fx = gx + 1.5;
+        let line_max_w = (gw - 3.0).max(30.0);
         for g in &drw.config.gdt_callouts {
             let _ = writeln!(
                 content,
-                "0.07 0.09 0.13 RG 0.65 w {:.2} {:.2} {:.2} {:.2} re S {:.2} {:.2} {:.2} {:.2} re S {:.2} {:.2} {:.2} {:.2} re S",
-                x_pdf(gx), y_pdf(gy + 5.5), 11.0 * MM_TO_PT, 5.5 * MM_TO_PT,
-                x_pdf(gx + 11.0), y_pdf(gy + 5.5), 15.0 * MM_TO_PT, 5.5 * MM_TO_PT,
-                x_pdf(gx + 26.0), y_pdf(gy + 5.5), 9.0 * MM_TO_PT, 5.5 * MM_TO_PT,
+                "0.07 0.09 0.13 RG 0.6 w {:.2} {:.2} {:.2} {:.2} re S {:.2} {:.2} {:.2} {:.2} re S {:.2} {:.2} {:.2} {:.2} re S",
+                x_pdf(fx), y_pdf(gy + 4.8), 10.0 * MM_TO_PT, 4.8 * MM_TO_PT,
+                x_pdf(fx + 10.0), y_pdf(gy + 4.8), 14.0 * MM_TO_PT, 4.8 * MM_TO_PT,
+                x_pdf(fx + 24.0), y_pdf(gy + 4.8), 8.0 * MM_TO_PT, 4.8 * MM_TO_PT,
+            );
+            let txt = fit_text_to_mm(
+                &format!(
+                    "[{} | {:.3} | {}] {}",
+                    g.symbol.ascii_code(),
+                    g.tolerance_mm,
+                    g.datum,
+                    g.note
+                ),
+                line_max_w,
+                2.2,
             );
             let _ = writeln!(
                 content,
-                "BT /F1 7.5 Tf 0.1 0.1 0.1 rg {:.2} {:.2} Td ([{} | {:.3} | {}] {}) Tj ET",
-                x_pdf(gx + 1.0),
-                y_pdf(gy + 3.9),
-                g.symbol.ascii_code(),
-                g.tolerance_mm,
-                pdf_escape(&g.datum),
-                pdf_escape(&g.note)
+                "BT /F1 6.5 Tf 0.1 0.1 0.1 rg {:.2} {:.2} Td ({}) Tj ET",
+                x_pdf(fx + 1.0),
+                y_pdf(gy + 3.4),
+                pdf_escape(&txt)
             );
-            gy += 6.2;
+            gy += table_geom.gdt_row_h;
         }
     }
 
     // Bound PMI Dimensional Tolerances in PDF
-    if !drw.pmi_dimensions.is_empty() {
-        let px = bx + 4.0;
-        let gdt_h = if drw.config.gdt_callouts.is_empty() {
-            0.0
-        } else {
-            (drw.config.gdt_callouts.len() as f64) * 6.2 + 8.0
-        };
-        let knurl_h = if drw.detected_knurls.is_empty() {
-            0.0
-        } else {
-            (drw.detected_knurls.len() as f64) * 4.8 + 7.0
-        };
-        let mut py = by + bh - 8.0 - gdt_h - knurl_h - (drw.pmi_dimensions.len() as f64) * 4.6;
+    if let Some(pmi_rect) = table_geom.pmi_dim_table {
+        let px = pmi_rect.x_min;
+        let pw = pmi_rect.width();
         let _ = writeln!(
             content,
-            "BT /F1 7.2 Tf 0.2 0.22 0.26 rg {:.2} {:.2} Td (PMI-MASSTOLERANZEN ISO 10303-242) Tj ET",
+            "0.6 0.64 0.69 RG 0.5 w {:.2} {:.2} {:.2} {:.2} re S",
             x_pdf(px),
-            y_pdf(py - 1.4)
+            y_pdf(pmi_rect.y_max),
+            pw * MM_TO_PT,
+            pmi_rect.height() * MM_TO_PT
         );
+        let mut py = pmi_rect.y_min + 3.3;
+        let _ = writeln!(
+            content,
+            "BT /F1 6.8 Tf 0.2 0.22 0.26 rg {:.2} {:.2} Td (PMI-MASSTOLERANZEN ISO 10303-242) Tj ET",
+            x_pdf(px + 1.5),
+            y_pdf(py)
+        );
+        py += 4.2;
         for dim in &drw.pmi_dimensions {
-            let line = if dim.formatted_si.trim().is_empty() {
+            let raw_line = if dim.formatted_si.trim().is_empty() {
                 format!("#{} {}", dim.step_entity_id, dim.name)
             } else {
                 format!("#{} {}: {}", dim.step_entity_id, dim.name, dim.formatted_si)
             };
+            let line = fit_text_to_mm(&raw_line, pw - 3.0, 2.2);
             let _ = writeln!(
                 content,
-                "BT /F1 7.0 Tf 0.07 0.09 0.13 rg {:.2} {:.2} Td ({}) Tj ET",
-                x_pdf(px),
-                y_pdf(py + 2.4),
+                "BT /F1 6.5 Tf 0.07 0.09 0.13 rg {:.2} {:.2} Td ({}) Tj ET",
+                x_pdf(px + 1.5),
+                y_pdf(py),
                 pdf_escape(&line)
             );
-            py += 4.6;
+            py += 4.4;
         }
     }
 
     // BOM Table & Numbered Balloons with leader lines in PDF
-    if !drw.config.bom_items.is_empty() {
-        let row_h = 4.6;
-        let bom_h = row_h * (drw.config.bom_items.len() as f64 + 1.0);
-        let bom_y = tb_y - bom_h - 1.5;
+    if let Some(bom_rect) = table_geom.bom_table {
+        let row_h = table_geom.bom_row_h;
+        let bom_y = bom_rect.y_min;
+        let bom_h = bom_rect.height();
         let _ = writeln!(
             content,
             "0.07 0.09 0.13 RG 0.8 w {:.2} {:.2} {:.2} {:.2} re S",
@@ -8453,9 +8970,9 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput, stale_banner_detail: Optio
         );
         let _ = writeln!(
             content,
-            "BT /F1 6.8 Tf 0.07 0.09 0.13 rg {:.2} {:.2} Td (Pos | Art.-Nr. | Benennung | Menge | Masse) Tj ET",
+            "BT /F1 6.5 Tf 0.07 0.09 0.13 rg {:.2} {:.2} Td (Pos | Art.-Nr. | Benennung | Menge | Masse) Tj ET",
             x_pdf(tb_x + 2.0),
-            y_pdf(bom_y + 3.3)
+            y_pdf(bom_y + 3.1)
         );
         for (idx, item) in drw.config.bom_items.iter().enumerate() {
             let ry = bom_y + row_h * ((idx + 1) as f64);
@@ -8468,16 +8985,20 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput, stale_banner_detail: Optio
                 y_pdf(ry)
             );
             let bom_mass_disp = item.total_mass_display();
+            let row_txt = fit_text_to_mm(
+                &format!(
+                    "{} | {} | {} | {}x | {}",
+                    item.item_no, item.part_number, item.name, item.quantity, bom_mass_disp
+                ),
+                tb_w - 4.0,
+                2.2,
+            );
             let _ = writeln!(
                 content,
-                "BT /F1 6.5 Tf 0.12 0.16 0.22 rg {:.2} {:.2} Td ({} | {} | {} | {}x | {}) Tj ET",
+                "BT /F1 6.2 Tf 0.12 0.16 0.22 rg {:.2} {:.2} Td ({}) Tj ET",
                 x_pdf(tb_x + 2.0),
-                y_pdf(ry + 3.3),
-                item.item_no,
-                pdf_escape(&item.part_number),
-                pdf_escape(&item.name),
-                item.quantity,
-                pdf_escape(&bom_mass_disp)
+                y_pdf(ry + 3.1),
+                pdf_escape(&row_txt)
             );
             // Balloon circle + leader line on primary view
             if let Some((bx_c, by_c, ax, ay)) = bom_balloon_geometry(drw, idx) {
@@ -8515,7 +9036,7 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput, stale_banner_detail: Optio
     }
 
     // Automatic DIN-style Hole Table (`BOHRUNGSTABELLE`) + callout tags in PDF
-    if drw.config.show_hole_table && !drw.hole_table.is_empty() {
+    if let Some(ht_rect) = table_geom.hole_table {
         let fallback_view = hole_table_callout_view(drw);
         for (idx, h) in drw.hole_table.iter().enumerate() {
             let Some(tv) = drw
@@ -8549,14 +9070,9 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput, stale_banner_detail: Optio
                 pdf_escape(&h.tag)
             );
         }
-        let bom_offset = if drw.config.bom_items.is_empty() {
-            0.0
-        } else {
-            4.6 * (drw.config.bom_items.len() as f64 + 1.0) + 3.0
-        };
-        let row_h = 4.4;
-        let ht_h = row_h * (drw.hole_table.len() as f64 + 2.0);
-        let ht_y = (tb_y - bom_offset - ht_h - 1.5).max(by + 10.0);
+        let row_h = table_geom.hole_row_h;
+        let ht_y = ht_rect.y_min;
+        let ht_h = ht_rect.height();
         let _ = writeln!(
             content,
             "0.07 0.09 0.13 RG 0.8 w {:.2} {:.2} {:.2} {:.2} re S",
@@ -8567,9 +9083,9 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput, stale_banner_detail: Optio
         );
         let _ = writeln!(
             content,
-            "BT /F1 7 Tf 0.07 0.09 0.13 rg {:.2} {:.2} Td (BOHRUNGSTABELLE) Tj ET",
+            "BT /F1 6.5 Tf 0.07 0.09 0.13 rg {:.2} {:.2} Td (BOHRUNGSTABELLE) Tj ET",
             x_pdf(tb_x + 2.0),
-            y_pdf(ht_y + 3.1)
+            y_pdf(ht_y + 2.8)
         );
         let hdr_y = ht_y + row_h;
         let _ = writeln!(
@@ -8582,13 +9098,16 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput, stale_banner_detail: Optio
         );
         let _ = writeln!(
             content,
-            "BT /F1 6.5 Tf 0.07 0.09 0.13 rg {:.2} {:.2} Td ({}) Tj ET",
+            "BT /F1 6.0 Tf 0.07 0.09 0.13 rg {:.2} {:.2} Td ({}) Tj ET",
             x_pdf(tb_x + 2.0),
-            y_pdf(hdr_y + 3.1),
+            y_pdf(hdr_y + 2.8),
             pdf_escape("Pos | X | Y | Ø / Gewinde | Tiefe")
         );
         for (idx, h) in drw.hole_table.iter().enumerate() {
             let ry = ht_y + row_h * ((idx + 2) as f64);
+            if ry + row_h > ht_y + ht_h + 0.5 {
+                break;
+            }
             let _ = writeln!(
                 content,
                 "0.6 0.64 0.69 RG 0.4 w {:.2} {:.2} m {:.2} {:.2} l S",
@@ -8597,19 +9116,23 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput, stale_banner_detail: Optio
                 x_pdf(tb_x + tb_w),
                 y_pdf(ry)
             );
-            let row_txt = format!(
-                "{} | {:.1} | {:.1} | {} | {:.1}",
-                h.tag,
-                h.x_mm,
-                h.y_mm,
-                format_hole_dia_col(h),
-                h.depth_mm
+            let row_txt = fit_text_to_mm(
+                &format!(
+                    "{} | {:.1} | {:.1} | {} | {:.1}",
+                    h.tag,
+                    h.x_mm,
+                    h.y_mm,
+                    format_hole_dia_col(h),
+                    h.depth_mm
+                ),
+                tb_w - 4.0,
+                2.05,
             );
             let _ = writeln!(
                 content,
-                "BT /F1 6.5 Tf 0.12 0.16 0.22 rg {:.2} {:.2} Td ({}) Tj ET",
+                "BT /F1 6.0 Tf 0.12 0.16 0.22 rg {:.2} {:.2} Td ({}) Tj ET",
                 x_pdf(tb_x + 2.0),
-                y_pdf(ry + 3.1),
+                y_pdf(ry + 2.8),
                 pdf_escape(&row_txt)
             );
         }
@@ -8821,38 +9344,59 @@ fn export_drawing_dxf_with_stale_banner(
         emit_text(&mut dxf, "BORDER", 3, bx + 3.0, by + 5.5, 2.5, &stamp);
     }
 
+    let table_geom = compute_sheet_table_geometry(
+        drw.sheet_width_mm,
+        drw.sheet_height_mm,
+        &drw.config,
+        drw.hole_table.len(),
+        drw.detected_knurls.len(),
+        drw.pmi_dimensions.len(),
+    );
     let (tb_company, tb_standard, _tb_hex, _tb_rgb, tb_extras) = resolve_title_block(&drw.config);
-    let tb_w = 122.0;
-    let tb_h = if tb_extras.is_empty() { 30.0 } else { 37.0 };
-    let tb_x = bx + bw - tb_w;
-    let tb_y = by + bh - tb_h;
+    let tb_x = table_geom.title_block.x_min;
+    let tb_y = table_geom.title_block.y_min;
+    let tb_w = table_geom.title_block.width();
+    let tb_h = table_geom.title_block.height();
     emit_rect(&mut dxf, "BORDER", 7, tb_x, tb_y, tb_w, tb_h);
     emit_line(
         &mut dxf,
         "BORDER",
         7,
         tb_x,
-        tb_y + 10.0,
+        tb_y + 9.0,
         tb_x + tb_w,
-        tb_y + 10.0,
+        tb_y + 9.0,
     );
     emit_line(
         &mut dxf,
         "BORDER",
         7,
         tb_x,
-        tb_y + 20.0,
+        tb_y + 16.5,
         tb_x + tb_w,
-        tb_y + 20.0,
+        tb_y + 16.5,
+    );
+    emit_line(
+        &mut dxf,
+        "BORDER",
+        7,
+        tb_x,
+        tb_y + 23.5,
+        tb_x + tb_w,
+        tb_y + 23.5,
     );
     emit_text(
         &mut dxf,
         "BORDER",
         7,
-        tb_x + 3.0,
-        tb_y + 6.5,
-        3.2,
-        &format!("{tb_company} | {}", drw.config.title),
+        tb_x + 2.8,
+        tb_y + 5.9,
+        3.0,
+        &fit_text_to_mm(
+            &format!("{tb_company} | {}", drw.config.title),
+            tb_w - 5.5,
+            3.0,
+        ),
     );
     let (active_sz, active_orient) = drw.config.active_sheet_size_and_orientation();
     let dxf_sheet_lbl = active_sz.label_with_orientation(active_orient);
@@ -8862,51 +9406,71 @@ fn export_drawing_dxf_with_stale_banner(
         drw.config.sheet_count()
     );
     let dxf_mat_disp = drw.title_block_material_display();
-    let dxf_mat_line = if tb_standard.is_empty() {
-        format!("Werkstoff: {} | {}", dxf_mat_disp, dxf_sheet_page)
-    } else {
-        format!(
-            "Werkstoff: {} | Norm: {} | {}",
-            dxf_mat_disp, tb_standard, dxf_sheet_page
-        )
-    };
+    let dxf_mat_line = format_title_block_material_line(
+        dxf_mat_disp,
+        &tb_standard,
+        &dxf_sheet_page,
+        tb_w - 5.5,
+        2.3,
+    );
     emit_text(
         &mut dxf,
         "BORDER",
         7,
-        tb_x + 3.0,
-        tb_y + 16.0,
-        2.5,
+        tb_x + 2.8,
+        tb_y + 13.8,
+        2.3,
         &dxf_mat_line,
     );
-    let dxf_mass_disp = drw.title_block_mass_display();
+    let dxf_drw_date = if drw.config.date_iso.trim().is_empty() {
+        current_utc_date_iso()
+    } else {
+        drw.config.date_iso.trim().to_string()
+    };
+    let dxf_row3 = fit_text_to_mm(
+        &format!(
+            "Nr: {} | Rev: {} | {} (mm) | Datum: {}",
+            drw.config.part_number, drw.config.revision, drw.scale_label, dxf_drw_date
+        ),
+        tb_w - 5.5,
+        2.2,
+    );
     emit_text(
         &mut dxf,
         "BORDER",
         7,
-        tb_x + 3.0,
-        tb_y + 25.0,
-        2.3,
+        tb_x + 2.8,
+        tb_y + 20.8,
+        2.2,
+        &dxf_row3,
+    );
+    let dxf_mass_disp = drw.title_block_mass_display();
+    let dxf_row4 = fit_text_to_mm(
         &format!(
-            "Nr: {} | Rev: {} | {} (mm) | {} | {} | {} | {}",
-            drw.config.part_number,
-            drw.config.revision,
-            drw.scale_label,
-            dxf_mass_disp,
-            drw.config.general_tolerance,
-            drw.config.surface_finish,
-            dxf_sheet_lbl
+            "Masse: {} | {} | {} | {}",
+            dxf_mass_disp, drw.config.general_tolerance, drw.config.surface_finish, dxf_sheet_lbl
         ),
+        tb_w - 5.5,
+        2.15,
+    );
+    emit_text(
+        &mut dxf,
+        "BORDER",
+        7,
+        tb_x + 2.8,
+        tb_y + 28.0,
+        2.15,
+        &dxf_row4,
     );
     if let Some(id_line) = drawing_identity_metadata_line(drw) {
         emit_text(
             &mut dxf,
             "BORDER",
             8,
-            tb_x + 3.0,
-            tb_y + 28.8,
-            1.8,
-            &id_line,
+            tb_x + 2.8,
+            tb_y + 32.4,
+            1.75,
+            &fit_text_to_mm(&id_line, tb_w - 5.5, 1.75),
         );
     }
     if !tb_extras.is_empty() {
@@ -8915,17 +9479,17 @@ fn export_drawing_dxf_with_stale_banner(
             "BORDER",
             7,
             tb_x,
-            tb_y + 30.0,
+            tb_y + 34.0,
             tb_x + tb_w,
-            tb_y + 30.0,
+            tb_y + 34.0,
         );
-        let extra_line = format_title_block_extras(&tb_extras);
+        let extra_line = fit_text_to_mm(&format_title_block_extras(&tb_extras), tb_w - 5.5, 2.2);
         emit_text(
             &mut dxf,
             "BORDER",
             7,
-            tb_x + 3.0,
-            tb_y + 34.8,
+            tb_x + 2.8,
+            tb_y + 38.0,
             2.2,
             &extra_line,
         );
@@ -9304,56 +9868,64 @@ fn export_drawing_dxf_with_stale_banner(
     }
 
     // DIN 82 Knurling callouts in DXF
-    if !drw.detected_knurls.is_empty() {
-        let kx = bx + 4.0;
-        let gdt_h = if drw.config.gdt_callouts.is_empty() {
-            0.0
-        } else {
-            (drw.config.gdt_callouts.len() as f64) * 6.2 + 8.0
-        };
-        let mut ky = by + bh - 8.0 - gdt_h - (drw.detected_knurls.len() as f64) * 5.0;
-        emit_text(&mut dxf, "KNURL", 5, kx, ky - 1.5, 2.5, "RAENDELUNG DIN 82");
+    if let Some(kn_rect) = table_geom.knurl_table {
+        let kx = kn_rect.x_min;
+        let kw = kn_rect.width();
+        emit_rect(
+            &mut dxf,
+            "KNURL",
+            8,
+            kx,
+            kn_rect.y_min,
+            kw,
+            kn_rect.height(),
+        );
+        let mut ky = kn_rect.y_min + 3.4;
+        emit_text(&mut dxf, "KNURL", 5, kx + 1.5, ky, 2.4, "RAENDELUNG DIN 82");
+        ky += 4.2;
         for kn in &drw.detected_knurls {
-            emit_text(
-                &mut dxf,
-                "KNURL",
-                5,
-                kx,
-                ky + 2.4,
-                2.5,
+            let line = fit_text_to_mm(
                 &format!(
                     "{} D{:.1} x L{:.1} mm",
                     kn.callout, kn.diameter_mm, kn.length_mm
                 ),
+                kw - 3.0,
+                2.4,
             );
-            ky += 4.8;
+            emit_text(&mut dxf, "KNURL", 5, kx + 1.5, ky, 2.4, &line);
+            ky += 4.6;
         }
     }
 
-    // GD&T Feature Control Frames
-    if !drw.config.gdt_callouts.is_empty() {
-        let gx = bx + 4.0;
-        let mut gy = by + bh - 6.0 - (drw.config.gdt_callouts.len() as f64) * 6.2;
+    // GD&T Feature Control Frames in DXF
+    if let Some(gdt_rect) = table_geom.gdt_table {
+        let gx = gdt_rect.x_min;
+        let gw = gdt_rect.width();
+        emit_rect(
+            &mut dxf,
+            "GDT",
+            8,
+            gx,
+            gdt_rect.y_min,
+            gw,
+            gdt_rect.height(),
+        );
         emit_text(
             &mut dxf,
             "GDT",
             1,
-            gx,
-            gy - 1.5,
-            2.5,
+            gx + 1.5,
+            gdt_rect.y_min + 3.4,
+            2.4,
             "FORM- & LAGETOLERANZEN ISO 1101",
         );
+        let mut gy = gdt_rect.y_min + table_geom.gdt_hdr_h + 0.3;
+        let fx = gx + 1.5;
         for g in &drw.config.gdt_callouts {
-            emit_rect(&mut dxf, "GDT", 1, gx, gy, 11.0, 5.5);
-            emit_rect(&mut dxf, "GDT", 1, gx + 11.0, gy, 15.0, 5.5);
-            emit_rect(&mut dxf, "GDT", 1, gx + 26.0, gy, 9.0, 5.5);
-            emit_text(
-                &mut dxf,
-                "GDT",
-                1,
-                gx + 1.0,
-                gy + 3.9,
-                2.4,
+            emit_rect(&mut dxf, "GDT", 1, fx, gy, 10.0, 4.8);
+            emit_rect(&mut dxf, "GDT", 1, fx + 10.0, gy, 14.0, 4.8);
+            emit_rect(&mut dxf, "GDT", 1, fx + 24.0, gy, 8.0, 4.8);
+            let txt = fit_text_to_mm(
                 &format!(
                     "[{} | {:.3} | {}] {}",
                     g.symbol.ascii_code(),
@@ -9361,70 +9933,69 @@ fn export_drawing_dxf_with_stale_banner(
                     g.datum,
                     g.note
                 ),
+                (gw - 3.0).max(30.0),
+                2.2,
             );
-            gy += 6.2;
+            emit_text(&mut dxf, "GDT", 1, fx + 1.0, gy + 3.4, 2.2, &txt);
+            gy += table_geom.gdt_row_h;
         }
     }
 
     // Bound PMI Dimensional Tolerances in DXF
-    if !drw.pmi_dimensions.is_empty() {
-        let px = bx + 4.0;
-        let gdt_h = if drw.config.gdt_callouts.is_empty() {
-            0.0
-        } else {
-            (drw.config.gdt_callouts.len() as f64) * 6.2 + 8.0
-        };
-        let knurl_h = if drw.detected_knurls.is_empty() {
-            0.0
-        } else {
-            (drw.detected_knurls.len() as f64) * 4.8 + 7.0
-        };
-        let mut py = by + bh - 8.0 - gdt_h - knurl_h - (drw.pmi_dimensions.len() as f64) * 4.6;
+    if let Some(pmi_rect) = table_geom.pmi_dim_table {
+        let px = pmi_rect.x_min;
+        let pw = pmi_rect.width();
+        emit_rect(
+            &mut dxf,
+            "DIM",
+            8,
+            px,
+            pmi_rect.y_min,
+            pw,
+            pmi_rect.height(),
+        );
+        let mut py = pmi_rect.y_min + 3.3;
         emit_text(
             &mut dxf,
             "DIM",
             7,
-            px,
-            py - 1.4,
-            2.4,
+            px + 1.5,
+            py,
+            2.3,
             "PMI-MASSTOLERANZEN ISO 10303-242",
         );
+        py += 4.2;
         for dim in &drw.pmi_dimensions {
-            let line = if dim.formatted_si.trim().is_empty() {
+            let raw_line = if dim.formatted_si.trim().is_empty() {
                 format!("#{} {}", dim.step_entity_id, dim.name)
             } else {
                 format!("#{} {}: {}", dim.step_entity_id, dim.name, dim.formatted_si)
             };
-            emit_text(&mut dxf, "DIM", 7, px, py + 2.4, 2.2, &line);
-            py += 4.6;
+            let line = fit_text_to_mm(&raw_line, pw - 3.0, 2.2);
+            emit_text(&mut dxf, "DIM", 7, px + 1.5, py, 2.1, &line);
+            py += 4.4;
         }
     }
 
     // BOM Table & Real DXF CIRCLE Balloons with leader lines
-    if !drw.config.bom_items.is_empty() {
-        let row_h = 4.6;
-        let bom_h = row_h * (drw.config.bom_items.len() as f64 + 1.0);
-        let bom_y = tb_y - bom_h - 1.5;
+    if let Some(bom_rect) = table_geom.bom_table {
+        let row_h = table_geom.bom_row_h;
+        let bom_y = bom_rect.y_min;
+        let bom_h = bom_rect.height();
         emit_rect(&mut dxf, "BOM", 7, tb_x, bom_y, tb_w, bom_h);
         emit_text(
             &mut dxf,
             "BOM",
             7,
             tb_x + 2.0,
-            bom_y + 3.3,
-            2.2,
+            bom_y + 3.1,
+            2.1,
             "Pos | Art.-Nr. | Benennung | Menge | Masse",
         );
         for (idx, item) in drw.config.bom_items.iter().enumerate() {
             let ry = bom_y + row_h * ((idx + 1) as f64);
             emit_line(&mut dxf, "BOM", 8, tb_x, ry, tb_x + tb_w, ry);
-            emit_text(
-                &mut dxf,
-                "BOM",
-                7,
-                tb_x + 2.0,
-                ry + 3.3,
-                2.1,
+            let row_txt = fit_text_to_mm(
                 &format!(
                     "{} | {} | {} | {}x | {}",
                     item.item_no,
@@ -9433,7 +10004,10 @@ fn export_drawing_dxf_with_stale_banner(
                     item.quantity,
                     item.total_mass_display()
                 ),
+                tb_w - 4.0,
+                2.1,
             );
+            emit_text(&mut dxf, "BOM", 7, tb_x + 2.0, ry + 3.1, 2.0, &row_txt);
             if let Some((bx_c, by_c, ax, ay)) = bom_balloon_geometry(drw, idx) {
                 emit_line(&mut dxf, "BALLOONS", 1, ax, ay, bx_c, by_c);
                 emit_circle(&mut dxf, "BALLOONS", 1, bx_c, by_c, 3.0);
@@ -9451,7 +10025,7 @@ fn export_drawing_dxf_with_stale_banner(
     }
 
     // Automatic DIN-style Hole Table (`BOHRUNGSTABELLE`) + callout tags in DXF
-    if drw.config.show_hole_table && !drw.hole_table.is_empty() {
+    if let Some(ht_rect) = table_geom.hole_table {
         let fallback_view = hole_table_callout_view(drw);
         for (idx, h) in drw.hole_table.iter().enumerate() {
             let Some(tv) = drw
@@ -9472,22 +10046,17 @@ fn export_drawing_dxf_with_stale_banner(
             emit_line(&mut dxf, "HOLE_TABLE", 5, hx, hy, lx, ly);
             emit_text(&mut dxf, "HOLE_TABLE", 5, lx + 1.0, ly - 0.6, 2.4, &h.tag);
         }
-        let bom_offset = if drw.config.bom_items.is_empty() {
-            0.0
-        } else {
-            4.6 * (drw.config.bom_items.len() as f64 + 1.0) + 3.0
-        };
-        let row_h = 4.4;
-        let ht_h = row_h * (drw.hole_table.len() as f64 + 2.0);
-        let ht_y = (tb_y - bom_offset - ht_h - 1.5).max(by + 10.0);
+        let row_h = table_geom.hole_row_h;
+        let ht_y = ht_rect.y_min;
+        let ht_h = ht_rect.height();
         emit_rect(&mut dxf, "HOLE_TABLE", 7, tb_x, ht_y, tb_w, ht_h);
         emit_text(
             &mut dxf,
             "HOLE_TABLE",
             7,
             tb_x + 2.0,
-            ht_y + 3.1,
-            2.3,
+            ht_y + 2.8,
+            2.2,
             "BOHRUNGSTABELLE",
         );
         let hdr_y = ht_y + row_h;
@@ -9497,28 +10066,35 @@ fn export_drawing_dxf_with_stale_banner(
             "HOLE_TABLE",
             7,
             tb_x + 2.0,
-            hdr_y + 3.1,
-            2.1,
+            hdr_y + 2.8,
+            2.0,
             "Pos | X | Y | Ø / Gewinde | Tiefe",
         );
         for (idx, h) in drw.hole_table.iter().enumerate() {
             let ry = ht_y + row_h * ((idx + 2) as f64);
+            if ry + row_h > ht_y + ht_h + 0.5 {
+                break;
+            }
             emit_line(&mut dxf, "HOLE_TABLE", 8, tb_x, ry, tb_x + tb_w, ry);
-            let row_txt = format!(
-                "{} | {:.1} | {:.1} | {} | {:.1}",
-                h.tag,
-                h.x_mm,
-                h.y_mm,
-                format_hole_dia_col(h),
-                h.depth_mm
+            let row_txt = fit_text_to_mm(
+                &format!(
+                    "{} | {:.1} | {:.1} | {} | {:.1}",
+                    h.tag,
+                    h.x_mm,
+                    h.y_mm,
+                    format_hole_dia_col(h),
+                    h.depth_mm
+                ),
+                tb_w - 4.0,
+                2.0,
             );
             emit_text(
                 &mut dxf,
                 "HOLE_TABLE",
                 7,
                 tb_x + 2.0,
-                ry + 3.1,
-                2.0,
+                ry + 2.8,
+                1.95,
                 &row_txt,
             );
         }

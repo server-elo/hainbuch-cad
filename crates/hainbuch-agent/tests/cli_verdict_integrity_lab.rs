@@ -247,9 +247,12 @@ fn cli_modal_and_campbell_unverified_fail_closed_while_verified_campbell_passes(
     assert_eq!(j_cb_fail["verified"], false, "{j_cb_fail}");
     assert_eq!(j_cb_fail["overall_verdict"], "FAIL", "{j_cb_fail}");
 
-    // 4. Positive control: safe Campbell @ 8,000 rpm -> `ok: true`, `transport_ok: true`,
-    //    `verified: true`, `overall_verdict: "PASS"`, exit 0!
-    let out_cb_ok = run_cli(
+    // 4. Standalone reduced 1D Campbell @ 8,000 rpm (Cycle 19C7 BUG #20):
+    //    Within reduced 1D operating envelope (`within_reduced_1d_operating_envelope == true`),
+    //    but WITHOUT external 3D/physical validation it MUST NOT grant operational release:
+    //    `operational_release_allowed == false`, `overall_verdict == "NOT_VERIFIED"`,
+    //    `ok == false`, `transport_ok == true`, `verified == false`, exit 1!
+    let out_cb_1d = run_cli(
         &[
             "modal",
             "dn110.hcad",
@@ -262,14 +265,22 @@ fn cli_modal_and_campbell_unverified_fail_closed_while_verified_campbell_passes(
         ws.path(),
     );
     assert!(
-        out_cb_ok.status.success(),
-        "safe Campbell at 8,000 rpm must exit 0: stdout={}",
-        String::from_utf8_lossy(&out_cb_ok.stdout)
+        !out_cb_1d.status.success(),
+        "standalone unvalidated reduced-1D Campbell at 8,000 rpm MUST exit non-zero: stdout={}",
+        String::from_utf8_lossy(&out_cb_1d.stdout)
     );
-    let j_cb_ok = parse_stdout_json(&out_cb_ok);
-    assert_eq!(j_cb_ok["ok"], true, "{j_cb_ok}");
-    assert_eq!(j_cb_ok["transport_ok"], true, "{j_cb_ok}");
-    assert_eq!(j_cb_ok["verified"], true, "{j_cb_ok}");
-    assert_eq!(j_cb_ok["overall_verdict"], "PASS", "{j_cb_ok}");
-    assert_eq!(j_cb_ok["operational_release_allowed"], true, "{j_cb_ok}");
+    let j_cb_1d = parse_stdout_json(&out_cb_1d);
+    assert_eq!(j_cb_1d["ok"], false, "{j_cb_1d}");
+    assert_eq!(j_cb_1d["transport_ok"], true, "{j_cb_1d}");
+    assert_eq!(j_cb_1d["verified"], false, "{j_cb_1d}");
+    assert_eq!(j_cb_1d["overall_verdict"], "NOT_VERIFIED", "{j_cb_1d}");
+    assert_eq!(j_cb_1d["operational_release_allowed"], false, "{j_cb_1d}");
+    assert_eq!(
+        j_cb_1d["within_reduced_1d_operating_envelope"], true,
+        "{j_cb_1d}"
+    );
+    assert_eq!(
+        j_cb_1d["campbell_diagram"]["within_reduced_1d_operating_envelope"], true,
+        "{j_cb_1d}"
+    );
 }

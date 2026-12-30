@@ -832,7 +832,10 @@ fn t2_combined_modal_campbell_physical_rpm_provenance_convergence_and_fem_physic
     assert_eq!(jb1e9["steps_executed"], 2);
     assert_eq!(std::fs::read(&sent_modal).unwrap(), b"MODAL_1E9_SENTINEL");
 
-    // 3. Safe positive control: Campbell @ 8,000 rpm -> PASS & exit 0
+    // 3. Standalone reduced-1D Campbell @ 8,000 rpm (Cycle 19C7 BUG #20):
+    //    Physical envelope & reduced 1D operating envelope pass (`within_reduced_1d_operating_envelope=true`),
+    //    but unvalidated standalone 1D Campbell MUST NOT grant operational release:
+    //    `overall_verdict=NOT_VERIFIED`, `operational_release_allowed=false`, `ok=false`, exit 1!
     let out_8k = run_cli(
         &[
             "modal",
@@ -846,13 +849,17 @@ fn t2_combined_modal_campbell_physical_rpm_provenance_convergence_and_fem_physic
         ws.path(),
     );
     assert!(
-        out_8k.status.success(),
-        "Campbell at safe 8,000 rpm must exit 0: {}",
+        !out_8k.status.success(),
+        "standalone unvalidated reduced-1D Campbell at 8,000 rpm MUST exit non-zero: {}",
         String::from_utf8_lossy(&out_8k.stdout)
     );
     let j8k = parse_stdout_json(&out_8k);
-    assert_eq!(j8k["overall_verdict"], "PASS");
-    assert_eq!(j8k["operational_release_allowed"], true);
+    assert_eq!(j8k["ok"], false, "{j8k}");
+    assert_eq!(j8k["transport_ok"], true, "{j8k}");
+    assert_eq!(j8k["verified"], false, "{j8k}");
+    assert_eq!(j8k["overall_verdict"], "NOT_VERIFIED", "{j8k}");
+    assert_eq!(j8k["operational_release_allowed"], false, "{j8k}");
+    assert_eq!(j8k["within_reduced_1d_operating_envelope"], true, "{j8k}");
     assert_eq!(
         j8k["physical_validity"]["verdict"],
         "VALID_WITHIN_PHYSICAL_ENVELOPE"
@@ -1404,7 +1411,10 @@ fn t4_addendum_522_five_annotated_four_checked_drawing_only_pmi_gate() {
         "invalid pmi_verification_scope must fail closed"
     );
 
-    // 3. Legitimate Draft exports (cad_generate_drawing + draft cad_save WITHOUT release claim) stay GREEN!
+    // 3. Legitimate Draft exports (cad_generate_drawing + lossless .hcproj draft save, OR
+    //    explicitly acknowledged allow_discard_drawing_annotations .hcad draft save WITHOUT
+    //    release claim) stay GREEN while keeping persistent doc.pmi_gdt untouched at 4!
+    //    (Cycle 19C7 BUG #5: unacknowledged .hcad save with unpersisted DrawingOnly GD&T fails closed!)
     ws.write_json(
         "batch_522_draft.json",
         &json!([
@@ -1420,7 +1430,8 @@ fn t4_addendum_522_five_annotated_four_checked_drawing_only_pmi_gate() {
                 }
             },
             { "tool": "cad_generate_drawing", "args": { "format": "svg", "output_path": "draft_sheet.svg" } },
-            { "tool": "cad_save", "args": { "path": "draft_saved.hcad" } }
+            { "tool": "cad_save", "args": { "path": "draft_saved.hcproj" } },
+            { "tool": "cad_save", "args": { "path": "draft_saved.hcad", "allow_discard_drawing_annotations": true } }
         ]),
     );
     let draft_out = run_cli(
@@ -1429,10 +1440,11 @@ fn t4_addendum_522_five_annotated_four_checked_drawing_only_pmi_gate() {
     );
     assert!(
         draft_out.status.success(),
-        "legitimate draft drawing + save without release claim must stay green: {}",
+        "legitimate draft drawing + lossless .hcproj / acknowledged .hcad save without release claim must stay green: {}",
         String::from_utf8_lossy(&draft_out.stdout)
     );
     assert!(ws.path().join("draft_sheet.svg").is_file());
+    assert!(ws.path().join("draft_saved.hcproj").is_file());
     assert!(ws.path().join("draft_saved.hcad").is_file());
     let reloaded_draft =
         PartDocument::load_from_file(&ws.path().join("draft_saved.hcad")).expect("reload draft");

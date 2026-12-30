@@ -309,7 +309,7 @@ pub fn draw_feature_manager_contents_with_status(
                 state.part_rename_buffer = ctrl.doc.name.clone();
             }
             root_lbl.context_menu(|ui| {
-                if ui.button("Bauteil umbenennen").clicked() {
+                if ui.button(t("Bauteil umbenennen", "Rename Part")).clicked() {
                     state.renaming_part = true;
                     state.part_rename_buffer = ctrl.doc.name.clone();
                     ui.close_menu();
@@ -1200,6 +1200,11 @@ pub fn draw_feature_manager_contents_with_status(
                         action =
                             FeatureTreeAction::Toast(format!("Feature '{feat_label}' unterdrückt"));
                     }
+                } else if !cascaded.is_empty() {
+                    action = FeatureTreeAction::Toast(format!(
+                        "Feature '{feat_label}' + {} abhängige Kinder aktiviert",
+                        cascaded.len()
+                    ));
                 } else {
                     action = FeatureTreeAction::Toast(format!("Feature '{feat_label}' aktiviert"));
                 }
@@ -1341,6 +1346,7 @@ fn apply_feature_suppression_with_cascade_fallback(
             );
             ctrl.doc = candidate;
             ctrl.push_undo_snapshot_labeled(pre_snapshot, label);
+            ctrl.record_suppression_cascade(feat_id, cascaded.clone());
             ctrl.dirty = true;
             ctrl.rebuild();
             Ok(cascaded)
@@ -1675,56 +1681,62 @@ fn draw_feature_row(
                         }
                         ui.separator();
                     }
-                    if ui.button("Parameter bearbeiten").clicked() {
+                    if ui
+                        .button(t("Parameter bearbeiten", "Edit Parameters"))
+                        .clicked()
+                    {
                         state.selected_feature = Some(feat_id);
                         state.multi_selected = vec![feat_id];
                         state.edit_requested_feature = Some(feat_id);
                         ui.close_menu();
                     }
-                    if ui.button("Umbenennen (F2)").clicked() {
+                    if ui.button(t("Umbenennen (F2)", "Rename (F2)")).clicked() {
                         state.renaming_feature = Some(feat_id);
                         state.rename_buffer = name.clone();
                         ui.close_menu();
                     }
                     if ui
                         .button(if suppressed {
-                            "Aktivieren"
+                            t("Aktivieren", "Unsuppress")
                         } else {
-                            "Unterdrücken (mit Kindern)"
+                            t("Unterdrücken (mit Kindern)", "Suppress (with children)")
                         })
                         .clicked()
                     {
                         *suppress_op = Some((feat_id, !suppressed));
                         ui.close_menu();
                     }
-                    if ui.button("Rollback bis hier").clicked() {
+                    if ui
+                        .button(t("Rollback bis hier", "Rollback to Here"))
+                        .clicked()
+                    {
                         *new_rollback_limit = Some(idx + 1);
                         ui.close_menu();
                     }
                     ui.separator();
-                    if idx > 0 && ui.button("Nach oben").clicked() {
+                    if idx > 0 && ui.button(t("Nach oben", "Move Up")).clicked() {
                         *move_op = Some((feat_id, idx - 1));
                         ui.close_menu();
                     }
-                    if idx + 1 < feat_count && ui.button("Nach unten").clicked() {
+                    if idx + 1 < feat_count && ui.button(t("Nach unten", "Move Down")).clicked() {
                         *move_op = Some((feat_id, idx + 1));
                         ui.close_menu();
                     }
-                    ui.menu_button("Ordner zuweisen", |ui| {
+                    ui.menu_button(t("Ordner zuweisen", "Assign Folder"), |ui| {
                         for preset in ["Grundkörper", "Bohrungen", "Verrundungen", "Referenzen"] {
                             if ui.button(preset).clicked() {
                                 *assign_folder_op = Some((feat_id, Some(preset.to_string())));
                                 ui.close_menu();
                             }
                         }
-                        if ui.button("(Kein Ordner)").clicked() {
+                        if ui.button(t("(Kein Ordner)", "(No Folder)")).clicked() {
                             *assign_folder_op = Some((feat_id, None));
                             ui.close_menu();
                         }
                     });
                     ui.separator();
                     if ui
-                        .button(RichText::new("Löschen").color(tk.accent_primary))
+                        .button(RichText::new(t("Löschen", "Delete")).color(tk.accent_primary))
                         .clicked()
                     {
                         *delete_id = Some(feat_id);
@@ -2305,6 +2317,96 @@ mod tests {
             matches!(sketch_act, FeatureTreeAction::OpenSketchEditor(id) if id == target_sketch.id),
             "Double-clicking Sketch row must emit FeatureTreeAction::OpenSketchEditor({})",
             target_sketch.id
+        );
+    }
+
+    #[test]
+    fn c19c7_bug2_suppress_off_on_undo_redo_restores_children_and_exact_mass() {
+        let flange_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/spannflansch_dn110.hcad");
+        let raw_json = std::fs::read_to_string(&flange_path).expect("read spannflansch_dn110.hcad");
+        let doc =
+            serde_json::from_str::<PartDocument>(&raw_json).expect("parse spannflansch_dn110");
+        let mut ctrl = DocumentController::new(doc);
+        let orig_mass = ctrl.mass_grams;
+        assert!(
+            orig_mass > 100.0,
+            "expected valid initial mass, got {orig_mass}"
+        );
+
+        // Find Basisplatte / Spannnabe (non-leaf ExtrudeBoss whose suppression cascades to Fillet/Chamfer)
+        let basis_fid = ctrl
+            .doc
+            .features
+            .iter()
+            .filter(|f| matches!(f.kind, FeatureKind::ExtrudeBoss { .. }))
+            .nth(1)
+            .expect("Austragen2 (Spannnabe) in spannflansch_dn110.hcad")
+            .id;
+        let fillet_fid = ctrl
+            .doc
+            .features
+            .iter()
+            .find(|f| matches!(f.kind, FeatureKind::Fillet { .. }))
+            .expect("Verrundung1")
+            .id;
+        let chamfer_fid = ctrl
+            .doc
+            .features
+            .iter()
+            .find(|f| matches!(f.kind, FeatureKind::Chamfer { .. }))
+            .expect("Entgratfase1")
+            .id;
+
+        // 1. Suppress parent -> cascade-suppresses dependent children as 1 atomic Undo step
+        let cascaded = apply_feature_suppression_with_cascade_fallback(&mut ctrl, basis_fid, true)
+            .expect("suppress parent with cascade");
+        assert!(ctrl.doc.feature(basis_fid).unwrap().suppressed);
+        assert!(
+            !cascaded.is_empty(),
+            "Suppressing Austragen2 must cascade-suppress dependent children"
+        );
+        assert!(
+            ctrl.doc.feature(fillet_fid).unwrap().suppressed
+                || ctrl.doc.feature(chamfer_fid).unwrap().suppressed,
+            "At least one of Fillet/Chamfer must be cascade-suppressed"
+        );
+
+        // 2. Unsuppress parent -> MUST restore cascade-suppressed children AND exact original mass!
+        let _ = apply_feature_suppression_with_cascade_fallback(&mut ctrl, basis_fid, false)
+            .expect("unsuppress parent");
+        assert!(!ctrl.doc.feature(basis_fid).unwrap().suppressed);
+        assert!(
+            !ctrl.doc.feature(fillet_fid).unwrap().suppressed,
+            "Re-enabling parent must restore cascade-suppressed Verrundung1 (Innenkehle)!"
+        );
+        assert!(
+            !ctrl.doc.feature(chamfer_fid).unwrap().suppressed,
+            "Re-enabling parent must restore cascade-suppressed Entgratfase1!"
+        );
+        assert!(
+            (ctrl.mass_grams - orig_mass).abs() < 0.05,
+            "Mass after re-enabling parent must match original {orig_mass:.2} g, got {:.2} g",
+            ctrl.mass_grams
+        );
+
+        // 3. Undo -> returns to suppressed state; Redo -> restores ALL children AND exact mass!
+        assert!(ctrl.undo_step(), "Undo must revert re-enable");
+        assert!(ctrl.doc.feature(basis_fid).unwrap().suppressed);
+        assert!(ctrl.redo_step(), "Redo must re-apply re-enable");
+        assert!(!ctrl.doc.feature(basis_fid).unwrap().suppressed);
+        assert!(
+            !ctrl.doc.feature(fillet_fid).unwrap().suppressed,
+            "Redo must restore Verrundung1 (Innenkehle)!"
+        );
+        assert!(
+            !ctrl.doc.feature(chamfer_fid).unwrap().suppressed,
+            "Redo must restore Entgratfase1!"
+        );
+        assert!(
+            (ctrl.mass_grams - orig_mass).abs() < 0.05,
+            "Mass after Undo->Redo must match original {orig_mass:.2} g, got {:.2} g",
+            ctrl.mass_grams
         );
     }
 }

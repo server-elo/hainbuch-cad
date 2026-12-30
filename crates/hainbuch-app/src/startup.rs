@@ -1,6 +1,6 @@
-//! Desktop startup, authoritative single-source version metadata, strict CLI argument parsing,
-//! OS-enforced single-instance guard, safe `wgpu` configuration, and localized German
-//! startup/panic diagnostics (Cycle 19C6 / `v19.25.11-Kandidat`).
+//! Desktop startup, single-source version re-exports from `hainbuch_core::version`, strict CLI
+//! argument parsing, OS-enforced single-instance guard, safe `wgpu` configuration, and localized
+//! German startup/panic diagnostics.
 
 use egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
 use std::any::Any;
@@ -9,66 +9,12 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// Underlying Cargo package version (`env!("CARGO_PKG_VERSION")`, kept at `19.4.0`).
-pub const APP_CARGO_VERSION: &str = env!("CARGO_PKG_VERSION");
-
-/// Authoritative engineering cycle tag for this desktop build (single source of truth).
-pub const APP_CYCLE_TAG: &str = "19C6";
-
-/// Authoritative pre-release candidate identifier (kept distinct from `Cargo.toml` `19.4.0`
-/// and published GitHub Release `v19.2.1`).
-pub const APP_CANDIDATE_VERSION: &str = "v19.25.11-Kandidat";
-
-/// Short display version string: `"19.4.0 (19C6)"`.
-pub fn display_version_short() -> String {
-    format!("{APP_CARGO_VERSION} ({APP_CYCLE_TAG})")
-}
-
-/// Full display version string: `"19.4.0 (Zyklus 19C6 / v19.25.11-Kandidat)"`.
-pub fn display_version_long() -> String {
-    format!("{APP_CARGO_VERSION} (Zyklus {APP_CYCLE_TAG} / {APP_CANDIDATE_VERSION})")
-}
-
-/// Full top-menubar brand badge (`"HAINBUCH CAD 19.4.0 (19C6)"`).
-pub fn display_version_badge() -> String {
-    format!("HAINBUCH CAD {APP_CARGO_VERSION} ({APP_CYCLE_TAG})")
-}
-
-/// Compact top-menubar brand badge for narrow windows (`< 1120 px`): `"HAINBUCH 19C6"`.
-pub fn display_version_badge_compact() -> String {
-    format!("HAINBUCH {APP_CYCLE_TAG}")
-}
-
-/// Full About-dialog headline (`"HAINBUCH CAD v19.4.0 (Zyklus 19C6 / v19.25.11-Kandidat)"`).
-pub fn display_version_about_title() -> String {
-    format!("HAINBUCH CAD v{APP_CARGO_VERSION} (Zyklus {APP_CYCLE_TAG} / {APP_CANDIDATE_VERSION})")
-}
-
-/// Honest About-dialog Cargo-base & release-state subtitle.
-pub fn display_version_about_subtitle() -> String {
-    format!(
-        "Cargo-Basis: {APP_CARGO_VERSION} | Entwicklungsstand: Zyklus {APP_CYCLE_TAG} (nicht veröffentlicht)"
-    )
-}
-
-/// Default German startup ready toast displayed in the bottom status bar.
-pub fn default_startup_ready_toast() -> String {
-    format!(
-        "Hainbuch CAD {} bereit — Bitte zuerst eine Ebene im 3D-Fenster wählen (Vorne / Oben / Rechts)",
-        display_version_short()
-    )
-}
-
-/// Formats a clean German desktop window title including `Hainbuch CAD <cargo> (<cycle>)`,
-/// optional active document name, and `" *"` when unsaved changes exist.
-pub fn window_title_for_doc(doc_name: Option<&str>, dirty: bool) -> String {
-    let base = format!("Hainbuch CAD {}", display_version_short());
-    let dirty_suffix = if dirty { " *" } else { "" };
-    match doc_name.map(str::trim).filter(|name| !name.is_empty()) {
-        Some(name) => format!("{base} — {name}{dirty_suffix}"),
-        None => format!("{base}{dirty_suffix} — Parametrisches 3D-CAD"),
-    }
-}
+pub use hainbuch_core::version::{
+    default_startup_ready_toast, display_version_about_subtitle, display_version_about_title,
+    display_version_badge, display_version_badge_compact, display_version_long,
+    display_version_short, window_title_for_doc, CANDIDATE_VERSION as APP_CANDIDATE_VERSION,
+    CARGO_VERSION as APP_CARGO_VERSION, CYCLE_TAG as APP_CYCLE_TAG,
+};
 
 /// Parsed top-level CLI action for `hainbuch-cad`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -936,27 +882,42 @@ mod tests {
             res.unwrap_err()
         );
 
-        // Explicit negative check: deliberately stale 19C3 / v19.25.7-Kandidat MUST fail ALL surfaces!
-        let stale_errs = validate_version_surfaces_against_declared(
-            &VersionSurfaceSnapshot {
-                cli_version_line: "Hainbuch CAD 19.4.0 (Zyklus 19C3 / v19.25.7-Kandidat)",
-                cli_help_text: "Hainbuch CAD 19.4.0 (Zyklus 19C3 / v19.25.7-Kandidat)\n",
-                window_title_clean: "Hainbuch CAD 19.4.0 (19C3) — Spannflansch_DN110",
-                window_title_dirty: "Hainbuch CAD 19.4.0 (19C3) — Spannflansch_DN110 *",
-                ribbon_badge_full: "HAINBUCH CAD 19.4.0 (19C3)",
-                ribbon_badge_compact: "HAINBUCH 19C3",
-                about_title: "HAINBUCH CAD v19.4.0 (Zyklus 19C3 / v19.25.7-Kandidat)",
-                about_subtitle:
-                    "Cargo-Basis: 19.4.0 | Entwicklungsstand: Zyklus 19C3 (nicht veröffentlicht)",
-            },
-            &declared,
-        )
-        .expect_err("Deliberately stale 19C3 metadata MUST fail validation across all surfaces");
-        assert_eq!(
-            stale_errs.len(),
-            8,
-            "All 8 stale 19C3 surface checks must fail: {stale_errs:?}"
-        );
+        // Explicit negative check: deliberately stale 19C3 AND 19C6 metadata MUST fail ALL 8 surfaces!
+        for (stale_cycle, stale_candidate) in [
+            ("19C3", "v19.25.7-Kandidat"),
+            ("19C6", "v19.25.11-Kandidat"),
+        ] {
+            let cli_ver = format!("Hainbuch CAD 19.4.0 (Zyklus {stale_cycle} / {stale_candidate})");
+            let cli_help = format!("{cli_ver}\n");
+            let title_clean = format!("Hainbuch CAD 19.4.0 ({stale_cycle}) — Spannflansch_DN110");
+            let title_dirty = format!("Hainbuch CAD 19.4.0 ({stale_cycle}) — Spannflansch_DN110 *");
+            let badge_full = format!("HAINBUCH CAD 19.4.0 ({stale_cycle})");
+            let badge_compact = format!("HAINBUCH {stale_cycle}");
+            let about_title =
+                format!("HAINBUCH CAD v19.4.0 (Zyklus {stale_cycle} / {stale_candidate})");
+            let about_subtitle = format!(
+                "Cargo-Basis: 19.4.0 | Entwicklungsstand: Zyklus {stale_cycle} (nicht veröffentlicht)"
+            );
+            let stale_errs = validate_version_surfaces_against_declared(
+                &VersionSurfaceSnapshot {
+                    cli_version_line: &cli_ver,
+                    cli_help_text: &cli_help,
+                    window_title_clean: &title_clean,
+                    window_title_dirty: &title_dirty,
+                    ribbon_badge_full: &badge_full,
+                    ribbon_badge_compact: &badge_compact,
+                    about_title: &about_title,
+                    about_subtitle: &about_subtitle,
+                },
+                &declared,
+            )
+            .expect_err("Deliberately stale metadata MUST fail validation across all surfaces");
+            assert_eq!(
+                stale_errs.len(),
+                8,
+                "All 8 stale {stale_cycle} surface checks must fail: {stale_errs:?}"
+            );
+        }
     }
 
     #[test]
@@ -1211,5 +1172,62 @@ mod tests {
             "expected LockUnavailable on directory, got {:?}",
             dir_guard.status()
         );
+    }
+
+    #[test]
+    fn c19c7_bug20_startup_version_reexports_hainbuch_core_ssot_zero_local_literals() {
+        assert_eq!(
+            APP_CYCLE_TAG,
+            hainbuch_core::version::CYCLE_TAG,
+            "startup::APP_CYCLE_TAG MUST match hainbuch_core::version::CYCLE_TAG"
+        );
+        assert_eq!(
+            APP_CANDIDATE_VERSION,
+            hainbuch_core::version::CANDIDATE_VERSION,
+            "startup::APP_CANDIDATE_VERSION MUST match hainbuch_core::version::CANDIDATE_VERSION"
+        );
+        assert_eq!(
+            display_version_long(),
+            hainbuch_core::version::display_version_long()
+        );
+        let src = std::fs::read_to_string(
+            version_ssot_test_support::repo_root().join("crates/hainbuch-app/src/startup.rs"),
+        )
+        .expect("read startup.rs");
+        let prod = src
+            .split("#[cfg(test)]")
+            .next()
+            .expect("startup.rs non-test section");
+        assert!(
+            prod.contains("pub use hainbuch_core::version::"),
+            "startup.rs must re-export directly from hainbuch_core::version"
+        );
+        for forbidden in ["\"19C3\"", "\"19C6\"", "\"19C7\"", "\"v19.25."] {
+            assert!(
+                !prod.contains(forbidden),
+                "startup.rs non-test code must contain ZERO hardcoded {forbidden} literals"
+            );
+        }
+        // Scan ALL non-test files under crates/hainbuch-app/src/ to guarantee single-source purity
+        let app_src_dir = version_ssot_test_support::repo_root().join("crates/hainbuch-app/src");
+        let mut stack = vec![app_src_dir];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).expect("read crates/hainbuch-app/src") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    let content = std::fs::read_to_string(&path).expect("read rs file");
+                    let prod_part = content.split("#[cfg(test)]").next().unwrap_or(&content);
+                    for forbidden in ["\"19C3\"", "\"19C6\"", "\"19C7\"", "\"v19.25."] {
+                        assert!(
+                            !prod_part.contains(forbidden),
+                            "Non-test code in {} must NOT hardcode {forbidden}",
+                            path.display()
+                        );
+                    }
+                }
+            }
+        }
     }
 }

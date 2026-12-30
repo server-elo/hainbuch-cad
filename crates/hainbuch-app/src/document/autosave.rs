@@ -520,13 +520,40 @@ pub fn load_autosave() -> Option<PartDocument> {
     load_autosave_from(&autosave_path()).filter(part_has_meaningful_content)
 }
 
-pub fn save_autosave_to(doc: &PartDocument, path: &Path) -> Result<(), String> {
+/// Explicit outcome of an autosave write attempt so callers NEVER report `"Autosave OK"`
+/// unless a meaningful, recovery-verifiable snapshot was actually durably written to disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveAutosaveOutcome {
+    /// A non-empty, `is_meaningful_recovery_snapshot()`-verified file was durably written.
+    Written,
+    /// The document/session had no meaningful content; stale snapshots were removed instead.
+    SkippedEmpty,
+}
+
+/// Durably writes `doc` to `path` and verifies `is_meaningful_recovery_snapshot(path)` before
+/// reporting [`SaveAutosaveOutcome::Written`]. Empty documents clear stale snapshots and return
+/// [`SaveAutosaveOutcome::SkippedEmpty`].
+pub fn save_autosave_to_checked(
+    doc: &PartDocument,
+    path: &Path,
+) -> Result<SaveAutosaveOutcome, String> {
     if !part_has_meaningful_content(doc) {
         remove_snapshot_and_companions(path);
-        return Ok(());
+        return Ok(SaveAutosaveOutcome::SkippedEmpty);
     }
     let json = serde_json::to_string_pretty(doc).map_err(|e| e.to_string())?;
-    atomic_durable_write(path, json.as_bytes())
+    atomic_durable_write(path, json.as_bytes())?;
+    if !is_meaningful_recovery_snapshot(path) {
+        return Err(format!(
+            "Autosave-Verifikation fehlgeschlagen: '{}' ist kein gültiger Wiederherstellungs-Snapshot",
+            path.display()
+        ));
+    }
+    Ok(SaveAutosaveOutcome::Written)
+}
+
+pub fn save_autosave_to(doc: &PartDocument, path: &Path) -> Result<(), String> {
+    save_autosave_to_checked(doc, path).map(|_| ())
 }
 
 /// Loads `path`, automatically falling back to the rotating `.prev` backup if the primary file
@@ -550,29 +577,56 @@ pub fn load_autosave_from(path: &Path) -> Option<PartDocument> {
     None
 }
 
+/// Durably persists a unified Part + Assembly + Drawing recovery session with `fsync` + atomic
+/// rename and post-write verification, returning [`SaveAutosaveOutcome::Written`] ONLY when a
+/// recoverable snapshot actually exists on disk.
+pub fn save_autosave_session_to_checked(
+    session: &AutosaveSession,
+    path: &Path,
+) -> Result<SaveAutosaveOutcome, String> {
+    if !session_has_meaningful_content(session) {
+        remove_snapshot_and_companions(path);
+        remove_snapshot_and_companions(&path.with_extension("hcpart"));
+        return Ok(SaveAutosaveOutcome::SkippedEmpty);
+    }
+    let json = serde_json::to_string_pretty(session).map_err(|e| e.to_string())?;
+    atomic_durable_write(path, json.as_bytes())?;
+    if !is_meaningful_recovery_snapshot(path) {
+        return Err(format!(
+            "Autosave-Session-Verifikation fehlgeschlagen: '{}' ist kein gültiger Wiederherstellungs-Snapshot",
+            path.display()
+        ));
+    }
+    Ok(SaveAutosaveOutcome::Written)
+}
+
 /// Durably persists a unified Part + Assembly + Drawing recovery session with `fsync` + atomic rename.
 /// Empty documents (`part.features.is_empty()` AND assembly components empty/none) are NEVER
 /// written as crash-recovery files; any stale snapshot at `path` is cleared instead.
 pub fn save_autosave_session_to(session: &AutosaveSession, path: &Path) -> Result<(), String> {
+    save_autosave_session_to_checked(session, path).map(|_| ())
+}
+
+/// Saves the PID-isolated unified recovery session alongside the part autosave, returning the
+/// explicit [`SaveAutosaveOutcome`] so callers never display false `"Autosave OK"`.
+#[allow(dead_code)]
+pub fn save_autosave_session_checked(
+    session: &AutosaveSession,
+) -> Result<(PathBuf, SaveAutosaveOutcome), String> {
+    let path = autosave_session_path();
     if !session_has_meaningful_content(session) {
-        remove_snapshot_and_companions(path);
-        remove_snapshot_and_companions(&path.with_extension("hcpart"));
-        return Ok(());
+        clear_autosave();
+        return Ok((path, SaveAutosaveOutcome::SkippedEmpty));
     }
-    let json = serde_json::to_string_pretty(session).map_err(|e| e.to_string())?;
-    atomic_durable_write(path, json.as_bytes())
+    let outcome = save_autosave_session_to_checked(session, &path)?;
+    Ok((path, outcome))
 }
 
 /// Saves the PID-isolated unified recovery session alongside the part autosave.
 /// Empty documents clear the current PID's autosave instead of writing a recovery file.
+#[allow(dead_code)]
 pub fn save_autosave_session(session: &AutosaveSession) -> Result<PathBuf, String> {
-    let path = autosave_session_path();
-    if !session_has_meaningful_content(session) {
-        clear_autosave();
-        return Ok(path);
-    }
-    save_autosave_session_to(session, &path)?;
-    Ok(path)
+    save_autosave_session_checked(session).map(|(path, _)| path)
 }
 
 /// Restores a unified recovery session (with automatic `.prev` fallback if the primary file is corrupted).

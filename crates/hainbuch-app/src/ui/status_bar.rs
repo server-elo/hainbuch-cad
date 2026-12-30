@@ -72,35 +72,61 @@ impl StatusToastLevel {
     }
 }
 
-/// Formats the concise Hainbuch CAD selection summary string.
+/// Formats the concise Hainbuch CAD selection summary string in German (default).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn format_selection_summary(
+    selection: &SelectionEngine,
+    selected_plane: Option<PlaneTarget>,
+    plane_label: Option<&str>,
+) -> String {
+    format_selection_summary_lang(
+        crate::ui::UiLanguage::De,
+        selection,
+        selected_plane,
+        plane_label,
+    )
+}
+
+/// Formats the concise Hainbuch CAD selection summary string localized for `lang`.
+pub fn format_selection_summary_lang(
+    lang: crate::ui::UiLanguage,
     selection: &SelectionEngine,
     selected_plane: Option<PlaneTarget>,
     plane_label: Option<&str>,
 ) -> String {
     if let Some(pt) = selected_plane {
         return match pt {
-            PlaneTarget::Standard(bp) => format!("Ebene: {}", bp.short_label()),
+            PlaneTarget::Standard(bp) => {
+                format!("{}: {}", tr(lang, "Ebene", "Plane"), bp.short_label())
+            }
             PlaneTarget::Feature(fid) => {
                 if let Some(lbl) = plane_label {
-                    format!("Ebene: {lbl}")
+                    format!("{}: {lbl}", tr(lang, "Ebene", "Plane"))
                 } else {
-                    format!("Ref-Ebene #{fid}")
+                    format!("{} #{fid}", tr(lang, "Ref-Ebene", "Ref Plane"))
                 }
             }
         };
     }
     if selection.body_selected {
-        return "Volumenkörper (1)".to_string();
+        return tr(lang, "Volumenkörper (1)", "Solid Body (1)").to_string();
     }
     let nf = selection.selected_faces.len();
     let ne = selection.selected_edges.len();
     match (nf, ne) {
-        (0, 0) => "Keine".to_string(),
-        (1, 0) => format!("Fläche #{}", selection.selected_faces[0]),
-        (0, 1) => format!("Kante #{}", selection.selected_edges[0]),
-        (f, 0) => format!("{f} Flächen"),
-        (0, e) => format!("{e} Kanten"),
+        (0, 0) => tr(lang, "Keine", "None").to_string(),
+        (1, 0) => format!(
+            "{} #{}",
+            tr(lang, "Fläche", "Face"),
+            selection.selected_faces[0]
+        ),
+        (0, 1) => format!(
+            "{} #{}",
+            tr(lang, "Kante", "Edge"),
+            selection.selected_edges[0]
+        ),
+        (f, 0) => format!("{f} {}", tr(lang, "Flächen", "Faces")),
+        (0, e) => format!("{e} {}", tr(lang, "Kanten", "Edges")),
         (f, e) => format!("{f}F / {e}E"),
     }
 }
@@ -296,9 +322,9 @@ pub fn draw_status_bar_with_level(
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                     ui.spacing_mut().item_spacing.x = if compact_narrow { 4.0 } else { 6.0 };
 
-                    // Clickable DE / EN Language Pill
+                    // Clickable DE / EN* Language Pill (honestly marks partial EN translation)
                     let lang_btn = egui::Button::new(
-                        RichText::new(panels.ui_lang.code())
+                        RichText::new(panels.ui_lang.pill_label())
                             .strong()
                             .small()
                             .color(tk.accent_info),
@@ -306,11 +332,7 @@ pub fn draw_status_bar_with_level(
                     .corner_radius(egui::CornerRadius::same(3));
                     if ui
                         .add(lang_btn)
-                        .on_hover_text(tr(
-                            panels.ui_lang,
-                            "Sprache umschalten: DE <-> EN",
-                            "Switch UI language: DE <-> EN",
-                        ))
+                        .on_hover_text(panels.ui_lang.pill_tooltip())
                         .clicked()
                     {
                         panels.ui_lang = panels.ui_lang.toggle();
@@ -414,7 +436,13 @@ pub fn draw_status_bar_with_level(
                             let err_de = localize_error_message_de(err);
                             ui.colored_label(
                                 tk.accent_primary,
-                                RichText::new("AUTOSAVE FEHLER").strong().small(),
+                                RichText::new(tr(
+                                    panels.ui_lang,
+                                    "AUTOSAVE FEHLER",
+                                    "AUTOSAVE ERROR",
+                                ))
+                                .strong()
+                                .small(),
                             )
                             .on_hover_text(err_de);
                             ui.separator();
@@ -585,33 +613,49 @@ pub fn draw_status_bar_with_level(
                     ui.spacing_mut().item_spacing.x = if compact_narrow { 4.0 } else { 6.0 };
 
                     // 1. Background job indicator OR active mode/command
+                    let lang = panels.ui_lang;
                     if let Some(job_lbl) = worker_busy_label {
                         ui.colored_label(
                             tk.accent_info,
-                            RichText::new(format!("RECHNET: {job_lbl}..."))
-                                .strong()
-                                .small(),
+                            RichText::new(format!(
+                                "{}: {job_lbl}...",
+                                tr(lang, "RECHNET", "COMPUTING")
+                            ))
+                            .strong()
+                            .small(),
                         );
                         ui.separator();
                     }
                     if awaiting_sketch_plane {
                         ui.colored_label(
                             tk.accent_primary,
-                            RichText::new("SKIZZE: Ebene oder Planfläche wählen (Esc)")
-                                .strong()
-                                .small(),
+                            RichText::new(tr(
+                                lang,
+                                "SKIZZE: Ebene oder Planfläche wählen (Esc)",
+                                "SKETCH: Select plane or planar face (Esc)",
+                            ))
+                            .strong()
+                            .small(),
                         );
                     } else if let Some(cmd) = pending_cmd {
                         ui.colored_label(
                             tk.accent_primary,
-                            RichText::new(format!("BEFEHL: {}", cmd.cmd_type.title_de()))
-                                .strong()
-                                .small(),
+                            RichText::new(format!(
+                                "{}: {}",
+                                tr(lang, "BEFEHL", "COMMAND"),
+                                cmd.cmd_type.title_de()
+                            ))
+                            .strong()
+                            .small(),
                         );
                     } else {
                         let mode = match tool {
-                            ViewportTool::Select => "Teile-Modus",
-                            ViewportTool::Measure => "MESSMODUS (2 Elemente klicken)",
+                            ViewportTool::Select => tr(lang, "Teile-Modus", "Part Mode"),
+                            ViewportTool::Measure => tr(
+                                lang,
+                                "MESSMODUS (2 Elemente klicken)",
+                                "MEASURE MODE (click 2 items)",
+                            ),
                         };
                         ui.label(
                             RichText::new(mode)
@@ -623,11 +667,15 @@ pub fn draw_status_bar_with_level(
                     ui.separator();
 
                     // 2. Always-visible Selection Summary
-                    let sel_txt =
-                        format_selection_summary(selection, selected_plane, selected_plane_label);
+                    let sel_txt = format_selection_summary_lang(
+                        lang,
+                        selection,
+                        selected_plane,
+                        selected_plane_label,
+                    );
                     let has_sel = selection.total_count() > 0 || selected_plane.is_some();
                     ui.label(
-                        RichText::new(format!("Auswahl: {sel_txt}"))
+                        RichText::new(format!("{}: {sel_txt}", tr(lang, "Auswahl", "Selection")))
                             .small()
                             .strong()
                             .color(if has_sel {

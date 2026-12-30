@@ -397,8 +397,14 @@ pub struct CampbellReport {
     /// Authoritative fail-closed physical operating-envelope audit (tip speed, hoop stress, RPM bounds).
     #[serde(default)]
     pub physical_validity: CampbellPhysicalValidity,
-    /// Explicit operational-release gate (`false` whenever out of physical validity, resonance failed,
-    /// singular orbit, or incomplete Sturm search — NEVER `true` at `1e9 rpm`!).
+    /// `true` iff the reduced 1D shaft-bearing Timoshenko model stays within its physical envelope,
+    /// completed Sturm resonance verification, and satisfied the required critical-speed separation
+    /// margin (exploratory 1D screening telemetry — distinct from `operational_release_allowed`).
+    #[serde(default)]
+    pub within_reduced_1d_operating_envelope: bool,
+    /// Explicit operational-release gate: ALWAYS `false` for a standalone reduced 1D lumped
+    /// Campbell screening calculation without external 3D/physical validation, and `false` whenever
+    /// out of physical validity, resonance failed, singular orbit, or incomplete Sturm search.
     #[serde(default)]
     pub operational_release_allowed: bool,
     /// Explicit reduced-model provenance & boundary-assumption record (never conflated with 3D modal FEM).
@@ -1642,6 +1648,7 @@ pub fn compute_campbell_diagram(
             warnings: vec![msg.clone()],
             summary_de: format!("NOT_VERIFIED: {msg}"),
             physical_validity: pv,
+            within_reduced_1d_operating_envelope: false,
             operational_release_allowed: false,
             model_provenance: build_rotor_model_provenance(cfg, 0.0, 0.0, 0.0),
             overall_verdict: OverallEngineeringVerdict::NotVerified,
@@ -1818,6 +1825,7 @@ pub fn compute_campbell_diagram(
                 physical_validity.v_tip_m_s, physical_validity.centrifugal_hoop_stress_mpa
             ),
             physical_validity,
+            within_reduced_1d_operating_envelope: false,
             operational_release_allowed: false,
             model_provenance,
             overall_verdict: OverallEngineeringVerdict::Fail,
@@ -2021,17 +2029,16 @@ pub fn compute_campbell_diagram(
             Some(sm) => sm >= cfg.min_separation_margin_pct,
             None => verified_clearance_above_op_pct >= cfg.min_separation_margin_pct,
         };
-    let (status, passed, operational_release_allowed, overall_verdict) = if !physical_ok {
-        (
-            CampbellStatus::Fail,
-            false,
-            false,
-            OverallEngineeringVerdict::Fail,
-        )
+    let within_reduced_1d_operating_envelope =
+        physical_ok && resonance_search_complete && margin_ok;
+    // Reduced 1D lumped Timoshenko Campbell screening without external 3D/physical validation MUST
+    // NEVER falsely grant operational release (`operational_release_allowed` stays `false`!).
+    let operational_release_allowed = false;
+    let (status, passed, overall_verdict) = if !physical_ok {
+        (CampbellStatus::Fail, false, OverallEngineeringVerdict::Fail)
     } else if !resonance_search_complete {
         (
             CampbellStatus::NotVerified,
-            false,
             false,
             OverallEngineeringVerdict::NotVerified,
         )
@@ -2039,16 +2046,10 @@ pub fn compute_campbell_diagram(
         (
             CampbellStatus::Pass,
             true,
-            true,
-            OverallEngineeringVerdict::Pass,
+            OverallEngineeringVerdict::NotVerified,
         )
     } else {
-        (
-            CampbellStatus::Fail,
-            false,
-            false,
-            OverallEngineeringVerdict::Fail,
-        )
+        (CampbellStatus::Fail, false, OverallEngineeringVerdict::Fail)
     };
     let resonance_search_method = if rotor.is_isotropic() {
         "ClosedFormQuadratic+ResidualVerified+BidirectionalScan".to_string()
@@ -2091,6 +2092,12 @@ pub fn compute_campbell_diagram(
             "Keine Resonanzkreuzung im Suchbereich 0..{:.0} rpm gefunden (Abstand zum Suchfensterende >={:.1}%; Sicherheitsabstand nicht erfunden).",
             search_max_rpm, verified_clearance_above_op_pct
         ));
+    }
+
+    if within_reduced_1d_operating_envelope && !model_provenance.externally_physically_validated {
+        warnings.push(
+            "REDUZIERTES 1D-MODELL (operational_release_allowed=false): Betriebspunkt liegt innerhalb der reduzierten 1D-Huellkurve (within_reduced_1d_operating_envelope=true), jedoch keine Betriebsfreigabe ohne 3D-Modal-FEM / physikalische Validierung.".into(),
+        );
     }
 
     let gyro_ratio = ip_kg_m2 / it_kg_m2;
@@ -2159,6 +2166,7 @@ pub fn compute_campbell_diagram(
         warnings,
         summary_de,
         physical_validity,
+        within_reduced_1d_operating_envelope,
         operational_release_allowed,
         model_provenance,
         overall_verdict,

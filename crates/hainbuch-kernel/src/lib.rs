@@ -6774,9 +6774,10 @@ impl BrepSolid {
 
     /// Imports a closed watertight STL mesh and converts it to a validated B-Rep solid,
     /// applying uniform `scale_factor` (e.g. `1.0` for mm, `25.4` for inches -> mm).
-    /// Enforces file size <= 50 MiB, triangle count <= 100,000, and `BRepCheck_Analyzer`.
+    /// Enforces file size <= 100 MiB, triangle count <= 250,000, strict O(N) closed 2-manifold
+    /// watertight verification, and `BRepCheck_Analyzer` + coplanar unification for <= 4,000 tris.
     pub fn import_stl_scaled(path: &Path, scale_factor: f64) -> Result<Self, KernelError> {
-        const MAX_STL_FILE_BYTES: u64 = 50 * 1024 * 1024;
+        const MAX_STL_FILE_BYTES: u64 = 100 * 1024 * 1024;
         if !scale_factor.is_finite() || scale_factor <= 1e-4 || scale_factor > 1e4 {
             return Err(KernelError {
                 code: KernelErrorCode::InvalidInput,
@@ -6790,7 +6791,7 @@ impl BrepSolid {
                 return Err(KernelError {
                     code: KernelErrorCode::InvalidInput,
                     message: format!(
-                        "STL file exceeds maximum allowed size of 50 MiB ({} bytes)",
+                        "STL file exceeds maximum allowed size of 100 MiB ({} bytes)",
                         meta.len()
                     ),
                 });
@@ -14998,5 +14999,554 @@ END-ISO-10303-21;
                 rep.actual_delta_volume_mm3
             );
         }
+    }
+
+    fn write_watertight_cylinder_binary_stl(
+        path: &std::path::Path,
+        radius_mm: f64,
+        height_mm: f64,
+        n_theta: usize,
+        n_z: usize,
+    ) -> (usize, f64) {
+        let total_tris = 2 * n_theta * (n_z + 1);
+        let mut buf = Vec::with_capacity(84 + total_tris * 50);
+        let mut header = [0u8; 80];
+        let label = b"Hainbuch C19C7 Watertight Cylinder Binary STL";
+        header[..label.len()].copy_from_slice(label);
+        buf.extend_from_slice(&header);
+        buf.extend_from_slice(&(total_tris as u32).to_le_bytes());
+
+        let push_tri = |out: &mut Vec<u8>, a: [f32; 3], b: [f32; 3], c: [f32; 3]| {
+            let ux = (b[0] - a[0]) as f64;
+            let uy = (b[1] - a[1]) as f64;
+            let uz = (b[2] - a[2]) as f64;
+            let vx = (c[0] - a[0]) as f64;
+            let vy = (c[1] - a[1]) as f64;
+            let vz = (c[2] - a[2]) as f64;
+            let nx = uy * vz - uz * vy;
+            let ny = uz * vx - ux * vz;
+            let nz = ux * vy - uy * vx;
+            let len = (nx * nx + ny * ny + nz * nz).sqrt();
+            let (fnx, fny, fnz) = if len > 1e-12 {
+                ((nx / len) as f32, (ny / len) as f32, (nz / len) as f32)
+            } else {
+                (0.0f32, 0.0f32, 1.0f32)
+            };
+            for v in [
+                fnx, fny, fnz, a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2],
+            ] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out.extend_from_slice(&0u16.to_le_bytes());
+        };
+
+        let mut ring_pts: Vec<Vec<[f32; 3]>> = Vec::with_capacity(n_z + 1);
+        for iz in 0..=n_z {
+            let z = (height_mm * (iz as f64) / (n_z as f64)) as f32;
+            let mut ring = Vec::with_capacity(n_theta);
+            for it in 0..n_theta {
+                let ang = 2.0 * std::f64::consts::PI * (it as f64) / (n_theta as f64);
+                let x = (radius_mm * ang.cos()) as f32;
+                let y = (radius_mm * ang.sin()) as f32;
+                ring.push([x, y, z]);
+            }
+            ring_pts.push(ring);
+        }
+
+        // Side walls (outward normals)
+        for iz in 0..n_z {
+            for it in 0..n_theta {
+                let it_next = (it + 1) % n_theta;
+                let p00 = ring_pts[iz][it];
+                let p10 = ring_pts[iz][it_next];
+                let p11 = ring_pts[iz + 1][it_next];
+                let p01 = ring_pts[iz + 1][it];
+                push_tri(&mut buf, p00, p10, p11);
+                push_tri(&mut buf, p00, p11, p01);
+            }
+        }
+        // Bottom cap (z = 0, outward normal -Z)
+        let bot_center = [0.0f32, 0.0f32, 0.0f32];
+        for it in 0..n_theta {
+            let it_next = (it + 1) % n_theta;
+            push_tri(&mut buf, bot_center, ring_pts[0][it_next], ring_pts[0][it]);
+        }
+        // Top cap (z = height, outward normal +Z)
+        let top_center = [0.0f32, 0.0f32, height_mm as f32];
+        for it in 0..n_theta {
+            let it_next = (it + 1) % n_theta;
+            push_tri(
+                &mut buf,
+                top_center,
+                ring_pts[n_z][it],
+                ring_pts[n_z][it_next],
+            );
+        }
+
+        std::fs::write(path, &buf).expect("write binary cylinder STL");
+        let poly_area = 0.5
+            * (n_theta as f64)
+            * radius_mm
+            * radius_mm
+            * (2.0 * std::f64::consts::PI / (n_theta as f64)).sin();
+        (total_tris, poly_area * height_mm)
+    }
+
+    fn build_dn110_flange_solid() -> BrepSolid {
+        let base = BrepSolid::make_cylinder(55.0, 18.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("flange base");
+        let hub = BrepSolid::make_cylinder(32.0, 28.0, [0.0, 18.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("flange hub");
+        let mut solid = base.fuse(&hub).expect("fuse base+hub");
+        let bore = BrepSolid::make_cylinder(17.0, 60.0, [0.0, -5.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("central bore");
+        solid = solid.cut(&bore).expect("cut bore");
+        for i in 0..6 {
+            let ang = (i as f64) * std::f64::consts::PI / 3.0;
+            let cx = 44.0 * ang.cos();
+            let cz = 44.0 * ang.sin();
+            let hole = BrepSolid::make_cylinder(5.25, 30.0, [cx, -5.0, cz], [0.0, 1.0, 0.0])
+                .expect("bolt hole");
+            solid = solid.cut(&hole).expect("cut bolt hole");
+        }
+        // Apply R1.0 fillet on the hub-to-flange shoulder edge if present
+        let mp_edges = solid.mass_properties().num_edges;
+        for eid in 1..=mp_edges {
+            if let Ok(filleted) = solid.fillet(&[eid], 1.0) {
+                if filleted.validate_geometry_report().is_valid {
+                    solid = filleted;
+                    break;
+                }
+            }
+        }
+        solid
+    }
+
+    fn read_binary_stl_triangle_count(path: &std::path::Path) -> usize {
+        let bytes = std::fs::read(path).expect("read stl");
+        assert!(bytes.len() >= 84, "STL too short");
+        u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]]) as usize
+    }
+
+    #[test]
+    fn c19c7_stl_reimport_scaling_and_fine_116k_limit_integrity() {
+        let pid = std::process::id();
+        let tmp_dir = std::env::temp_dir();
+
+        // 0. Real OCCT-exported DN110 flange STL (~15k triangles) — reproduces Bug #19 wall-time blowup!
+        let dn110 = build_dn110_flange_solid();
+        let dn110_vol = dn110.mass_properties().volume_mm3;
+        let dn110_stl_15k = tmp_dir.join(format!("hainbuch_c19c7_dn110_15k_{pid}.stl"));
+        dn110
+            .export_stl(&dn110_stl_15k, 0.004)
+            .expect("export DN110 ~15k STL");
+        let dn110_tris_15k = read_binary_stl_triangle_count(&dn110_stl_15k);
+        let t_dn15 = std::time::Instant::now();
+        let dn110_reimp_15k = BrepSolid::import_stl(&dn110_stl_15k).expect("reimport DN110 15k");
+        let dt_dn15 = t_dn15.elapsed();
+        let _ = std::fs::remove_file(&dn110_stl_15k);
+        let dn110_mp_15k = dn110_reimp_15k.mass_properties();
+        let dn110_err_15k = ((dn110_mp_15k.volume_mm3 - dn110_vol).abs() / dn110_vol) * 100.0;
+        eprintln!(
+            "[C19C7 STL] DN110 real export ({dn110_tris_15k} tris): elapsed={:.3}s, vol={:.2} mm^3 (orig={:.2}, err={:.4}%), solids={}, faces={}",
+            dt_dn15.as_secs_f64(),
+            dn110_mp_15k.volume_mm3,
+            dn110_vol,
+            dn110_err_15k,
+            dn110_mp_15k.num_solids,
+            dn110_mp_15k.num_faces
+        );
+        assert_eq!(dn110_mp_15k.num_solids, 1);
+        assert!(dn110_err_15k < 0.5, "DN110 STL vol err={dn110_err_15k:.4}%");
+
+        // 1. 2,000-triangle watertight STL baseline
+        let stl_2k = tmp_dir.join(format!("hainbuch_c19c7_stl_2k_{pid}.stl"));
+        let (tris_2k, exp_vol_2k) =
+            write_watertight_cylinder_binary_stl(&stl_2k, 55.0, 40.0, 50, 19);
+        assert_eq!(tris_2k, 2_000);
+        let t0 = std::time::Instant::now();
+        let solid_2k = BrepSolid::import_stl(&stl_2k).expect("import 2k STL");
+        let dt_2k = t0.elapsed();
+        let _ = std::fs::remove_file(&stl_2k);
+        let mp_2k = solid_2k.mass_properties();
+        let err_2k_pct = ((mp_2k.volume_mm3 - exp_vol_2k).abs() / exp_vol_2k) * 100.0;
+        eprintln!(
+            "[C19C7 STL] 2k ({tris_2k} tris): elapsed={:.3}s, vol={:.2} mm^3 (exp={:.2}, err={:.4}%), solids={}, faces={}",
+            dt_2k.as_secs_f64(),
+            mp_2k.volume_mm3,
+            exp_vol_2k,
+            err_2k_pct,
+            mp_2k.num_solids,
+            mp_2k.num_faces
+        );
+        assert_eq!(mp_2k.num_solids, 1);
+        assert!(err_2k_pct < 0.5, "2k STL volume err={err_2k_pct:.4}%");
+
+        // 2. 15,000-triangle watertight STL (Bug #19 reported 33 s!)
+        let stl_15k = tmp_dir.join(format!("hainbuch_c19c7_stl_15k_{pid}.stl"));
+        let (tris_15k, exp_vol_15k) =
+            write_watertight_cylinder_binary_stl(&stl_15k, 55.0, 40.0, 150, 49);
+        assert_eq!(tris_15k, 15_000);
+        let t1 = std::time::Instant::now();
+        let solid_15k = BrepSolid::import_stl(&stl_15k).expect("import 15k STL");
+        let dt_15k = t1.elapsed();
+        let _ = std::fs::remove_file(&stl_15k);
+        let mp_15k = solid_15k.mass_properties();
+        let err_15k_pct = ((mp_15k.volume_mm3 - exp_vol_15k).abs() / exp_vol_15k) * 100.0;
+        eprintln!(
+            "[C19C7 STL] 15k ({tris_15k} tris): elapsed={:.3}s, vol={:.2} mm^3 (exp={:.2}, err={:.4}%), solids={}, faces={}",
+            dt_15k.as_secs_f64(),
+            mp_15k.volume_mm3,
+            exp_vol_15k,
+            err_15k_pct,
+            mp_15k.num_solids,
+            mp_15k.num_faces
+        );
+        assert_eq!(mp_15k.num_solids, 1);
+        assert!(err_15k_pct < 0.5, "15k STL volume err={err_15k_pct:.4}%");
+
+        // 3. 116,000-triangle watertight fine STL (matching Lorenc's own fine exported STL!)
+        let stl_116k = tmp_dir.join(format!("hainbuch_c19c7_stl_116k_{pid}.stl"));
+        let (tris_116k, exp_vol_116k) =
+            write_watertight_cylinder_binary_stl(&stl_116k, 55.0, 40.0, 400, 144);
+        assert_eq!(tris_116k, 116_000);
+        let t2 = std::time::Instant::now();
+        let res_116k = BrepSolid::import_stl(&stl_116k);
+        let dt_116k = t2.elapsed();
+        let _ = std::fs::remove_file(&stl_116k);
+        let solid_116k = res_116k.unwrap_or_else(|e| {
+            panic!(
+                "[C19C7 STL] 116k ({tris_116k} tris) FAILED in {:.3}s: {:?} | {}",
+                dt_116k.as_secs_f64(),
+                e.code,
+                e.message
+            )
+        });
+        let t_mp = std::time::Instant::now();
+        let mp_116k = solid_116k.mass_properties();
+        let dt_mp = t_mp.elapsed();
+        let t_tess = std::time::Instant::now();
+        let mesh_116k = solid_116k.tessellate(0.25, 0.25);
+        let dt_tess = t_tess.elapsed();
+        let err_116k_pct = ((mp_116k.volume_mm3 - exp_vol_116k).abs() / exp_vol_116k) * 100.0;
+        eprintln!(
+            "[C19C7 STL] 116k ({tris_116k} tris): import={:.3}s, mass_props={:.3}s, tessellate={:.3}s (mesh_tris={}), vol={:.2} mm^3 (exp={:.2}, err={:.4}%), solids={}, faces={}",
+            dt_116k.as_secs_f64(),
+            dt_mp.as_secs_f64(),
+            dt_tess.as_secs_f64(),
+            mesh_116k.indices.len() / 3,
+            mp_116k.volume_mm3,
+            exp_vol_116k,
+            err_116k_pct,
+            mp_116k.num_solids,
+            mp_116k.num_faces
+        );
+        assert_eq!(mp_116k.num_solids, 1);
+        assert!(err_116k_pct < 0.5, "116k STL volume err={err_116k_pct:.4}%");
+        assert!(mesh_116k.indices.len() >= 116_000 * 3);
+        let t_drop = std::time::Instant::now();
+        drop(solid_116k);
+        eprintln!(
+            "[C19C7 STL] 116k drop={:.3}s",
+            t_drop.elapsed().as_secs_f64()
+        );
+
+        // 4. Super-limit (> 250,000 tris) honest rejection naming both actual count and limit
+        let stl_over = tmp_dir.join(format!("hainbuch_c19c7_stl_260k_{pid}.stl"));
+        let (tris_over, _) = write_watertight_cylinder_binary_stl(&stl_over, 55.0, 40.0, 500, 259);
+        assert_eq!(tris_over, 260_000);
+        let err_over = BrepSolid::import_stl(&stl_over)
+            .err()
+            .expect("260k STL exceeding 250k safety cap must fail closed");
+        let _ = std::fs::remove_file(&stl_over);
+        eprintln!(
+            "[C19C7 STL] over-limit ({tris_over} tris): {:?} | {}",
+            err_over.code, err_over.message
+        );
+        assert_eq!(err_over.code, KernelErrorCode::InvalidInput);
+        assert!(
+            err_over.message.contains("260000") && err_over.message.contains("250000"),
+            "over-limit error must honestly state exact count (260000) and cap (250000), got: {}",
+            err_over.message
+        );
+
+        // 5. Real OCCT-exported fine DN110 STL (> 100k triangles, matching Lorenc's own fine export!)
+        let dn110_stl_fine = tmp_dir.join(format!("hainbuch_c19c7_dn110_fine_{pid}.stl"));
+        dn110
+            .export_stl(&dn110_stl_fine, 0.00042)
+            .expect("export fine DN110 STL");
+        let dn110_fine_tris = read_binary_stl_triangle_count(&dn110_stl_fine);
+        assert!(
+            dn110_fine_tris > 100_000 && dn110_fine_tris <= 250_000,
+            "expected fine DN110 STL in (100k, 250k], got {dn110_fine_tris}"
+        );
+        let t_df = std::time::Instant::now();
+        let dn110_fine_solid =
+            BrepSolid::import_stl(&dn110_stl_fine).expect("import fine >100k DN110 STL");
+        let dt_df = t_df.elapsed();
+        let _ = std::fs::remove_file(&dn110_stl_fine);
+        let t_df_mp = std::time::Instant::now();
+        let dn110_fine_mp = dn110_fine_solid.mass_properties();
+        let dt_df_mp = t_df_mp.elapsed();
+        let dn110_fine_err = ((dn110_fine_mp.volume_mm3 - dn110_vol).abs() / dn110_vol) * 100.0;
+        eprintln!(
+            "[C19C7 STL] DN110 real fine export ({dn110_fine_tris} tris): import={:.3}s, mass_props={:.3}s, vol={:.2} mm^3 (orig={:.2}, err={:.4}%), solids={}, faces={}",
+            dt_df.as_secs_f64(),
+            dt_df_mp.as_secs_f64(),
+            dn110_fine_mp.volume_mm3,
+            dn110_vol,
+            dn110_fine_err,
+            dn110_fine_mp.num_solids,
+            dn110_fine_mp.num_faces
+        );
+        assert_eq!(dn110_fine_mp.num_solids, 1);
+        assert!(
+            dn110_fine_err < 0.5,
+            "fine DN110 STL volume error={dn110_fine_err:.4}%"
+        );
+
+        // 6. Verify transformed dense 15k STL preserves exact volume & shifts CoM/bbox cleanly
+        let xf_15k = solid_15k
+            .transformed([100.0, -50.0, 25.0], [15.0, 30.0, 45.0])
+            .expect("transform 15k STL");
+        let xf_mp = xf_15k.mass_properties();
+        let xf_err = ((xf_mp.volume_mm3 - exp_vol_15k).abs() / exp_vol_15k) * 100.0;
+        assert!(xf_err < 0.5, "transformed 15k STL volume err={xf_err:.4}%");
+        assert!(
+            (xf_mp.bbox_max[0] - xf_mp.bbox_min[0]) > 80.0,
+            "transformed 15k STL bbox invalid"
+        );
+        let xf_mesh = xf_15k.tessellate(0.25, 0.25);
+        assert_eq!(xf_mesh.indices.len(), 15_000 * 3);
+    }
+
+    fn write_tris_binary_stl(path: &std::path::Path, tris: &[([f32; 3], [f32; 3], [f32; 3])]) {
+        let mut buf = Vec::with_capacity(84 + tris.len() * 50);
+        buf.extend_from_slice(&[0u8; 80]);
+        buf.extend_from_slice(&(tris.len() as u32).to_le_bytes());
+        for &(a, b, c) in tris {
+            let ux = (b[0] - a[0]) as f64;
+            let uy = (b[1] - a[1]) as f64;
+            let uz = (b[2] - a[2]) as f64;
+            let vx = (c[0] - a[0]) as f64;
+            let vy = (c[1] - a[1]) as f64;
+            let vz = (c[2] - a[2]) as f64;
+            let nx = uy * vz - uz * vy;
+            let ny = uz * vx - ux * vz;
+            let nz = ux * vy - uy * vx;
+            let len = (nx * nx + ny * ny + nz * nz).sqrt();
+            let (fnx, fny, fnz) = if len > 1e-12 {
+                ((nx / len) as f32, (ny / len) as f32, (nz / len) as f32)
+            } else {
+                (0.0f32, 0.0f32, 1.0f32)
+            };
+            for v in [
+                fnx, fny, fnz, a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2],
+            ] {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            buf.extend_from_slice(&0u16.to_le_bytes());
+        }
+        std::fs::write(path, &buf).expect("write binary stl");
+    }
+
+    fn unit_box_tris(
+        ox: f32,
+        oy: f32,
+        oz: f32,
+        sx: f32,
+        sy: f32,
+        sz: f32,
+    ) -> Vec<([f32; 3], [f32; 3], [f32; 3])> {
+        let p = [
+            [ox, oy, oz],
+            [ox + sx, oy, oz],
+            [ox + sx, oy + sy, oz],
+            [ox, oy + sy, oz],
+            [ox, oy, oz + sz],
+            [ox + sx, oy, oz + sz],
+            [ox + sx, oy + sy, oz + sz],
+            [ox, oy + sy, oz + sz],
+        ];
+        vec![
+            // -Z
+            (p[0], p[2], p[1]),
+            (p[0], p[3], p[2]),
+            // +Z
+            (p[4], p[5], p[6]),
+            (p[4], p[6], p[7]),
+            // -Y
+            (p[0], p[1], p[5]),
+            (p[0], p[5], p[4]),
+            // +Y
+            (p[3], p[6], p[2]),
+            (p[3], p[7], p[6]),
+            // -X
+            (p[0], p[4], p[7]),
+            (p[0], p[7], p[3]),
+            // +X
+            (p[1], p[2], p[6]),
+            (p[1], p[6], p[5]),
+        ]
+    }
+
+    #[test]
+    fn c19c7_stl_negative_controls_cavities_and_cancellation() {
+        let pid = std::process::id();
+        let tmp_dir = std::env::temp_dir();
+
+        // 1. Open box (11 of 12 triangles — missing 1 face) -> Err(InvalidInput, "watertight")
+        let mut open_tris = unit_box_tris(0.0, 0.0, 0.0, 20.0, 20.0, 20.0);
+        open_tris.pop();
+        let p_open = tmp_dir.join(format!("hainbuch_c19c7_open_box_{pid}.stl"));
+        write_tris_binary_stl(&p_open, &open_tris);
+        let err = BrepSolid::import_stl(&p_open)
+            .err()
+            .expect("open box STL must fail closed");
+        let _ = std::fs::remove_file(&p_open);
+        assert_eq!(err.code, KernelErrorCode::InvalidInput);
+        assert!(err.message.contains("watertight"), "got: {}", err.message);
+
+        // 2. Non-manifold STL (closed box + extra fin triangle glued to an edge -> 3 tris on 1 edge)
+        let mut nm_tris = unit_box_tris(0.0, 0.0, 0.0, 20.0, 20.0, 20.0);
+        nm_tris.push(([0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [10.0, -15.0, 0.0]));
+        let p_nm = tmp_dir.join(format!("hainbuch_c19c7_nonmanifold_{pid}.stl"));
+        write_tris_binary_stl(&p_nm, &nm_tris);
+        let err = BrepSolid::import_stl(&p_nm)
+            .err()
+            .expect("non-manifold STL must fail closed");
+        let _ = std::fs::remove_file(&p_nm);
+        assert_eq!(err.code, KernelErrorCode::InvalidInput);
+        assert!(
+            err.message.contains("watertight") && err.message.contains("non_manifold"),
+            "got: {}",
+            err.message
+        );
+
+        // 3. Inconsistently oriented STL (1 triangle flipped inside-out)
+        let mut flip_tris = unit_box_tris(0.0, 0.0, 0.0, 20.0, 20.0, 20.0);
+        let (a, b, c) = flip_tris[0];
+        flip_tris[0] = (a, c, b);
+        let p_flip = tmp_dir.join(format!("hainbuch_c19c7_flipped_tri_{pid}.stl"));
+        write_tris_binary_stl(&p_flip, &flip_tris);
+        let err = BrepSolid::import_stl(&p_flip)
+            .err()
+            .expect("inconsistently oriented STL must fail closed");
+        let _ = std::fs::remove_file(&p_flip);
+        assert_eq!(err.code, KernelErrorCode::InvalidInput);
+        assert!(err.message.contains("watertight"), "got: {}", err.message);
+
+        // 4. Zero-volume pancake (2 back-to-back opposite triangles)
+        let pancake_tris = vec![
+            ([0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]),
+            ([0.0, 0.0, 0.0], [0.0, 10.0, 0.0], [10.0, 0.0, 0.0]),
+        ];
+        let p_pancake = tmp_dir.join(format!("hainbuch_c19c7_pancake_{pid}.stl"));
+        write_tris_binary_stl(&p_pancake, &pancake_tris);
+        let err = BrepSolid::import_stl(&p_pancake)
+            .err()
+            .expect("zero-volume pancake STL must fail closed");
+        let _ = std::fs::remove_file(&p_pancake);
+        assert_eq!(err.code, KernelErrorCode::InvalidInput);
+        assert!(err.message.contains("watertight"), "got: {}", err.message);
+
+        // 5. Corrupt truncated binary STL, garbage bytes, empty ASCII STL, 0-byte STL
+        let p_trunc = tmp_dir.join(format!("hainbuch_c19c7_trunc_{pid}.stl"));
+        let mut trunc_buf = vec![0u8; 100];
+        trunc_buf[80..84].copy_from_slice(&500u32.to_le_bytes());
+        std::fs::write(&p_trunc, &trunc_buf).expect("write trunc stl");
+        assert_eq!(
+            BrepSolid::import_stl(&p_trunc)
+                .err()
+                .expect("truncated binary STL must fail")
+                .code,
+            KernelErrorCode::Io
+        );
+        let _ = std::fs::remove_file(&p_trunc);
+
+        let p_empty_ascii = tmp_dir.join(format!("hainbuch_c19c7_empty_ascii_{pid}.stl"));
+        std::fs::write(&p_empty_ascii, "solid empty\nendsolid empty\n").expect("write empty ascii");
+        assert_eq!(
+            BrepSolid::import_stl(&p_empty_ascii)
+                .err()
+                .expect("empty ASCII STL must fail")
+                .code,
+            KernelErrorCode::Io
+        );
+        let _ = std::fs::remove_file(&p_empty_ascii);
+
+        let p_zero = tmp_dir.join(format!("hainbuch_c19c7_zero_{pid}.stl"));
+        std::fs::write(&p_zero, []).expect("write 0-byte stl");
+        assert_eq!(
+            BrepSolid::import_stl(&p_zero)
+                .err()
+                .expect("0-byte STL must fail")
+                .code,
+            KernelErrorCode::Io
+        );
+        let _ = std::fs::remove_file(&p_zero);
+
+        // 6. All-inverted closed box (all 12 faces inward) -> normalized cleanly to +8,000 mm^3
+        let inv_tris: Vec<_> = unit_box_tris(0.0, 0.0, 0.0, 20.0, 20.0, 20.0)
+            .into_iter()
+            .map(|(a, b, c)| (a, c, b))
+            .collect();
+        let p_inv = tmp_dir.join(format!("hainbuch_c19c7_inverted_box_{pid}.stl"));
+        write_tris_binary_stl(&p_inv, &inv_tris);
+        let inv_solid =
+            BrepSolid::import_stl(&p_inv).expect("all-inverted closed box should import");
+        let _ = std::fs::remove_file(&p_inv);
+        let inv_mp = inv_solid.mass_properties();
+        assert_eq!(inv_mp.num_solids, 1);
+        assert!(
+            (inv_mp.volume_mm3 - 8_000.0).abs() < 1.0,
+            "inverted box vol={}",
+            inv_mp.volume_mm3
+        );
+
+        // 7. Dense hollow cavity STL (> 4,000 tris): outer shell + inner void shell in fast O(N) path
+        let outer = BrepSolid::make_cylinder(40.0, 60.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("outer cyl");
+        let inner = BrepSolid::make_cylinder(20.0, 30.0, [0.0, 15.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("inner cavity cyl");
+        let hollow_dense = outer.cut(&inner).expect("hollow dense cyl");
+        let exp_hollow_vol = hollow_dense.mass_properties().volume_mm3;
+        let p_hollow = tmp_dir.join(format!("hainbuch_c19c7_hollow_dense_{pid}.stl"));
+        hollow_dense
+            .export_stl(&p_hollow, 0.0008)
+            .expect("export dense hollow STL");
+        let hollow_tris = read_binary_stl_triangle_count(&p_hollow);
+        assert!(
+            hollow_tris > 4_000,
+            "expected > 4000 tris for dense hollow cavity fast-path test, got {hollow_tris}"
+        );
+        let hollow_reimp =
+            BrepSolid::import_stl(&p_hollow).expect("import dense hollow cavity STL");
+        let _ = std::fs::remove_file(&p_hollow);
+        let hollow_mp = hollow_reimp.mass_properties();
+        let hollow_err_pct =
+            ((hollow_mp.volume_mm3 - exp_hollow_vol).abs() / exp_hollow_vol) * 100.0;
+        assert_eq!(hollow_mp.num_solids, 1);
+        assert!(
+            hollow_err_pct < 0.5,
+            "dense hollow cavity STL vol={} vs exp={}, err={hollow_err_pct:.4}%",
+            hollow_mp.volume_mm3,
+            exp_hollow_vol
+        );
+        let hollow_mesh = hollow_reimp.tessellate(0.25, 0.25);
+        assert_eq!(hollow_mesh.indices.len(), hollow_tris * 3);
+
+        // 8. Cooperative cancellation on import_stl
+        let p_cancel = tmp_dir.join(format!("hainbuch_c19c7_cancel_{pid}.stl"));
+        let _ = write_watertight_cylinder_binary_stl(&p_cancel, 25.0, 20.0, 50, 19);
+        let flag = KernelCancelFlag::new();
+        flag.cancel();
+        let cancel_res = {
+            let _guard = ScopedOcctCancelGuard::bind(&flag);
+            BrepSolid::import_stl(&p_cancel)
+        };
+        let _ = std::fs::remove_file(&p_cancel);
+        let cancel_err = cancel_res.err().expect("cancelled import_stl must fail");
+        assert_eq!(cancel_err.code, KernelErrorCode::Cancelled);
     }
 }

@@ -50,16 +50,19 @@ pub mod tnp;
 pub mod tolerance_scan;
 pub mod toolbox;
 pub mod verify;
+pub mod version;
 pub mod wall_thickness;
 pub mod weldments;
 pub mod workholding;
 
 pub use document::{
-    export_part_cad_checked, export_step_with_semantic_material, import_cad_file, BooleanOp,
-    BoundaryPatchMode, FeatureKind, FeatureNode, GeometrySourceProvenance,
+    assess_neutral_export_loss, assess_neutral_import_loss, export_part_cad_checked,
+    export_part_cad_checked_with_report, export_step_with_semantic_material, import_cad_file,
+    BooleanOp, BoundaryPatchMode, FeatureKind, FeatureNode, GeometrySourceProvenance,
     LinkedCadSourceAuditEntry, LinkedCadSourceAuditReport, LinkedCadSourceBinding,
     LinkedCadSourceStatus, MaterialAssignmentStatus, MaterialProvenanceRecord, NeutralCadFormat,
-    PartConfiguration, PartDocument, StepExportMaterialReport, SurfaceGuideRef, SurfaceProfileRef,
+    NeutralInterchangeLossReport, PartConfiguration, PartDocument, StepExportMaterialReport,
+    SurfaceGuideRef, SurfaceProfileRef,
 };
 pub use eval::{
     collect_resolved_explicit_threads_and_knurls, DiagCode, FeatureDiagnostic, FeatureTiming,

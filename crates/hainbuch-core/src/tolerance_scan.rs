@@ -2440,6 +2440,17 @@ pub struct ToleranceScanReport {
     /// Structured provenance & target-binding diagnostics for all evaluated tolerance specs.
     #[serde(default)]
     pub tolerance_binding_diagnostics: Vec<String>,
+    /// `true` whenever fallback chuck template defaults (`ExploratoryTemplateDefault`) were used
+    /// because no CAD-bound PMI tolerances existed (exploratory orientation only, never release-grade!).
+    #[serde(default)]
+    pub using_exploratory_template_defaults: bool,
+    /// Exact count of evaluated tolerance specs that are authentically bound to CAD PMI / ISO 286 /
+    /// assembly constraints (`0` when using fallback exploratory chuck template defaults).
+    #[serde(default)]
+    pub pmi_bound_spec_count: usize,
+    /// Explicit warning banner emitted whenever exploratory template defaults are in use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exploratory_template_warning: Option<String>,
     /// Authoritative live B-Rep / TNP / Feature / PMI target-binding verification reports
     /// populated whenever a live CAD model context is evaluated.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -4904,7 +4915,7 @@ pub fn compute_tolerance_scan_identity_part(
         geometry_brep_sha256,
         tolerance_specs_sha256,
         load_case_sha256,
-        sample_count: sample_count.clamp(32, 512),
+        sample_count: sample_count.clamp(16, 100_000),
         halton_seed,
         active_configuration: part.active_configuration.clone(),
         revision_sha256,
@@ -4967,7 +4978,7 @@ pub fn compute_tolerance_scan_identity_assembly(
         geometry_brep_sha256,
         tolerance_specs_sha256,
         load_case_sha256,
-        sample_count: sample_count.clamp(32, 512),
+        sample_count: sample_count.clamp(16, 100_000),
         halton_seed,
         active_configuration: asm.active_configuration.clone(),
         revision_sha256,
@@ -5254,7 +5265,7 @@ pub fn run_assembly_tolerance_scan_with_options(
     halton_seed: u64,
     scan_identity: Option<ToleranceScanIdentity>,
 ) -> ToleranceScanReport {
-    let n_samples = sample_count.clamp(32, 512);
+    let n_samples = sample_count.clamp(16, 100_000);
     let fell_back_to_defaults = specs.is_empty();
     let active_specs: Vec<ToleranceParameterSpec> = if fell_back_to_defaults {
         default_chuck_tolerance_specs()
@@ -5545,6 +5556,22 @@ pub fn run_assembly_tolerance_scan_with_options(
         .map(|it| it.estimated_cost_saving_pct)
         .sum();
 
+    let pmi_bound_spec_count = active_specs
+        .iter()
+        .filter(|s| s.provenance.is_cad_bound())
+        .count();
+    let using_exploratory_template_defaults = fell_back_to_defaults
+        || active_specs
+            .iter()
+            .any(|s| s.provenance == ToleranceSpecProvenance::ExploratoryTemplateDefault);
+    let exploratory_template_warning = if using_exploratory_template_defaults {
+        Some(format!(
+            "{TOLERANCE_SPEC_EXPLORATORY_DEFAULT_CODE}: Keine CAD-gebundenen PMI-Toleranzen vorhanden (pmi_bound_spec_count={pmi_bound_spec_count}) — explorative Spannfutter-Standardvorlagen aktiv (nur Orientierung, nicht freigabefaehig)."
+        ))
+    } else {
+        None
+    };
+
     ToleranceScanReport {
         assembly_name: assembly_name.to_string(),
         sample_count: n_samples,
@@ -5572,6 +5599,9 @@ pub fn run_assembly_tolerance_scan_with_options(
         all_tolerances_bound,
         release_grade_tolerance_verified,
         tolerance_binding_diagnostics,
+        using_exploratory_template_defaults,
+        pmi_bound_spec_count,
+        exploratory_template_warning,
         target_binding_reports: Vec::new(),
     }
 }

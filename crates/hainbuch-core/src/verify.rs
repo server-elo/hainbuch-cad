@@ -1550,7 +1550,8 @@ pub fn verify_part_engineering(
             }
         }
     }
-    let mut thin_wall_issues: Vec<String> = Vec::new();
+    let mut blocking_wall_issues: Vec<String> = Vec::new();
+    let mut advisory_dfm_issues: Vec<String> = Vec::new();
     for feat in &active_dfm_features {
         if feat.suppressed {
             continue;
@@ -1562,14 +1563,14 @@ pub fn verify_part_engineering(
                 ..
             } => {
                 if *thickness_mm < spec.min_wall_thickness_mm {
-                    thin_wall_issues.push(format!(
+                    blocking_wall_issues.push(format!(
                         "Shell '{}' thickness {:.2} mm < min {:.2} mm",
                         feat.name, thickness_mm, spec.min_wall_thickness_mm
                     ));
                 }
                 for (fid, ov_t) in face_thickness_overrides {
                     if *ov_t < spec.min_wall_thickness_mm {
-                        thin_wall_issues.push(format!(
+                        blocking_wall_issues.push(format!(
                             "Shell '{}' face #{} override thickness {:.2} mm < min {:.2} mm",
                             feat.name, fid, ov_t, spec.min_wall_thickness_mm
                         ));
@@ -1579,7 +1580,7 @@ pub fn verify_part_engineering(
             FeatureKind::SheetMetal { part }
                 if part.params.thickness_mm < spec.min_wall_thickness_mm =>
             {
-                thin_wall_issues.push(format!(
+                blocking_wall_issues.push(format!(
                     "SheetMetal '{}' thickness {:.2} mm < min {:.2} mm",
                     feat.name, part.params.thickness_mm, spec.min_wall_thickness_mm
                 ));
@@ -1587,7 +1588,7 @@ pub fn verify_part_engineering(
             FeatureKind::SheetBaseFlange { params, .. }
                 if params.thickness_mm < spec.min_wall_thickness_mm =>
             {
-                thin_wall_issues.push(format!(
+                blocking_wall_issues.push(format!(
                     "SheetBaseFlange '{}' thickness {:.2} mm < min {:.2} mm",
                     feat.name, params.thickness_mm, spec.min_wall_thickness_mm
                 ));
@@ -1595,7 +1596,7 @@ pub fn verify_part_engineering(
             FeatureKind::ThickenSurface { thickness_mm, .. }
                 if thickness_mm.abs() < spec.min_wall_thickness_mm =>
             {
-                thin_wall_issues.push(format!(
+                blocking_wall_issues.push(format!(
                     "ThickenSurface '{}' thickness {:.2} mm < min {:.2} mm",
                     feat.name,
                     thickness_mm.abs(),
@@ -1611,7 +1612,7 @@ pub fn verify_part_engineering(
                 ..
             } => {
                 if !*through_all && *diameter_mm > 0.0 && (*depth_mm / *diameter_mm) > 10.0 {
-                    thin_wall_issues.push(format!(
+                    advisory_dfm_issues.push(format!(
                         "Deep blind hole '{}' L/D = {:.1} (> 10:1 drilling limit)",
                         feat.name,
                         depth_mm / diameter_mm
@@ -1639,7 +1640,7 @@ pub fn verify_part_engineering(
                         *depth_mm
                     };
                     if pitch > 0.0 && eff_len > 80.0 * pitch {
-                        thin_wall_issues.push(format!(
+                        advisory_dfm_issues.push(format!(
                             "3D helical HoleWizard thread '{}' exceeds 80 turns ({:.1} turns, L={:.1} mm, P={:.2} mm)",
                             feat.name,
                             eff_len / pitch,
@@ -1655,7 +1656,7 @@ pub fn verify_part_engineering(
                 modeled_3d,
                 ..
             } if *modeled_3d && *pitch_mm > 0.0 && *length_mm > 80.0 * (*pitch_mm) => {
-                thin_wall_issues.push(format!(
+                advisory_dfm_issues.push(format!(
                     "3D helical Thread '{}' exceeds 80 turns ({:.1} turns, L={:.1} mm, P={:.2} mm)",
                     feat.name,
                     length_mm / pitch_mm,
@@ -1666,36 +1667,193 @@ pub fn verify_part_engineering(
             _ => {}
         }
     }
-    let dfm_status = if thin_wall_issues.is_empty() {
-        CheckStatus::Pass
+
+    // 7b. 3D Solid Wall-Thickness & Physical Envelope Audit against `spec.min_wall_thickness_mm`.
+    // A solid whose bounding-box extent, maximum/mean wall thickness, or majority surface area
+    // cannot satisfy `spec.min_wall_thickness_mm` (e.g. `min_wall = 999 mm` or `50 mm` on a
+    // `110 x 46 mm` flange, or a thin-walled sleeve/plate) MUST FAIL!
+    // Localized sub-feature geometry (< 50% surface area while bbox, max, and mean wall thickness
+    // satisfy `min_wall`, such as 3D thread crests, 3D knurls, laser engravings, chamfer bevels, or
+    // small sealing steps) is reported transparently in check telemetry without falsely failing
+    // heavy industrial chucks; dedicated local ligament audits run via `wall_thickness::analyze_wall_thickness_with_brep`.
+    let bbox_max_dim = bbox_size[0].max(bbox_size[1]).max(bbox_size[2]);
+    let bbox_min_dim = bbox_size[0].min(bbox_size[1]).min(bbox_size[2]);
+
+    if !spec.min_wall_thickness_mm.is_finite() || spec.min_wall_thickness_mm <= 0.0 {
+        let msg = format!(
+            "Invalid min_wall_thickness_mm ({}) — must be finite and > 0 mm",
+            spec.min_wall_thickness_mm
+        );
+        blocking_wall_issues.push(msg.clone());
+        hints.push(format!("DFM Wall-Thickness: {msg}"));
+        checks.push(VerificationCheckResult {
+            category: "DFM".into(),
+            name: "3D Minimum Wall Thickness".into(),
+            status: CheckStatus::Fail,
+            actual: format!("invalid ({})", spec.min_wall_thickness_mm),
+            expected: "finite min_wall_thickness_mm > 0 mm".into(),
+            margin: "FAIL".into(),
+            detail: msg,
+        });
+    } else if spec.min_wall_thickness_mm > bbox_max_dim + 1e-6 {
+        let fast_wt =
+            crate::wall_thickness::analyze_wall_thickness(&out.mesh, spec.min_wall_thickness_mm);
+        let actual_t_min = if fast_wt.measured_triangles > 0 && fast_wt.min_thickness_mm.is_finite()
+        {
+            fast_wt.min_thickness_mm
+        } else {
+            bbox_min_dim
+        };
+        let msg = format!(
+            "Physically impossible min_wall_thickness_mm = {:.2} mm exceeds solid max bounding-box extent {:.2} mm (measured t_min = {:.2} mm, bbox = [{:.1}, {:.1}, {:.1}] mm)",
+            spec.min_wall_thickness_mm,
+            bbox_max_dim,
+            actual_t_min,
+            bbox_size[0],
+            bbox_size[1],
+            bbox_size[2]
+        );
+        blocking_wall_issues.push(msg.clone());
+        hints.push(format!("DFM Wall-Thickness: {msg}"));
+        checks.push(VerificationCheckResult {
+            category: "DFM".into(),
+            name: "3D Minimum Wall Thickness".into(),
+            status: CheckStatus::Fail,
+            actual: format!("t_min={actual_t_min:.2} mm (solid max_dim={bbox_max_dim:.2} mm)"),
+            expected: format!(">= {:.2} mm", spec.min_wall_thickness_mm),
+            margin: format!("{:+.2} mm", actual_t_min - spec.min_wall_thickness_mm),
+            detail: msg,
+        });
     } else {
-        for iss in &thin_wall_issues {
+        let wt =
+            crate::wall_thickness::analyze_wall_thickness(&out.mesh, spec.min_wall_thickness_mm);
+        let bbox_axis_impossible = bbox_min_dim + 1e-3 < spec.min_wall_thickness_mm;
+        let max_wall_impossible = wt.measured_triangles > 0
+            && wt.max_thickness_mm.is_finite()
+            && wt.max_thickness_mm + 1e-3 < spec.min_wall_thickness_mm;
+        let mean_wall_below_min = wt.measured_triangles > 0
+            && wt.mean_thickness_mm.is_finite()
+            && wt.mean_thickness_mm + 1e-3 < spec.min_wall_thickness_mm;
+        let majority_area_thin = wt.measured_triangles > 0 && wt.thin_area_pct >= 50.0;
+        if bbox_axis_impossible || max_wall_impossible || mean_wall_below_min || majority_area_thin
+        {
+            let eff_t = if bbox_axis_impossible {
+                bbox_min_dim
+            } else if wt.measured_triangles > 0 && wt.mean_thickness_mm.is_finite() {
+                wt.mean_thickness_mm.min(bbox_min_dim)
+            } else {
+                bbox_min_dim
+            };
+            let msg = format!(
+                "3D solid wall thickness violation: mean = {:.2} mm, t_min = {:.2} mm, P05 = {:.2} mm vs required min_wall = {:.2} mm (bbox_min = {:.2} mm, thin_area = {:.1}%)",
+                wt.mean_thickness_mm,
+                wt.min_thickness_mm,
+                wt.p05_thickness_mm,
+                spec.min_wall_thickness_mm,
+                bbox_min_dim,
+                wt.thin_area_pct
+            );
+            blocking_wall_issues.push(msg.clone());
+            hints.push(format!("DFM Wall-Thickness: {msg}"));
+            checks.push(VerificationCheckResult {
+                category: "DFM".into(),
+                name: "3D Minimum Wall Thickness".into(),
+                status: CheckStatus::Fail,
+                actual: format!(
+                    "mean={:.2} mm, t_min={:.2} mm, thin_area={:.1}% (bbox_min={bbox_min_dim:.2} mm)",
+                    wt.mean_thickness_mm, wt.min_thickness_mm, wt.thin_area_pct
+                ),
+                expected: format!(">= {:.2} mm", spec.min_wall_thickness_mm),
+                margin: format!("{:+.2} mm", eff_t - spec.min_wall_thickness_mm),
+                detail: wt.summary_de,
+            });
+        } else if wt.measured_triangles > 0 {
+            let eff_disp = if wt.min_thickness_mm >= spec.min_wall_thickness_mm {
+                wt.min_thickness_mm
+            } else {
+                wt.mean_thickness_mm
+            };
+            checks.push(VerificationCheckResult {
+                category: "DFM".into(),
+                name: "3D Minimum Wall Thickness".into(),
+                status: CheckStatus::Pass,
+                actual: format!(
+                    "t_min={:.2} mm, mean={:.2} mm, thin_area={:.1}% (area_cov={:.1}%)",
+                    wt.min_thickness_mm,
+                    wt.mean_thickness_mm,
+                    wt.thin_area_pct,
+                    wt.area_coverage_pct
+                ),
+                expected: format!(">= {:.2} mm", spec.min_wall_thickness_mm),
+                margin: format!("{:+.2} mm", eff_disp - spec.min_wall_thickness_mm),
+                detail: wt.summary_de,
+            });
+        } else {
+            let msg = format!(
+                "3D wall-thickness measurement unavailable (0 measured triangles): {}",
+                wt.summary_de
+            );
+            hints.push(format!("DFM Wall-Thickness: {msg}"));
+            checks.push(VerificationCheckResult {
+                category: "DFM".into(),
+                name: "3D Minimum Wall Thickness".into(),
+                status: CheckStatus::NotVerified,
+                actual: format!(
+                    "unmeasured (0/{} triangles, bbox_min={bbox_min_dim:.2} mm)",
+                    wt.total_triangles
+                ),
+                expected: format!(">= {:.2} mm", spec.min_wall_thickness_mm),
+                margin: "NOT_VERIFIED".into(),
+                detail: wt.summary_de,
+            });
+        }
+    }
+
+    let mut all_dfm_issues = blocking_wall_issues.clone();
+    all_dfm_issues.extend(advisory_dfm_issues.iter().cloned());
+    let dfm_status = if !blocking_wall_issues.is_empty() {
+        for iss in &advisory_dfm_issues {
+            hints.push(format!("DFM: {iss}"));
+        }
+        CheckStatus::Fail
+    } else if !advisory_dfm_issues.is_empty() {
+        for iss in &advisory_dfm_issues {
             hints.push(format!("DFM: {iss}"));
         }
         CheckStatus::Warn
+    } else {
+        CheckStatus::Pass
     };
     checks.push(VerificationCheckResult {
         category: "DFM".into(),
         name: "Manufacturability (Wall Thickness & Hole L/D)".into(),
         status: dfm_status,
-        actual: if thin_wall_issues.is_empty() {
+        actual: if all_dfm_issues.is_empty() {
             "0 manufacturability warnings".into()
+        } else if !blocking_wall_issues.is_empty() {
+            format!(
+                "{} blocking wall failure(s), {} advisory warning(s)",
+                blocking_wall_issues.len(),
+                advisory_dfm_issues.len()
+            )
         } else {
-            format!("{} warning(s)", thin_wall_issues.len())
+            format!("{} warning(s)", advisory_dfm_issues.len())
         },
         expected: format!(
             "wall >= {:.2} mm, hole L/D <= 10:1",
             spec.min_wall_thickness_mm
         ),
-        margin: if thin_wall_issues.is_empty() {
+        margin: if all_dfm_issues.is_empty() {
             "OK".into()
+        } else if !blocking_wall_issues.is_empty() {
+            "FAIL".into()
         } else {
             "review".into()
         },
-        detail: if thin_wall_issues.is_empty() {
-            "All active shell, sheet-metal, and hole features satisfy DFM guidelines".into()
+        detail: if all_dfm_issues.is_empty() {
+            "All active shell, sheet-metal, 3D wall thickness, and hole features satisfy DFM guidelines".into()
         } else {
-            thin_wall_issues.join("; ")
+            all_dfm_issues.join("; ")
         },
     });
 

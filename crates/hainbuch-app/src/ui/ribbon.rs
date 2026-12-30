@@ -103,34 +103,90 @@ impl RibbonContext {
     }
 
     /// Returns a crisp German context pill string for the ribbon.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn context_summary(&self) -> String {
+        self.context_summary_for(crate::ui::UiLanguage::De)
+    }
+
+    /// Returns a crisp localized context pill string for the ribbon (`DE` / `EN`).
+    pub fn context_summary_for(&self, lang: crate::ui::UiLanguage) -> String {
         if self.pending_command_active {
-            "Kontext: Befehl aktiv -> Parameter im PropertyManager".to_string()
-        } else if self.in_sketch {
-            "Kontext: Skizze aktiv".to_string()
-        } else if self.in_assembly {
-            "Kontext: Baugruppe aktiv".to_string()
-        } else if self.in_drawing {
-            "Kontext: 2D-Zeichnung aktiv".to_string()
-        } else if self.selected_edges > 0 {
-            format!(
-                "Kontext: {} Kante(n) -> Verrundung / Fase",
-                self.selected_edges
+            tr(
+                lang,
+                "Kontext: Befehl aktiv -> Parameter im PropertyManager",
+                "Context: Command active -> Edit in PropertyManager",
             )
+            .to_string()
+        } else if self.in_sketch {
+            tr(lang, "Kontext: Skizze aktiv", "Context: Sketch active").to_string()
+        } else if self.in_assembly {
+            tr(lang, "Kontext: Baugruppe aktiv", "Context: Assembly active").to_string()
+        } else if self.in_drawing {
+            tr(
+                lang,
+                "Kontext: 2D-Zeichnung aktiv",
+                "Context: 2D Drawing active",
+            )
+            .to_string()
+        } else if self.selected_edges > 0 {
+            match lang {
+                crate::ui::UiLanguage::De => format!(
+                    "Kontext: {} Kante(n) -> Verrundung / Fase",
+                    self.selected_edges
+                ),
+                crate::ui::UiLanguage::En => {
+                    format!(
+                        "Context: {} edge(s) -> Fillet / Chamfer",
+                        self.selected_edges
+                    )
+                }
+            }
         } else if self.selected_cylindrical_face {
-            "Kontext: Zylindrische Fläche -> Gewinde / Rändeln".to_string()
+            tr(
+                lang,
+                "Kontext: Zylindrische Fläche -> Gewinde / Rändeln",
+                "Context: Cylindrical face -> Thread / Knurl",
+            )
+            .to_string()
         } else if self.selected_planar_face {
-            "Kontext: Planare Fläche gewählt -> Skizze / Bohrung".to_string()
+            tr(
+                lang,
+                "Kontext: Planare Fläche gewählt -> Skizze / Bohrung",
+                "Context: Planar face selected -> Sketch / Hole",
+            )
+            .to_string()
         } else if self.selected_faces > 0 {
-            format!("Kontext: {} Fläche(n) gewählt", self.selected_faces)
+            match lang {
+                crate::ui::UiLanguage::De => {
+                    format!("Kontext: {} Fläche(n) gewählt", self.selected_faces)
+                }
+                crate::ui::UiLanguage::En => {
+                    format!("Context: {} face(s) selected", self.selected_faces)
+                }
+            }
         } else if self.selected_plane {
-            "Kontext: Ebene gewählt -> Neue Skizze".to_string()
+            tr(
+                lang,
+                "Kontext: Ebene gewählt -> Neue Skizze",
+                "Context: Plane selected -> New Sketch",
+            )
+            .to_string()
         } else if !self.has_solid && self.has_sketch {
-            "Kontext: Skizze bereit -> Austragen / Rotation".to_string()
+            tr(
+                lang,
+                "Kontext: Skizze bereit -> Austragen / Rotation",
+                "Context: Sketch ready -> Extrude / Revolve",
+            )
+            .to_string()
         } else if !self.has_solid {
-            "Kontext: Leeres Teil -> Neue Skizze erstellen".to_string()
+            tr(
+                lang,
+                "Kontext: Leeres Teil -> Neue Skizze erstellen",
+                "Context: Empty part -> Create New Sketch",
+            )
+            .to_string()
         } else {
-            "Kontext: 3D-Bauteil bereit".to_string()
+            tr(lang, "Kontext: 3D-Bauteil bereit", "Context: 3D part ready").to_string()
         }
     }
 }
@@ -326,31 +382,67 @@ pub fn draw_command_ribbon(
                 // 1. Datei / File
                 let lang = panels.ui_lang;
                 ui.menu_button(tr(lang, "Datei", "File"), |ui| {
-                    if ui.button("Neu (Leeres Teil mit Ebenen)").clicked() {
+                    if ui
+                        .button(tr(
+                            lang,
+                            "Neu (Leeres Teil mit Ebenen)",
+                            "New (Empty Part with Planes)",
+                        ))
+                        .clicked()
+                    {
                         action = RibbonAction::NewEmptyPart;
                         ui.close_menu();
                     }
-                    if ui.button("Neu aus Vorlage: HAINBUCH Spannflansch").clicked() {
+                    if ui
+                        .button(tr(
+                            lang,
+                            "Neu aus Vorlage: HAINBUCH Spannflansch",
+                            "New from Template: HAINBUCH Clamping Flange",
+                        ))
+                        .clicked()
+                    {
                         action = RibbonAction::LoadSampleFlange;
                         ui.close_menu();
                     }
                     ui.separator();
-                    if ui.button("Öffnen (.hcad)...   Ctrl+O").clicked() {
+                    if ui
+                        .button(tr(
+                            lang,
+                            "Öffnen (.hcad)...   Ctrl+O",
+                            "Open (.hcad)...   Ctrl+O",
+                        ))
+                        .clicked()
+                    {
                         action = RibbonAction::OpenHcad;
                         ui.close_menu();
                     }
-                    if ui.button("Speichern (.hcad)   Ctrl+S").clicked() {
+                    if ui
+                        .button(tr(
+                            lang,
+                            "Speichern (.hcad)   Ctrl+S",
+                            "Save (.hcad)   Ctrl+S",
+                        ))
+                        .clicked()
+                    {
                         action = RibbonAction::SaveHcad;
                         ui.close_menu();
                     }
-                    if ui.button("Speichern unter...").clicked() {
+                    if ui
+                        .button(tr(lang, "Speichern unter...", "Save As..."))
+                        .clicked()
+                    {
                         action = RibbonAction::SaveAsHcad;
                         ui.close_menu();
                     }
                     ui.separator();
                     if ui
                         .button(
-                            RichText::new("Projektpaket (.hcproj) öffnen...").color(tk.accent_info),
+                            RichText::new(tr(
+                                lang,
+                                "Projektpaket (.hcproj) öffnen...",
+                                "Open Project Package (.hcproj)...",
+                            ))
+                            .color(tk.accent_info),
                         )
                         .clicked()
                     {
@@ -359,8 +451,12 @@ pub fn draw_command_ribbon(
                     }
                     if ui
                         .button(
-                            RichText::new("Projektpaket (.hcproj) speichern...")
-                                .color(tk.accent_info),
+                            RichText::new(tr(
+                                lang,
+                                "Projektpaket (.hcproj) speichern...",
+                                "Save Project Package (.hcproj)...",
+                            ))
+                            .color(tk.accent_info),
                         )
                         .clicked()
                     {
@@ -368,13 +464,23 @@ pub fn draw_command_ribbon(
                         ui.close_menu();
                     }
                     ui.separator();
-                    if ui.button("CAD importieren (STEP/IGES/BREP/STL)...").clicked() {
+                    if ui
+                        .button(tr(
+                            lang,
+                            "CAD importieren (STEP/IGES/BREP/STL)...",
+                            "Import CAD (STEP/IGES/BREP/STL)...",
+                        ))
+                        .clicked()
+                    {
                         action = RibbonAction::ImportStep;
                         ui.close_menu();
                     }
-                    ui.menu_button("Exportieren", |ui| {
+                    ui.menu_button(tr(lang, "Exportieren", "Export"), |ui| {
                         if ui
-                            .add_enabled(ctrl.solid.is_some(), egui::Button::new("STEP AP214 (.step)..."))
+                            .add_enabled(
+                                ctrl.solid.is_some(),
+                                egui::Button::new("STEP AP214 (.step)..."),
+                            )
                             .clicked()
                         {
                             action = RibbonAction::ExportStep;
@@ -388,7 +494,10 @@ pub fn draw_command_ribbon(
                             ui.close_menu();
                         }
                         if ui
-                            .add_enabled(ctrl.solid.is_some(), egui::Button::new("STL Mesh (.stl)..."))
+                            .add_enabled(
+                                ctrl.solid.is_some(),
+                                egui::Button::new("STL Mesh (.stl)..."),
+                            )
                             .clicked()
                         {
                             action = RibbonAction::ExportStl;
@@ -402,28 +511,44 @@ pub fn draw_command_ribbon(
                             ui.close_menu();
                         }
                         if ui
-                            .add_enabled(ctrl.solid.is_some(), egui::Button::new("OBJ Mesh (.obj)..."))
+                            .add_enabled(
+                                ctrl.solid.is_some(),
+                                egui::Button::new("OBJ Mesh (.obj)..."),
+                            )
                             .clicked()
                         {
                             action = RibbonAction::ExportObj;
                             ui.close_menu();
                         }
                         if ui
-                            .add_enabled(ctrl.solid.is_some(), egui::Button::new("glTF 2.0 (.gltf)..."))
+                            .add_enabled(
+                                ctrl.solid.is_some(),
+                                egui::Button::new("glTF 2.0 (.gltf)..."),
+                            )
                             .clicked()
                         {
                             action = RibbonAction::ExportGltf;
                             ui.close_menu();
                         }
                         if ui
-                            .add_enabled(ctrl.solid.is_some(), egui::Button::new("3MF 3D-Druck (.3mf)..."))
+                            .add_enabled(
+                                ctrl.solid.is_some(),
+                                egui::Button::new(tr(
+                                    lang,
+                                    "3MF 3D-Druck (.3mf)...",
+                                    "3MF 3D Print (.3mf)...",
+                                )),
+                            )
                             .clicked()
                         {
                             action = RibbonAction::Export3mf;
                             ui.close_menu();
                         }
                         if ui
-                            .add_enabled(ctrl.solid.is_some(), egui::Button::new("STEP AP242 + PMI (.step)..."))
+                            .add_enabled(
+                                ctrl.solid.is_some(),
+                                egui::Button::new("STEP AP242 + PMI (.step)..."),
+                            )
                             .clicked()
                         {
                             action = RibbonAction::ExportStepAp242;
@@ -431,13 +556,22 @@ pub fn draw_command_ribbon(
                         }
                     });
                     ui.separator();
-                    if ui.button("Autosave wiederherstellen").clicked() {
+                    if ui
+                        .button(tr(
+                            lang,
+                            "Autosave wiederherstellen",
+                            "Restore Autosave",
+                        ))
+                        .clicked()
+                    {
                         action = RibbonAction::RestoreAutosave;
                         ui.close_menu();
                     }
                     ui.separator();
                     if ui
-                        .button(RichText::new("Beenden").color(tk.accent_primary))
+                        .button(
+                            RichText::new(tr(lang, "Beenden", "Quit")).color(tk.accent_primary),
+                        )
                         .clicked()
                     {
                         action = RibbonAction::QuitApp;
@@ -450,7 +584,7 @@ pub fn draw_command_ribbon(
                     if ui
                         .add_enabled(
                             can_undo_now,
-                            egui::Button::new("Rückgängig   Ctrl+Z"),
+                            egui::Button::new(tr(lang, "Rückgängig   Ctrl+Z", "Undo   Ctrl+Z")),
                         )
                         .clicked()
                     {
@@ -460,7 +594,7 @@ pub fn draw_command_ribbon(
                     if ui
                         .add_enabled(
                             can_redo_now,
-                            egui::Button::new("Wiederholen   Ctrl+Y"),
+                            egui::Button::new(tr(lang, "Wiederholen   Ctrl+Y", "Redo   Ctrl+Y")),
                         )
                         .clicked()
                     {
@@ -468,21 +602,28 @@ pub fn draw_command_ribbon(
                         ui.close_menu();
                     }
                     ui.menu_button(
-                        format!("Undo-Verlauf ({})", ctrl.undo_labels.len()),
+                        format!(
+                            "{} ({})",
+                            tr(lang, "Undo-Verlauf", "Undo History"),
+                            ctrl.undo_labels.len()
+                        ),
                         |ui| {
                             if ctrl.undo_labels.is_empty() {
                                 ui.label(
-                                    RichText::new("(Keine gespeicherten Schritte)")
-                                        .small()
-                                        .color(tk.text_muted),
+                                    RichText::new(tr(
+                                        lang,
+                                        "(Keine gespeicherten Schritte)",
+                                        "(No recorded steps)",
+                                    ))
+                                    .small()
+                                    .color(tk.text_muted),
                                 );
                             } else {
-                                for (rev_idx, lbl) in ctrl.undo_labels.iter().rev().take(15).enumerate() {
+                                for (rev_idx, lbl) in
+                                    ctrl.undo_labels.iter().rev().take(15).enumerate()
+                                {
                                     let steps = rev_idx + 1;
-                                    if ui
-                                        .button(format!("-{steps}: {lbl}"))
-                                        .clicked()
-                                    {
+                                    if ui.button(format!("-{steps}: {lbl}")).clicked() {
                                         action = RibbonAction::UndoSteps(steps);
                                         ui.close_menu();
                                     }
@@ -491,11 +632,21 @@ pub fn draw_command_ribbon(
                         },
                     );
                     ui.separator();
-                    if ui.button("Neu aufbauen   Ctrl+B").clicked() {
+                    if ui
+                        .button(tr(lang, "Neu aufbauen   Ctrl+B", "Rebuild   Ctrl+B"))
+                        .clicked()
+                    {
                         action = RibbonAction::Rebuild;
                         ui.close_menu();
                     }
-                    if ui.button("Auswahl aufheben   Esc").clicked() {
+                    if ui
+                        .button(tr(
+                            lang,
+                            "Auswahl aufheben   Esc",
+                            "Clear Selection   Esc",
+                        ))
+                        .clicked()
+                    {
                         action = RibbonAction::ClearSelection;
                         ui.close_menu();
                     }
@@ -503,75 +654,144 @@ pub fn draw_command_ribbon(
 
                 // 3. Ansicht / View
                 ui.menu_button(tr(lang, "Ansicht", "View"), |ui| {
-                    ui.menu_button("Standardansichten", |ui| {
-                        for (lbl, view) in [
-                            ("Vorne (1)", StandardView::Front),
-                            ("Hinten (2)", StandardView::Back),
-                            ("Oben (3)", StandardView::Top),
-                            ("Unten (4)", StandardView::Bottom),
-                            ("Rechts (5)", StandardView::Right),
-                            ("Links (6)", StandardView::Left),
-                            ("Isometrisch (7)", StandardView::Isometric),
+                    ui.menu_button(tr(lang, "Standardansichten", "Standard Views"), |ui| {
+                        for (de, en, view) in [
+                            ("Vorne (1)", "Front (1)", StandardView::Front),
+                            ("Hinten (2)", "Back (2)", StandardView::Back),
+                            ("Oben (3)", "Top (3)", StandardView::Top),
+                            ("Unten (4)", "Bottom (4)", StandardView::Bottom),
+                            ("Rechts (5)", "Right (5)", StandardView::Right),
+                            ("Links (6)", "Left (6)", StandardView::Left),
+                            ("Isometrisch (7)", "Isometric (7)", StandardView::Isometric),
                         ] {
-                            if ui.button(lbl).clicked() {
+                            if ui.button(tr(lang, de, en)).clicked() {
                                 action = RibbonAction::SetStandardView(view);
                                 ui.close_menu();
                             }
                         }
                     });
-                    if ui.button("Auf Modell einpassen   F").clicked() {
+                    if ui
+                        .button(tr(lang, "Auf Modell einpassen   F", "Zoom to Fit   F"))
+                        .clicked()
+                    {
                         action = RibbonAction::FitView;
                         ui.close_menu();
                     }
-                    if ui.button("Ausrichtung & Ansichten...   Leertaste").clicked() {
+                    if ui
+                        .button(tr(
+                            lang,
+                            "Ausrichtung & Ansichten...   Leertaste",
+                            "Orientation & Views...   Space",
+                        ))
+                        .clicked()
+                    {
                         action = RibbonAction::OpenViewPopup;
                         ui.close_menu();
                     }
                     ui.separator();
                     let proj_lbl = match camera.projection {
-                        ProjectionMode::Perspective => "Projektion: Perspektive -> Orthografisch (O)",
-                        ProjectionMode::Orthographic => "Projektion: Orthografisch -> Perspektive (O)",
+                        ProjectionMode::Perspective => tr(
+                            lang,
+                            "Projektion: Perspektive -> Orthografisch (O)",
+                            "Projection: Perspective -> Orthographic (O)",
+                        ),
+                        ProjectionMode::Orthographic => tr(
+                            lang,
+                            "Projektion: Orthografisch -> Perspektive (O)",
+                            "Projection: Orthographic -> Perspective (O)",
+                        ),
                     };
                     if ui.button(proj_lbl).clicked() {
                         action = RibbonAction::ToggleProjection;
                         ui.close_menu();
                     }
-                    ui.checkbox(&mut section.enabled, "Schnittansicht (OCCT)");
+                    ui.checkbox(
+                        &mut section.enabled,
+                        tr(lang, "Schnittansicht (OCCT)", "Section View (OCCT)"),
+                    );
                     ui.separator();
-                    ui.label(RichText::new("Darstellungsart:").small().color(tk.text_muted));
-                    for (mode, lbl) in [
-                        (DisplayMode::ShadedWithEdges, "Schattiert mit Kanten"),
-                        (DisplayMode::Shaded, "Schattiert (ohne Kanten)"),
-                        (DisplayMode::Wireframe, "Drahtgitter"),
-                        (DisplayMode::Transparent, "Transparent"),
-                        (DisplayMode::ZebraStripes, "Zebrastreifen (G1/G2)"),
-                        (DisplayMode::CurvatureAnalysis, "Krümmungsanalyse"),
+                    ui.label(
+                        RichText::new(tr(lang, "Darstellungsart:", "Display Mode:"))
+                            .small()
+                            .color(tk.text_muted),
+                    );
+                    for (mode, de, en) in [
+                        (
+                            DisplayMode::ShadedWithEdges,
+                            "Schattiert mit Kanten",
+                            "Shaded with Edges",
+                        ),
+                        (
+                            DisplayMode::Shaded,
+                            "Schattiert (ohne Kanten)",
+                            "Shaded (No Edges)",
+                        ),
+                        (DisplayMode::Wireframe, "Drahtgitter", "Wireframe"),
+                        (DisplayMode::Transparent, "Transparent", "Transparent"),
+                        (
+                            DisplayMode::ZebraStripes,
+                            "Zebrastreifen (G1/G2)",
+                            "Zebra Stripes (G1/G2)",
+                        ),
+                        (
+                            DisplayMode::CurvatureAnalysis,
+                            "Krümmungsanalyse",
+                            "Curvature Analysis",
+                        ),
                     ] {
-                        if ui.selectable_label(*display_mode == mode, lbl).clicked() {
+                        if ui
+                            .selectable_label(*display_mode == mode, tr(lang, de, en))
+                            .clicked()
+                        {
                             action = RibbonAction::SetDisplayMode(mode);
                             ui.close_menu();
                         }
                     }
                     ui.separator();
-                    ui.checkbox(show_planes, "Ebenen ein/aus");
-                    ui.checkbox(show_plane_labels, "Ebenen-Beschriftungen");
-                    ui.checkbox(show_grid, "Bodenraster ein/aus");
-                    ui.checkbox(&mut panels.show_3d_pmi, "3D PMI / MBD Annotationen");
+                    ui.checkbox(show_planes, tr(lang, "Ebenen ein/aus", "Show Planes"));
+                    ui.checkbox(
+                        show_plane_labels,
+                        tr(lang, "Ebenen-Beschriftungen", "Plane Labels"),
+                    );
+                    ui.checkbox(show_grid, tr(lang, "Bodenraster ein/aus", "Show Grid"));
+                    ui.checkbox(
+                        &mut panels.show_3d_pmi,
+                        tr(
+                            lang,
+                            "3D PMI / MBD Annotationen",
+                            "3D PMI / MBD Annotations",
+                        ),
+                    );
                     ui.separator();
                     let mut unified = panels.unified_left_tabs;
                     if ui
-                        .checkbox(&mut unified, "Linke 4-Tab-Leiste (Hainbuch CAD Kompakt)")
+                        .checkbox(
+                            &mut unified,
+                            tr(
+                                lang,
+                                "Linke 4-Tab-Leiste (Hainbuch CAD Kompakt)",
+                                "Left 4-Tab Panel (Compact)",
+                            ),
+                        )
                         .changed()
                     {
                         panels.toggle_unified_left_tabs();
                     }
                     ui.checkbox(
                         &mut panels.show_task_pane,
-                        "Task Pane (Bibliothek / Dateien / Optik)",
+                        tr(
+                            lang,
+                            "Task Pane (Bibliothek / Dateien / Optik)",
+                            "Task Pane (Library / Files / Appearance)",
+                        ),
                     );
                     ui.checkbox(
                         &mut panels.mouse_gestures_enabled,
-                        "Mausgesten (Rechtsklick-Rad)",
+                        tr(
+                            lang,
+                            "Mausgesten (Rechtsklick-Rad)",
+                            "Mouse Gestures (Right-Click Wheel)",
+                        ),
                     );
                 });
 
@@ -579,9 +799,13 @@ pub fn draw_command_ribbon(
                 ui.menu_button(tr(lang, "Einfügen", "Insert"), |ui| {
                     if ui
                         .button(
-                            RichText::new("Skizze (Neue Skizze)")
-                                .strong()
-                                .color(tk.accent_primary),
+                            RichText::new(tr(
+                                lang,
+                                "Skizze (Neue Skizze)",
+                                "Sketch (New Sketch)",
+                            ))
+                            .strong()
+                            .color(tk.accent_primary),
                         )
                         .clicked()
                     {
@@ -590,8 +814,12 @@ pub fn draw_command_ribbon(
                     }
                     if ui
                         .button(
-                            RichText::new("3D-Skizze (Helix / B-Spline / Linienzug)")
-                                .color(tk.accent_info),
+                            RichText::new(tr(
+                                lang,
+                                "3D-Skizze (Helix / B-Spline / Linienzug)",
+                                "3D Sketch (Helix / B-Spline / Polyline)",
+                            ))
+                            .color(tk.accent_info),
                         )
                         .clicked()
                     {
@@ -599,7 +827,7 @@ pub fn draw_command_ribbon(
                         action = RibbonAction::StartFeatureCmd(PendingFeatureType::Sketch3D);
                         ui.close_menu();
                     }
-                    ui.menu_button("Skizze auf Ebene", |ui| {
+                    ui.menu_button(tr(lang, "Skizze auf Ebene", "Sketch on Plane"), |ui| {
                         for plane in BasePlane::ALL_SIX {
                             if ui.button(plane.label()).clicked() {
                                 action = RibbonAction::NewSketchOnPlane(plane);
@@ -607,71 +835,96 @@ pub fn draw_command_ribbon(
                             }
                         }
                         ui.separator();
-                        if ui.button("Auf gewählter Ref-Ebene").clicked() {
+                        if ui
+                            .button(tr(
+                                lang,
+                                "Auf gewählter Ref-Ebene",
+                                "On Selected Ref Plane",
+                            ))
+                            .clicked()
+                        {
                             action = RibbonAction::NewSketchOnSelectedRefPlane;
                             ui.close_menu();
                         }
-                        if ui.button("Auf 3D-Planfläche").clicked() {
+                        if ui
+                            .button(tr(lang, "Auf 3D-Planfläche", "On 3D Planar Face"))
+                            .clicked()
+                        {
                             action = RibbonAction::NewSketchOnFace;
                             ui.close_menu();
                         }
                     });
                     ui.separator();
                     ui.menu_button("Features", |ui| {
-                        for (lbl, cmd) in [
-                            ("Austragen (Boss)", PendingFeatureType::ExtrudeBoss),
-                            ("Schnitt (Cut)", PendingFeatureType::ExtrudeCut),
-                            ("Rotation (Revolve)", PendingFeatureType::RevolveBoss),
-                            ("Rotationsschnitt", PendingFeatureType::RevolveCut),
-                            ("Bohrung (ISO-Assistent)", PendingFeatureType::HoleWizard),
-                            ("Gewinde (ISO / DIN)", PendingFeatureType::Thread),
-                            ("Rändeln (DIN 82)", PendingFeatureType::Knurl),
-                            ("Einstich / Freistich", PendingFeatureType::Groove),
-                            ("Verrundung (Fillet)", PendingFeatureType::Fillet),
-                            ("Fase (Chamfer)", PendingFeatureType::Chamfer),
-                            ("Asymmetrische Fase", PendingFeatureType::AsymmetricChamfer),
-                            ("Wandung (Shell)", PendingFeatureType::Shell),
-                            ("Rippe (Rib)", PendingFeatureType::Rib),
-                            ("Loft (Ausformung)", PendingFeatureType::LoftConic),
-                            ("Sweep (Profil-Sweep)", PendingFeatureType::SweepProfile),
-                            ("Rohr-Sweep (3D-Leitkurve)", PendingFeatureType::SweepPipe),
-                            ("Spiegeln (Körper)", PendingFeatureType::MirrorBody),
-                            ("Formschräge (Draft)", PendingFeatureType::Draft),
-                            ("Boolesche Operation", PendingFeatureType::BooleanCombine),
-                            ("Basis-Blech (DIN 6935)", PendingFeatureType::SheetMetal),
-                            ("3D-Gravur / Prägen", PendingFeatureType::TextEngrave),
-                            ("Fläche aufdicken", PendingFeatureType::ThickenSurface),
-                            ("Fläche füllen (3D-Patch)", PendingFeatureType::FillPatch),
-                            ("Flächen zusammenfügen (Knit)", PendingFeatureType::SurfaceKnit),
-                            ("Regelfläche (Ruled Surface)", PendingFeatureType::RuledSurface),
-                            ("Fläche trimmen (Trim)", PendingFeatureType::SurfaceTrim),
-                            ("Fläche verlängern (Extend)", PendingFeatureType::SurfaceExtend),
-                            ("G2-Grenzflicken (Boundary Patch)", PendingFeatureType::BoundaryPatchG2),
-                            ("Leitkurven-Loft (Guide Loft)", PendingFeatureType::GuideLoft),
-                            ("Kurvenmuster (Curve Pattern)", PendingFeatureType::CurveDrivenPattern),
-                            ("Schweißkonstruktion (Stahlprofil)", PendingFeatureType::WeldmentFrame),
-                            ("Rohrleitung (DIN 2605 Routing)", PendingFeatureType::PipeRouting),
+                        for (de, en, cmd) in [
+                            ("Austragen (Boss)", "Extrude Boss", PendingFeatureType::ExtrudeBoss),
+                            ("Schnitt (Cut)", "Extrude Cut", PendingFeatureType::ExtrudeCut),
+                            ("Rotation (Revolve)", "Revolve Boss", PendingFeatureType::RevolveBoss),
+                            ("Rotationsschnitt", "Revolve Cut", PendingFeatureType::RevolveCut),
+                            ("Bohrung (ISO-Assistent)", "Hole Wizard (ISO)", PendingFeatureType::HoleWizard),
+                            ("Gewinde (ISO / DIN)", "Thread (ISO / DIN)", PendingFeatureType::Thread),
+                            ("Rändeln (DIN 82)", "Knurl (DIN 82)", PendingFeatureType::Knurl),
+                            ("Einstich / Freistich", "Groove / Undercut", PendingFeatureType::Groove),
+                            ("Verrundung (Fillet)", "Fillet", PendingFeatureType::Fillet),
+                            ("Fase (Chamfer)", "Chamfer", PendingFeatureType::Chamfer),
+                            ("Asymmetrische Fase", "Asymmetric Chamfer", PendingFeatureType::AsymmetricChamfer),
+                            ("Wandung (Shell)", "Shell", PendingFeatureType::Shell),
+                            ("Rippe (Rib)", "Rib", PendingFeatureType::Rib),
+                            ("Loft (Ausformung)", "Loft", PendingFeatureType::LoftConic),
+                            ("Sweep (Profil-Sweep)", "Profile Sweep", PendingFeatureType::SweepProfile),
+                            ("Rohr-Sweep (3D-Leitkurve)", "Pipe Sweep (3D Path)", PendingFeatureType::SweepPipe),
+                            ("Spiegeln (Körper)", "Mirror Body", PendingFeatureType::MirrorBody),
+                            ("Formschräge (Draft)", "Draft", PendingFeatureType::Draft),
+                            ("Boolesche Operation", "Boolean Combine", PendingFeatureType::BooleanCombine),
+                            ("Basis-Blech (DIN 6935)", "Base Sheet Metal (DIN 6935)", PendingFeatureType::SheetMetal),
+                            ("3D-Gravur / Prägen", "3D Engrave / Emboss", PendingFeatureType::TextEngrave),
+                            ("Fläche aufdicken", "Thicken Surface", PendingFeatureType::ThickenSurface),
+                            ("Fläche füllen (3D-Patch)", "Fill Surface (3D Patch)", PendingFeatureType::FillPatch),
+                            ("Flächen zusammenfügen (Knit)", "Knit Surfaces", PendingFeatureType::SurfaceKnit),
+                            ("Regelfläche (Ruled Surface)", "Ruled Surface", PendingFeatureType::RuledSurface),
+                            ("Fläche trimmen (Trim)", "Trim Surface", PendingFeatureType::SurfaceTrim),
+                            ("Fläche verlängern (Extend)", "Extend Surface", PendingFeatureType::SurfaceExtend),
+                            ("G2-Grenzflicken (Boundary Patch)", "G2 Boundary Patch", PendingFeatureType::BoundaryPatchG2),
+                            ("Leitkurven-Loft (Guide Loft)", "Guide Curve Loft", PendingFeatureType::GuideLoft),
+                            ("Kurvenmuster (Curve Pattern)", "Curve-Driven Pattern", PendingFeatureType::CurveDrivenPattern),
+                            ("Schweißkonstruktion (Stahlprofil)", "Weldment Frame", PendingFeatureType::WeldmentFrame),
+                            ("Rohrleitung (DIN 2605 Routing)", "Pipe Routing (DIN 2605)", PendingFeatureType::PipeRouting),
                         ] {
-                            if ui.button(lbl).clicked() {
+                            if ui.button(tr(lang, de, en)).clicked() {
                                 *center_mode = CenterMode::Viewport3D;
                                 action = RibbonAction::StartFeatureCmd(cmd);
                                 ui.close_menu();
                             }
                         }
                         ui.separator();
-                        ui.menu_button("Muster", |ui| {
-                            if ui.button("Lochkreis-Muster").clicked() {
-                                *center_mode = CenterMode::Viewport3D;
-                                action = RibbonAction::StartFeatureCmd(PendingFeatureType::BoltCircle);
-                                ui.close_menu();
-                            }
-                            if ui.button("Lineares Muster").clicked() {
+                        ui.menu_button(tr(lang, "Muster", "Pattern"), |ui| {
+                            if ui
+                                .button(tr(lang, "Lochkreis-Muster", "Bolt-Circle Pattern"))
+                                .clicked()
+                            {
                                 *center_mode = CenterMode::Viewport3D;
                                 action =
-                                    RibbonAction::StartFeatureCmd(PendingFeatureType::LinearPattern);
+                                    RibbonAction::StartFeatureCmd(PendingFeatureType::BoltCircle);
                                 ui.close_menu();
                             }
-                            if ui.button("Kreismuster (Körper)").clicked() {
+                            if ui
+                                .button(tr(lang, "Lineares Muster", "Linear Pattern"))
+                                .clicked()
+                            {
+                                *center_mode = CenterMode::Viewport3D;
+                                action = RibbonAction::StartFeatureCmd(
+                                    PendingFeatureType::LinearPattern,
+                                );
+                                ui.close_menu();
+                            }
+                            if ui
+                                .button(tr(
+                                    lang,
+                                    "Kreismuster (Körper)",
+                                    "Circular Pattern (Body)",
+                                ))
+                                .clicked()
+                            {
                                 *center_mode = CenterMode::Viewport3D;
                                 action = RibbonAction::StartFeatureCmd(
                                     PendingFeatureType::CircularBodyPattern,
@@ -680,39 +933,67 @@ pub fn draw_command_ribbon(
                             }
                         });
                         if ui
-                            .button(RichText::new("Norm-Bibliothek").color(tk.accent_info))
-                            .on_hover_text("Design Library: DIN/ISO Norm-Bausteine einfügen")
+                            .button(
+                                RichText::new(tr(lang, "Norm-Bibliothek", "Standard Library"))
+                                    .color(tk.accent_info),
+                            )
+                            .on_hover_text(tr(
+                                lang,
+                                "Design Library: DIN/ISO Norm-Bausteine einfügen",
+                                "Design Library: Insert DIN/ISO standard components",
+                            ))
                             .clicked()
                         {
                             action = RibbonAction::ToggleLibraryModal;
                         }
                     });
-                    ui.menu_button("Referenzgeometrie", |ui| {
-                        if ui.button("Ebene (Ref-Ebene)").clicked() {
-                            *center_mode = CenterMode::Viewport3D;
-                            action = RibbonAction::StartFeatureCmd(PendingFeatureType::RefPlane);
-                            ui.close_menu();
-                        }
-                        if ui.button("Achse (Ref-Achse)").clicked() {
-                            *center_mode = CenterMode::Viewport3D;
-                            action = RibbonAction::StartFeatureCmd(PendingFeatureType::RefAxis);
-                            ui.close_menu();
-                        }
-                        if ui.button("Punkt (Ref-Punkt)").clicked() {
-                            *center_mode = CenterMode::Viewport3D;
-                            action = RibbonAction::StartFeatureCmd(PendingFeatureType::RefPoint);
-                            ui.close_menu();
-                        }
-                    });
-                    ui.menu_button("Direktbearbeitung", |ui| {
-                        for (lbl, cmd) in [
-                            ("Fläche verschieben...", PendingFeatureType::MoveFace),
-                            ("Fläche löschen...", PendingFeatureType::DeleteFace),
-                            ("Fläche teilen...", PendingFeatureType::SplitFace),
-                            ("Geometrie heilen (Deep Heal)...", PendingFeatureType::DeepHeal),
+                    ui.menu_button(
+                        tr(lang, "Referenzgeometrie", "Reference Geometry"),
+                        |ui| {
+                            if ui
+                                .button(tr(lang, "Ebene (Ref-Ebene)", "Reference Plane"))
+                                .clicked()
+                            {
+                                *center_mode = CenterMode::Viewport3D;
+                                action =
+                                    RibbonAction::StartFeatureCmd(PendingFeatureType::RefPlane);
+                                ui.close_menu();
+                            }
+                            if ui
+                                .button(tr(lang, "Achse (Ref-Achse)", "Reference Axis"))
+                                .clicked()
+                            {
+                                *center_mode = CenterMode::Viewport3D;
+                                action = RibbonAction::StartFeatureCmd(PendingFeatureType::RefAxis);
+                                ui.close_menu();
+                            }
+                            if ui
+                                .button(tr(lang, "Punkt (Ref-Punkt)", "Reference Point"))
+                                .clicked()
+                            {
+                                *center_mode = CenterMode::Viewport3D;
+                                action =
+                                    RibbonAction::StartFeatureCmd(PendingFeatureType::RefPoint);
+                                ui.close_menu();
+                            }
+                        },
+                    );
+                    ui.menu_button(tr(lang, "Direktbearbeitung", "Direct Editing"), |ui| {
+                        for (de, en, cmd) in [
+                            ("Fläche verschieben...", "Move Face...", PendingFeatureType::MoveFace),
+                            ("Fläche löschen...", "Delete Face...", PendingFeatureType::DeleteFace),
+                            ("Fläche teilen...", "Split Face...", PendingFeatureType::SplitFace),
+                            (
+                                "Geometrie heilen (Deep Heal)...",
+                                "Heal Geometry (Deep Heal)...",
+                                PendingFeatureType::DeepHeal,
+                            ),
                         ] {
                             if ui
-                                .add_enabled(ctx_info.has_solid, egui::Button::new(lbl))
+                                .add_enabled(
+                                    ctx_info.has_solid,
+                                    egui::Button::new(tr(lang, de, en)),
+                                )
                                 .clicked()
                             {
                                 *center_mode = CenterMode::Viewport3D;
@@ -724,9 +1005,13 @@ pub fn draw_command_ribbon(
                     ui.separator();
                     if ui
                         .button(
-                            RichText::new("Design Library (Norm-Bausteine)...")
-                                .strong()
-                                .color(tk.accent_info),
+                            RichText::new(tr(
+                                lang,
+                                "Design Library (Norm-Bausteine)...",
+                                "Design Library (Standard Parts)...",
+                            ))
+                            .strong()
+                            .color(tk.accent_info),
                         )
                         .clicked()
                     {
@@ -738,28 +1023,55 @@ pub fn draw_command_ribbon(
                 // 5. Extras / Tools
                 ui.menu_button(tr(lang, "Extras", "Tools"), |ui| {
                     let measuring = tool == ViewportTool::Measure;
-                    if ui.selectable_label(measuring, "Messen (MMGS)").clicked() {
+                    if ui
+                        .selectable_label(measuring, tr(lang, "Messen (MMGS)", "Measure (MMGS)"))
+                        .clicked()
+                    {
                         action = RibbonAction::ToggleMeasure;
                         ui.close_menu();
                     }
-                    if ui.button("Masseneigenschaften...").clicked() {
+                    if ui
+                        .button(tr(lang, "Masseneigenschaften...", "Mass Properties..."))
+                        .clicked()
+                    {
                         action = RibbonAction::ToggleMassModal;
                         ui.close_menu();
                     }
-                    if ui.button("Leistungsbewertung (Profiler)...").clicked() {
+                    if ui
+                        .button(tr(
+                            lang,
+                            "Leistungsbewertung (Profiler)...",
+                            "Performance Profiler...",
+                        ))
+                        .clicked()
+                    {
                         action = RibbonAction::ToggleProfilerModal;
                         ui.close_menu();
                     }
-                    if ui.button("Geometrieprüfung & Feature-Erkennung...").clicked() {
+                    if ui
+                        .button(tr(
+                            lang,
+                            "Geometrieprüfung & Feature-Erkennung...",
+                            "Geometry Audit & Feature Recognition...",
+                        ))
+                        .clicked()
+                    {
                         action = RibbonAction::ToggleFeatureWorksModal;
                         ui.close_menu();
                     }
                     ui.separator();
-                    if ui.button("Globale Parameter & Gleichungen").clicked() {
+                    if ui
+                        .button(tr(
+                            lang,
+                            "Globale Parameter & Gleichungen",
+                            "Global Parameters & Equations",
+                        ))
+                        .clicked()
+                    {
                         action = RibbonAction::OpenParameters;
                         ui.close_menu();
                     }
-                    ui.menu_button("Konfigurationen", |ui| {
+                    ui.menu_button(tr(lang, "Konfigurationen", "Configurations"), |ui| {
                         let cfg_names: Vec<String> = ctrl
                             .doc
                             .configurations
@@ -768,13 +1080,18 @@ pub fn draw_command_ribbon(
                             .collect();
                         if cfg_names.is_empty() {
                             ui.label(
-                                RichText::new("(Keine gespeicherten Konfigurationen)")
-                                    .small()
-                                    .color(tk.text_muted),
+                                RichText::new(tr(
+                                    lang,
+                                    "(Keine gespeicherten Konfigurationen)",
+                                    "(No saved configurations)",
+                                ))
+                                .small()
+                                .color(tk.text_muted),
                             );
                         } else {
                             for name in cfg_names {
-                                let is_cur = ctrl.doc.active_configuration.as_deref() == Some(&name);
+                                let is_cur =
+                                    ctrl.doc.active_configuration.as_deref() == Some(&name);
                                 if ui.selectable_label(is_cur, &name).clicked() {
                                     action = RibbonAction::ActivateConfiguration(name);
                                     ui.close_menu();
@@ -782,15 +1099,36 @@ pub fn draw_command_ribbon(
                             }
                         }
                         ui.separator();
-                        if ui.button("+ Aktuellen Stand als Konfiguration speichern").clicked() {
+                        if ui
+                            .button(tr(
+                                lang,
+                                "+ Aktuellen Stand als Konfiguration speichern",
+                                "+ Save Current State as Configuration",
+                            ))
+                            .clicked()
+                        {
                             action = RibbonAction::SaveNewConfiguration;
                             ui.close_menu();
                         }
-                        if ui.button("CSV exportieren (Konfigurationstabelle)...").clicked() {
+                        if ui
+                            .button(tr(
+                                lang,
+                                "CSV exportieren (Konfigurationstabelle)...",
+                                "Export CSV (Design Table)...",
+                            ))
+                            .clicked()
+                        {
                             action = RibbonAction::ExportConfigCsv;
                             ui.close_menu();
                         }
-                        if ui.button("CSV importieren (Konfigurationstabelle)...").clicked() {
+                        if ui
+                            .button(tr(
+                                lang,
+                                "CSV importieren (Konfigurationstabelle)...",
+                                "Import CSV (Design Table)...",
+                            ))
+                            .clicked()
+                        {
                             action = RibbonAction::ImportConfigCsv;
                             ui.close_menu();
                         }
@@ -801,33 +1139,65 @@ pub fn draw_command_ribbon(
                 ui.menu_button(tr(lang, "Fenster", "Window"), |ui| {
                     let mut unified = panels.unified_left_tabs;
                     if ui
-                        .checkbox(&mut unified, "Linke 4-Tab-Leiste (Hainbuch CAD Kompakt)")
-                        .on_hover_text(
-                            "Vereint Modellbaum, Eigenschaften, Konfigurationen und Toleranzen links",
+                        .checkbox(
+                            &mut unified,
+                            tr(
+                                lang,
+                                "Linke 4-Tab-Leiste (Hainbuch CAD Kompakt)",
+                                "Left 4-Tab Panel (Compact)",
+                            ),
                         )
+                        .on_hover_text(tr(
+                            lang,
+                            "Vereint Modellbaum, Eigenschaften, Konfigurationen und Toleranzen links",
+                            "Combines Feature Tree, Properties, Configurations, and Tolerances on the left",
+                        ))
                         .changed()
                     {
                         panels.toggle_unified_left_tabs();
                     }
                     ui.checkbox(
                         &mut panels.show_task_pane,
-                        "Task Pane (Bibliothek / Dateien / Optik)",
+                        tr(
+                            lang,
+                            "Task Pane (Bibliothek / Dateien / Optik)",
+                            "Task Pane (Library / Files / Appearance)",
+                        ),
                     );
                     ui.checkbox(
                         &mut panels.mouse_gestures_enabled,
-                        "Mausgesten (Rechtsklick-Rad)",
+                        tr(
+                            lang,
+                            "Mausgesten (Rechtsklick-Rad)",
+                            "Mouse Gestures (Right-Click Wheel)",
+                        ),
                     );
                     ui.separator();
                     let mut show_fm = panels.show_feature_manager;
-                    if ui.checkbox(&mut show_fm, "FeatureManager (links)").changed() {
+                    if ui
+                        .checkbox(
+                            &mut show_fm,
+                            tr(lang, "FeatureManager (links)", "FeatureManager (left)"),
+                        )
+                        .changed()
+                    {
                         panels.toggle_feature_manager();
                     }
                     let mut show_pm = panels.show_property_manager;
-                    if ui.checkbox(&mut show_pm, "PropertyManager (rechts)").changed() {
+                    if ui
+                        .checkbox(
+                            &mut show_pm,
+                            tr(lang, "PropertyManager (rechts)", "PropertyManager (right)"),
+                        )
+                        .changed()
+                    {
                         panels.toggle_property_manager();
                     }
                     ui.separator();
-                    if ui.button("Alle Panels einblenden").clicked() {
+                    if ui
+                        .button(tr(lang, "Alle Panels einblenden", "Show All Panels"))
+                        .clicked()
+                    {
                         panels.show_all();
                         ui.close_menu();
                     }
@@ -835,15 +1205,32 @@ pub fn draw_command_ribbon(
 
                 // 7. Hilfe / Help
                 ui.menu_button(tr(lang, "Hilfe", "Help"), |ui| {
-                    if ui.button("Befehlspalette öffnen (Ctrl+K)...").clicked() {
+                    if ui
+                        .button(tr(
+                            lang,
+                            "Befehlspalette öffnen (Ctrl+K)...",
+                            "Open Command Palette (Ctrl+K)...",
+                        ))
+                        .clicked()
+                    {
                         action = RibbonAction::OpenCommandPalette;
                         ui.close_menu();
                     }
-                    if ui.button("Tastenkürzel & Maussteuerung...").clicked() {
+                    if ui
+                        .button(tr(
+                            lang,
+                            "Tastenkürzel & Maussteuerung...",
+                            "Shortcuts & Mouse Controls...",
+                        ))
+                        .clicked()
+                    {
                         action = RibbonAction::OpenShortcutsDialog;
                         ui.close_menu();
                     }
-                    if ui.button("Über Hainbuch CAD...").clicked() {
+                    if ui
+                        .button(tr(lang, "Über Hainbuch CAD...", "About Hainbuch CAD..."))
+                        .clicked()
+                    {
                         action = RibbonAction::OpenAboutDialog;
                         ui.close_menu();
                     }
@@ -929,26 +1316,30 @@ pub fn draw_command_ribbon(
                             let rebuild_lbl = if qat_icon_only_all {
                                 ""
                             } else if compact_controls {
-                                "Aufbau"
+                                tr(lang, "Aufbau", "Rebuild")
                             } else {
-                                "Neu aufbauen"
+                                tr(lang, "Neu aufbauen", "Rebuild")
                             };
                             let redo_lbl = if qat_icon_only_undo {
                                 ""
                             } else if compact_controls {
-                                "Wdh."
+                                tr(lang, "Wdh.", "Redo")
                             } else {
-                                "Wiederholen"
+                                tr(lang, "Wiederholen", "Redo")
                             };
                             let undo_lbl = if qat_icon_only_undo {
                                 ""
                             } else if compact_controls {
-                                "Zurück"
+                                tr(lang, "Zurück", "Undo")
                             } else {
-                                "Rückgängig"
+                                tr(lang, "Rückgängig", "Undo")
                             };
                             if draw_icon_button(ui, CadIcon::Rebuild, rebuild_lbl, false, false, true)
-                                .on_hover_text("Bauteil neu aufbauen (Ctrl+B)")
+                                .on_hover_text(tr(
+                                    lang,
+                                    "Bauteil neu aufbauen (Ctrl+B)",
+                                    "Rebuild part (Ctrl+B)",
+                                ))
                                 .clicked()
                             {
                                 action = RibbonAction::Rebuild;
@@ -961,7 +1352,7 @@ pub fn draw_command_ribbon(
                                 false,
                                 can_redo_now,
                             )
-                            .on_hover_text("Wiederholen (Ctrl+Y)")
+                            .on_hover_text(tr(lang, "Wiederholen (Ctrl+Y)", "Redo (Ctrl+Y)"))
                             .clicked()
                             {
                                 action = RibbonAction::Redo;
@@ -974,7 +1365,7 @@ pub fn draw_command_ribbon(
                                 false,
                                 can_undo_now,
                             )
-                            .on_hover_text("Rückgängig (Ctrl+Z)")
+                            .on_hover_text(tr(lang, "Rückgängig (Ctrl+Z)", "Undo (Ctrl+Z)"))
                             .clicked()
                             {
                                 action = RibbonAction::Undo;
@@ -983,7 +1374,11 @@ pub fn draw_command_ribbon(
                                 let hist_lbl = if compact_controls {
                                     format!("({})", ctrl.undo_labels.len())
                                 } else {
-                                    format!("Verlauf ({})", ctrl.undo_labels.len())
+                                    format!(
+                                        "{} ({})",
+                                        tr(lang, "Verlauf", "History"),
+                                        ctrl.undo_labels.len()
+                                    )
                                 };
                                 ui.menu_button(
                                     RichText::new(hist_lbl).small().color(tk.accent_info),
@@ -1066,7 +1461,7 @@ pub fn draw_command_ribbon(
             let row_rect = Rect::from_min_size(ui.cursor().min, egui::vec2(tab_row_w, 24.0));
             ui.allocate_rect(row_rect, egui::Sense::hover());
 
-            let summary = ctx_info.context_summary();
+            let summary = ctx_info.context_summary_for(lang);
             let is_actionable = ctx_info.highlight_fillet_chamfer()
                 || ctx_info.highlight_thread_knurl()
                 || ctx_info.highlight_sketch_on_face()
@@ -1240,488 +1635,589 @@ pub fn draw_command_ribbon(
 
             ui.separator();
 
-            // Active CommandManager command row inside a horizontal ScrollArea so no button is ever
-            // clipped or cut off at 1024x640 or 1280x720.
-            egui::ScrollArea::horizontal()
-                .id_salt("cmd_mgr_toolbar_hscroll")
-                .auto_shrink([false, true])
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-                .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                match *ribbon_tab {
-                    RibbonTab::Features => {
-                        let no_solid_tip =
-                            "Benötigt zuerst einen 3D-Volumenkörper (Skizze -> Austragen)";
-                        // Group 1: Base / Cut / Revolve
-                        ui.label(RichText::new("Basis:").small().color(tk.text_muted));
-                        let hl_extrude = !ctx_info.has_solid && ctx_info.can_extrude();
-                        if draw_context_cmd_button(
-                            ui,
-                            CadIcon::ExtrudeBoss,
-                            "Austragen",
-                            true,
-                            hl_extrude,
-                            "",
-                            Some("Aktive Skizze als 3D-Volumenkörper austragen"),
-                        )
-                        .clicked()
-                        {
-                            *center_mode = CenterMode::Viewport3D;
-                            action = RibbonAction::StartFeatureCmd(PendingFeatureType::ExtrudeBoss);
-                        }
-                        if draw_context_cmd_button(
-                            ui,
-                            CadIcon::ExtrudeCut,
-                            "Schnitt",
-                            ctx_info.has_solid,
-                            false,
-                            no_solid_tip,
-                            None,
-                        )
-                        .clicked()
-                        {
-                            *center_mode = CenterMode::Viewport3D;
-                            action = RibbonAction::StartFeatureCmd(PendingFeatureType::ExtrudeCut);
-                        }
-                        if draw_context_cmd_button(
-                            ui,
-                            CadIcon::RevolveBoss,
-                            "Rotation",
-                            true,
-                            hl_extrude,
-                            "",
-                            Some("Aktive Skizze als Rotationskörper erzeugen"),
-                        )
-                        .clicked()
-                        {
-                            *center_mode = CenterMode::Viewport3D;
-                            action = RibbonAction::StartFeatureCmd(PendingFeatureType::RevolveBoss);
-                        }
-                        if draw_context_cmd_button(
-                            ui,
-                            CadIcon::RevolveCut,
-                            "Rot.-Schnitt",
-                            ctx_info.has_solid,
-                            false,
-                            no_solid_tip,
-                            None,
-                        )
-                        .clicked()
-                        {
-                            *center_mode = CenterMode::Viewport3D;
-                            action = RibbonAction::StartFeatureCmd(PendingFeatureType::RevolveCut);
-                        }
-                        ui.separator();
+            // Active CommandManager command row:
+            // - Left scrollable strip (clipped cleanly before the right overflow slot so NO button
+            //   ever clips past panel bounds or collides with the overflow control).
+            // - Right-pinned explicit "Mehr »" / "More »" overflow dropdown menu exposing EVERY
+            //   command of the active tab so ZERO commands are ever unreachable at 1600/1280/1024/900 px!
+            let cmd_row_w = ui.available_width().max(120.0);
+            let cmd_row_h = ui.available_height().max(30.0);
+            let cmd_row_rect =
+                Rect::from_min_size(ui.cursor().min, egui::vec2(cmd_row_w, cmd_row_h));
+            ui.allocate_rect(cmd_row_rect, egui::Sense::hover());
 
-                        // Group 2: Dress-up & Engineering features (context-aware!)
-                        ui.label(RichText::new("Detail:").small().color(tk.text_muted));
-                        if draw_context_cmd_button(
-                            ui,
-                            CadIcon::HoleWizard,
-                            "Bohrung",
-                            ctx_info.has_solid,
-                            ctx_info.highlight_sketch_on_face(),
-                            no_solid_tip,
-                            Some("Planare Fläche gewählt -> ISO-Bohrung direkt setzen"),
-                        )
-                        .clicked()
-                        {
-                            *center_mode = CenterMode::Viewport3D;
-                            action = RibbonAction::StartFeatureCmd(PendingFeatureType::HoleWizard);
-                        }
-                        if draw_context_cmd_button(
-                            ui,
-                            CadIcon::Thread,
-                            "Gewinde",
-                            ctx_info.has_solid,
-                            ctx_info.highlight_thread_knurl(),
-                            no_solid_tip,
-                            Some("Zylindrische Fläche gewählt -> ISO/DIN Gewinde anbringen"),
-                        )
-                        .clicked()
-                        {
-                            *center_mode = CenterMode::Viewport3D;
-                            action = RibbonAction::StartFeatureCmd(PendingFeatureType::Thread);
-                        }
-                        if draw_context_cmd_button(
-                            ui,
-                            CadIcon::Fillet,
-                            "Verrundung",
-                            ctx_info.can_fillet_chamfer(),
-                            ctx_info.highlight_fillet_chamfer(),
-                            no_solid_tip,
-                            Some("Kante(n) gewählt -> Verrundung (Fillet) anwenden"),
-                        )
-                        .clicked()
-                        {
-                            *center_mode = CenterMode::Viewport3D;
-                            action = RibbonAction::StartFeatureCmd(PendingFeatureType::Fillet);
-                        }
-                        if draw_context_cmd_button(
-                            ui,
-                            CadIcon::Chamfer,
-                            "Fase",
-                            ctx_info.can_fillet_chamfer(),
-                            ctx_info.highlight_fillet_chamfer(),
-                            no_solid_tip,
-                            Some("Kante(n) gewählt -> Fase (Chamfer) anwenden"),
-                        )
-                        .clicked()
-                        {
-                            *center_mode = CenterMode::Viewport3D;
-                            action = RibbonAction::StartFeatureCmd(PendingFeatureType::Chamfer);
-                        }
-                        if draw_context_cmd_button(
-                            ui,
-                            CadIcon::Shell,
-                            "Wandung",
-                            ctx_info.has_solid,
-                            false,
-                            no_solid_tip,
-                            None,
-                        )
-                        .clicked()
-                        {
-                            *center_mode = CenterMode::Viewport3D;
-                            action = RibbonAction::StartFeatureCmd(PendingFeatureType::Shell);
-                        }
-                        if draw_context_cmd_button(
-                            ui,
-                            CadIcon::ExtrudeBoss,
-                            "Rippe",
-                            ctx_info.has_solid,
-                            false,
-                            no_solid_tip,
-                            None,
-                        )
-                        .clicked()
-                        {
-                            *center_mode = CenterMode::Viewport3D;
-                            action = RibbonAction::StartFeatureCmd(PendingFeatureType::Rib);
-                        }
-                        ui.separator();
+            let overflow_btn_w = 78.0_f32.min(cmd_row_w * 0.25);
+            let overflow_gap = 6.0_f32;
+            let scroll_right_x =
+                (cmd_row_rect.right() - overflow_btn_w - overflow_gap).max(cmd_row_rect.left() + 40.0);
+            let scroll_rect = Rect::from_min_max(
+                cmd_row_rect.min,
+                Pos2::new(scroll_right_x, cmd_row_rect.bottom()),
+            );
+            let overflow_rect = Rect::from_min_max(
+                Pos2::new(scroll_right_x + overflow_gap, cmd_row_rect.top()),
+                cmd_row_rect.right_bottom(),
+            );
 
-                        // Group 3: Loft / Sweep / Pattern / Mirror
-                        ui.label(RichText::new("Form:").small().color(tk.text_muted));
-                        for (icon, lbl, cmd, needs_solid) in [
-                            (CadIcon::Loft, "Loft", PendingFeatureType::LoftConic, false),
-                            (CadIcon::Sweep, "Sweep", PendingFeatureType::SweepProfile, false),
-                            (CadIcon::Mirror, "Spiegeln", PendingFeatureType::MirrorBody, true),
-                        ] {
-                            if draw_context_cmd_button(
-                                ui,
-                                icon,
-                                lbl,
-                                !needs_solid || ctx_info.has_solid,
-                                false,
-                                no_solid_tip,
-                                None,
-                            )
-                            .clicked()
-                            {
-                                *center_mode = CenterMode::Viewport3D;
-                                action = RibbonAction::StartFeatureCmd(cmd);
-                            }
-                        }
-                        draw_inline_icon(ui, CadIcon::CircularPattern, 14.0, None);
-                        ui.menu_button("Muster", |ui| {
-                            if ui
-                                .add_enabled(
-                                    ctx_info.has_solid,
-                                    egui::Button::new("Lochkreis-Muster"),
-                                )
-                                .on_disabled_hover_text(no_solid_tip)
-                                .clicked()
-                            {
-                                *center_mode = CenterMode::Viewport3D;
-                                action =
-                                    RibbonAction::StartFeatureCmd(PendingFeatureType::BoltCircle);
-                                ui.close_menu();
-                            }
-                            if ui
-                                .add_enabled(
-                                    ctx_info.has_solid,
-                                    egui::Button::new("Lineares Muster"),
-                                )
-                                .on_disabled_hover_text(no_solid_tip)
-                                .clicked()
-                            {
-                                *center_mode = CenterMode::Viewport3D;
-                                action = RibbonAction::StartFeatureCmd(
-                                    PendingFeatureType::LinearPattern,
-                                );
-                                ui.close_menu();
-                            }
-                            if ui
-                                .add_enabled(
-                                    ctx_info.has_solid,
-                                    egui::Button::new("Kreismuster (Körper)"),
-                                )
-                                .on_disabled_hover_text(no_solid_tip)
-                                .clicked()
-                            {
-                                *center_mode = CenterMode::Viewport3D;
-                                action = RibbonAction::StartFeatureCmd(
-                                    PendingFeatureType::CircularBodyPattern,
-                                );
-                                ui.close_menu();
-                            }
-                        });
-                        ui.separator();
+            let no_solid_tip = tr(
+                lang,
+                "Benötigt zuerst einen 3D-Volumenkörper (Skizze -> Austragen)",
+                "Requires a 3D solid body first (Sketch -> Extrude)",
+            );
 
-                        // Group 4: Direct Editing & Deep Heal (context-sensitive on face selection!)
-                        ui.label(RichText::new("Direkt:").small().color(tk.text_muted));
-                        let hl_direct = ctx_info.highlight_direct_edit();
-                        if draw_context_cmd_button(
-                            ui,
-                            CadIcon::MoveFace,
-                            "Fläche verschieben",
-                            ctx_info.has_solid,
-                            hl_direct,
-                            no_solid_tip,
-                            Some("Ausgewählte 3D-Fläche entlang ihrer Normalen verschieben"),
+            ui.allocate_new_ui(
+                egui::UiBuilder::new()
+                    .max_rect(scroll_rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                |ui| {
+                    ui.set_clip_rect(scroll_rect);
+                    egui::ScrollArea::horizontal()
+                        .id_salt("cmd_mgr_toolbar_hscroll")
+                        .auto_shrink([false, true])
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
                         )
-                        .clicked()
-                        {
-                            *center_mode = CenterMode::Viewport3D;
-                            action = RibbonAction::StartFeatureCmd(PendingFeatureType::MoveFace);
-                        }
-                        if draw_context_cmd_button(
-                            ui,
-                            CadIcon::DeleteFace,
-                            "Fläche löschen",
-                            ctx_info.has_solid,
-                            hl_direct,
-                            no_solid_tip,
-                            Some("Ausgewählte Fläche(n) per B-Rep Defeaturing entfernen & schließen"),
-                        )
-                        .clicked()
-                        {
-                            *center_mode = CenterMode::Viewport3D;
-                            action = RibbonAction::StartFeatureCmd(PendingFeatureType::DeleteFace);
-                        }
-                        if draw_context_cmd_button(
-                            ui,
-                            CadIcon::SplitFace,
-                            "Fläche teilen",
-                            ctx_info.has_solid,
-                            hl_direct,
-                            no_solid_tip,
-                            Some("Ausgewählte 3D-Fläche entlang einer Referenzebene teilen"),
-                        )
-                        .clicked()
-                        {
-                            *center_mode = CenterMode::Viewport3D;
-                            action = RibbonAction::StartFeatureCmd(PendingFeatureType::SplitFace);
-                        }
-                        if draw_context_cmd_button(
-                            ui,
-                            CadIcon::DeepHeal,
-                            "Geometrie heilen",
-                            ctx_info.has_solid,
-                            false,
-                            no_solid_tip,
-                            Some("Mehrstufige B-Rep Geometrieheilung (Deep Heal)"),
-                        )
-                        .clicked()
-                        {
-                            *center_mode = CenterMode::Viewport3D;
-                            action = RibbonAction::StartFeatureCmd(PendingFeatureType::DeepHeal);
-                        }
-                        ui.separator();
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 3.5;
+                                match *ribbon_tab {
+                                    RibbonTab::Features => {
+                                        // Group 1: Base / Cut / Revolve
+                                        ui.label(
+                                            RichText::new(tr(lang, "Basis:", "Base:"))
+                                                .small()
+                                                .color(tk.text_muted),
+                                        );
+                                        let hl_extrude =
+                                            !ctx_info.has_solid && ctx_info.can_extrude();
+                                        if draw_context_cmd_button(
+                                            ui,
+                                            CadIcon::ExtrudeBoss,
+                                            tr(lang, "Austragen", "Extrude"),
+                                            true,
+                                            hl_extrude,
+                                            "",
+                                            Some(tr(
+                                                lang,
+                                                "Aktive Skizze als 3D-Volumenkörper austragen",
+                                                "Extrude active sketch as a 3D solid body",
+                                            )),
+                                        )
+                                        .clicked()
+                                        {
+                                            *center_mode = CenterMode::Viewport3D;
+                                            action = RibbonAction::StartFeatureCmd(
+                                                PendingFeatureType::ExtrudeBoss,
+                                            );
+                                        }
+                                        if draw_context_cmd_button(
+                                            ui,
+                                            CadIcon::ExtrudeCut,
+                                            tr(lang, "Schnitt", "Cut"),
+                                            ctx_info.has_solid,
+                                            false,
+                                            no_solid_tip,
+                                            None,
+                                        )
+                                        .clicked()
+                                        {
+                                            *center_mode = CenterMode::Viewport3D;
+                                            action = RibbonAction::StartFeatureCmd(
+                                                PendingFeatureType::ExtrudeCut,
+                                            );
+                                        }
+                                        if draw_context_cmd_button(
+                                            ui,
+                                            CadIcon::RevolveBoss,
+                                            tr(lang, "Rotation", "Revolve"),
+                                            true,
+                                            hl_extrude,
+                                            "",
+                                            Some(tr(
+                                                lang,
+                                                "Aktive Skizze als Rotationskörper erzeugen",
+                                                "Revolve active sketch into a 3D solid body",
+                                            )),
+                                        )
+                                        .clicked()
+                                        {
+                                            *center_mode = CenterMode::Viewport3D;
+                                            action = RibbonAction::StartFeatureCmd(
+                                                PendingFeatureType::RevolveBoss,
+                                            );
+                                        }
+                                        if draw_context_cmd_button(
+                                            ui,
+                                            CadIcon::RevolveCut,
+                                            tr(lang, "Rot.-Schnitt", "Rev. Cut"),
+                                            ctx_info.has_solid,
+                                            false,
+                                            no_solid_tip,
+                                            None,
+                                        )
+                                        .clicked()
+                                        {
+                                            *center_mode = CenterMode::Viewport3D;
+                                            action = RibbonAction::StartFeatureCmd(
+                                                PendingFeatureType::RevolveCut,
+                                            );
+                                        }
+                                        ui.separator();
 
-                        // Group 5: 3D Engraving & Surface Tools (Block 5)
-                        ui.label(RichText::new("Gravur & Flächen:").small().color(tk.text_muted));
-                        if draw_context_cmd_button(
-                            ui,
-                            CadIcon::TextEngrave,
-                            "3D-Gravur",
-                            ctx_info.has_solid,
-                            ctx_info.highlight_sketch_on_face(),
-                            no_solid_tip,
-                            Some("Planare Fläche gewählt -> 3D-Text gravieren oder prägen"),
-                        )
-                        .clicked()
-                        {
-                            *center_mode = CenterMode::Viewport3D;
-                            action = RibbonAction::StartFeatureCmd(PendingFeatureType::TextEngrave);
-                        }
-                        if draw_context_cmd_button(
-                            ui,
-                            CadIcon::Thicken,
-                            "Fläche aufdicken",
-                            ctx_info.has_solid,
-                            hl_direct,
-                            no_solid_tip,
-                            Some("Ausgewählte 3D-Fläche zu einem Volumenkörper aufdicken"),
-                        )
-                        .clicked()
-                        {
-                            *center_mode = CenterMode::Viewport3D;
-                            action =
-                                RibbonAction::StartFeatureCmd(PendingFeatureType::ThickenSurface);
-                        }
-                        if draw_context_cmd_button(
-                            ui,
-                            CadIcon::FillPatch,
-                            "Fläche füllen",
-                            true,
-                            false,
-                            "",
-                            Some("3D-Randkurve als Flächen-Patch füllen und aufdicken"),
-                        )
-                        .clicked()
-                        {
-                            *center_mode = CenterMode::Viewport3D;
-                            action = RibbonAction::StartFeatureCmd(PendingFeatureType::FillPatch);
-                        }
-                        if draw_context_cmd_button(
-                            ui,
-                            CadIcon::DeepHeal,
-                            "Knit",
-                            ctx_info.has_solid,
-                            false,
-                            "Kein Grundkörper",
-                            Some("Flächen mit BRepBuilderAPI_Sewing zu wasserdichtem Körper nähen"),
-                        )
-                        .clicked()
-                        {
-                            *center_mode = CenterMode::Viewport3D;
-                            action = RibbonAction::StartFeatureCmd(PendingFeatureType::SurfaceKnit);
-                        }
-                        if draw_context_cmd_button(
-                            ui,
-                            CadIcon::Loft,
-                            "Regelfläche",
-                            true,
-                            false,
-                            "",
-                            Some("Abwickelbare Regelfläche zwischen zwei 3D-Profilen erzeugen"),
-                        )
-                        .clicked()
-                        {
-                            *center_mode = CenterMode::Viewport3D;
-                            action = RibbonAction::StartFeatureCmd(PendingFeatureType::RuledSurface);
-                        }
-                        if draw_context_cmd_button(
-                            ui,
-                            CadIcon::Sweep,
-                            "Stahlbau",
-                            true,
-                            false,
-                            "",
-                            Some("DIN/EN Schweißkonstruktion (IPE/HEA/SHS/RHS/L-Profil) mit Gehrung & Zuschnittliste"),
-                        )
-                        .clicked()
-                        {
-                            *center_mode = CenterMode::Viewport3D;
-                            action =
-                                RibbonAction::StartFeatureCmd(PendingFeatureType::WeldmentFrame);
-                        }
-                        if draw_context_cmd_button(
-                            ui,
-                            CadIcon::Sweep,
-                            "Rohrleitung",
-                            true,
-                            false,
-                            "",
-                            Some("DIN 2605 / EN 10255 3D-Rohrleitungs-Routing mit Bögen & CNC-YBC-Biegeliste"),
-                        )
-                        .clicked()
-                        {
-                            *center_mode = CenterMode::Viewport3D;
-                            action = RibbonAction::StartFeatureCmd(PendingFeatureType::PipeRouting);
-                        }
-                        ui.separator();
+                                        // Group 2: Dress-up & Engineering features (context-aware!)
+                                        ui.label(
+                                            RichText::new(tr(lang, "Detail:", "Detail:"))
+                                                .small()
+                                                .color(tk.text_muted),
+                                        );
+                                        if draw_context_cmd_button(
+                                            ui,
+                                            CadIcon::HoleWizard,
+                                            tr(lang, "Bohrung", "Hole"),
+                                            ctx_info.has_solid,
+                                            ctx_info.highlight_sketch_on_face(),
+                                            no_solid_tip,
+                                            Some(tr(
+                                                lang,
+                                                "Planare Fläche gewählt -> ISO-Bohrung direkt setzen",
+                                                "Planar face selected -> place ISO hole directly",
+                                            )),
+                                        )
+                                        .clicked()
+                                        {
+                                            *center_mode = CenterMode::Viewport3D;
+                                            action = RibbonAction::StartFeatureCmd(
+                                                PendingFeatureType::HoleWizard,
+                                            );
+                                        }
+                                        if draw_context_cmd_button(
+                                            ui,
+                                            CadIcon::Thread,
+                                            tr(lang, "Gewinde", "Thread"),
+                                            ctx_info.has_solid,
+                                            ctx_info.highlight_thread_knurl(),
+                                            no_solid_tip,
+                                            Some(tr(
+                                                lang,
+                                                "Zylindrische Fläche gewählt -> ISO/DIN Gewinde anbringen",
+                                                "Cylindrical face selected -> apply ISO/DIN thread",
+                                            )),
+                                        )
+                                        .clicked()
+                                        {
+                                            *center_mode = CenterMode::Viewport3D;
+                                            action = RibbonAction::StartFeatureCmd(
+                                                PendingFeatureType::Thread,
+                                            );
+                                        }
+                                        if draw_context_cmd_button(
+                                            ui,
+                                            CadIcon::Fillet,
+                                            tr(lang, "Verrundung", "Fillet"),
+                                            ctx_info.can_fillet_chamfer(),
+                                            ctx_info.highlight_fillet_chamfer(),
+                                            no_solid_tip,
+                                            Some(tr(
+                                                lang,
+                                                "Kante(n) gewählt -> Verrundung (Fillet) anwenden",
+                                                "Edge(s) selected -> apply fillet",
+                                            )),
+                                        )
+                                        .clicked()
+                                        {
+                                            *center_mode = CenterMode::Viewport3D;
+                                            action = RibbonAction::StartFeatureCmd(
+                                                PendingFeatureType::Fillet,
+                                            );
+                                        }
+                                        if draw_context_cmd_button(
+                                            ui,
+                                            CadIcon::Chamfer,
+                                            tr(lang, "Fase", "Chamfer"),
+                                            ctx_info.can_fillet_chamfer(),
+                                            ctx_info.highlight_fillet_chamfer(),
+                                            no_solid_tip,
+                                            Some(tr(
+                                                lang,
+                                                "Kante(n) gewählt -> Fase (Chamfer) anwenden",
+                                                "Edge(s) selected -> apply chamfer",
+                                            )),
+                                        )
+                                        .clicked()
+                                        {
+                                            *center_mode = CenterMode::Viewport3D;
+                                            action = RibbonAction::StartFeatureCmd(
+                                                PendingFeatureType::Chamfer,
+                                            );
+                                        }
+                                        if draw_context_cmd_button(
+                                            ui,
+                                            CadIcon::Shell,
+                                            tr(lang, "Wandung", "Shell"),
+                                            ctx_info.has_solid,
+                                            false,
+                                            no_solid_tip,
+                                            None,
+                                        )
+                                        .clicked()
+                                        {
+                                            *center_mode = CenterMode::Viewport3D;
+                                            action = RibbonAction::StartFeatureCmd(
+                                                PendingFeatureType::Shell,
+                                            );
+                                        }
+                                        if draw_context_cmd_button(
+                                            ui,
+                                            CadIcon::ExtrudeBoss,
+                                            tr(lang, "Rippe", "Rib"),
+                                            ctx_info.has_solid,
+                                            false,
+                                            no_solid_tip,
+                                            None,
+                                        )
+                                        .clicked()
+                                        {
+                                            *center_mode = CenterMode::Viewport3D;
+                                            action = RibbonAction::StartFeatureCmd(
+                                                PendingFeatureType::Rib,
+                                            );
+                                        }
+                                        ui.separator();
 
-                        // Group 6: Reference Geometry & More
-                        draw_inline_icon(ui, CadIcon::RefPlane, 14.0, None);
-                        ui.menu_button("Referenz", |ui| {
-                            if ui.button("Ref-Ebene").clicked() {
-                                *center_mode = CenterMode::Viewport3D;
-                                action = RibbonAction::StartFeatureCmd(PendingFeatureType::RefPlane);
-                                ui.close_menu();
-                            }
-                            if ui.button("Ref-Achse").clicked() {
-                                *center_mode = CenterMode::Viewport3D;
-                                action = RibbonAction::StartFeatureCmd(PendingFeatureType::RefAxis);
-                                ui.close_menu();
-                            }
-                            if ui.button("Ref-Punkt").clicked() {
-                                *center_mode = CenterMode::Viewport3D;
-                                action = RibbonAction::StartFeatureCmd(PendingFeatureType::RefPoint);
-                                ui.close_menu();
-                            }
-                        });
-                        let weitere_lbl = if ctx_info.has_solid && ctx_info.highlight_thread_knurl()
-                        {
-                            RichText::new("Weitere*").strong().color(tk.accent_info)
-                        } else {
-                            RichText::new("Weitere")
-                        };
-                        ui.menu_button(weitere_lbl, |ui| {
-                            for (lbl, cmd, needs_solid, hl) in [
-                                (
-                                    "Rändeln (DIN 82)",
-                                    PendingFeatureType::Knurl,
-                                    true,
-                                    ctx_info.highlight_thread_knurl(),
-                                ),
-                                ("Einstich / Freistich", PendingFeatureType::Groove, true, false),
-                                (
-                                    "Asymmetrische Fase",
-                                    PendingFeatureType::AsymmetricChamfer,
-                                    true,
-                                    ctx_info.highlight_fillet_chamfer(),
-                                ),
-                                ("Formschräge (Draft)", PendingFeatureType::Draft, true, false),
-                                (
-                                    "Rohr-Sweep (3D-Leitkurve)",
-                                    PendingFeatureType::SweepPipe,
-                                    false,
-                                    false,
-                                ),
-                                (
-                                    "Boolesche Operation",
-                                    PendingFeatureType::BooleanCombine,
-                                    true,
-                                    false,
-                                ),
-                            ] {
-                                let txt = if hl && ctx_info.has_solid {
-                                    RichText::new(lbl).strong().color(tk.accent_info)
-                                } else {
-                                    RichText::new(lbl)
-                                };
-                                if ui
-                                    .add_enabled(
-                                        !needs_solid || ctx_info.has_solid,
-                                        egui::Button::new(txt),
-                                    )
-                                    .on_disabled_hover_text(no_solid_tip)
-                                    .clicked()
-                                {
-                                    *center_mode = CenterMode::Viewport3D;
-                                    action = RibbonAction::StartFeatureCmd(cmd);
-                                    ui.close_menu();
-                                }
-                            }
-                        });
-                        if draw_icon_button(
-                            ui,
-                            CadIcon::Library,
-                            "Norm-Bibliothek",
-                            false,
-                            false,
-                            true,
-                        )
-                        .on_hover_text("Design Library: DIN/ISO Norm-Bausteine einfügen")
-                        .clicked()
-                        {
-                            action = RibbonAction::ToggleLibraryModal;
-                        }
-                    }
+                                        // Group 3: Loft / Sweep / Pattern / Mirror
+                                        ui.label(
+                                            RichText::new(tr(lang, "Form:", "Shape:"))
+                                                .small()
+                                                .color(tk.text_muted),
+                                        );
+                                        for (icon, de, en, cmd, needs_solid) in [
+                                            (
+                                                CadIcon::Loft,
+                                                "Loft",
+                                                "Loft",
+                                                PendingFeatureType::LoftConic,
+                                                false,
+                                            ),
+                                            (
+                                                CadIcon::Sweep,
+                                                "Sweep",
+                                                "Sweep",
+                                                PendingFeatureType::SweepProfile,
+                                                false,
+                                            ),
+                                            (
+                                                CadIcon::Mirror,
+                                                "Spiegeln",
+                                                "Mirror",
+                                                PendingFeatureType::MirrorBody,
+                                                true,
+                                            ),
+                                        ] {
+                                            if draw_context_cmd_button(
+                                                ui,
+                                                icon,
+                                                tr(lang, de, en),
+                                                !needs_solid || ctx_info.has_solid,
+                                                false,
+                                                no_solid_tip,
+                                                None,
+                                            )
+                                            .clicked()
+                                            {
+                                                *center_mode = CenterMode::Viewport3D;
+                                                action = RibbonAction::StartFeatureCmd(cmd);
+                                            }
+                                        }
+                                        draw_inline_icon(ui, CadIcon::CircularPattern, 14.0, None);
+                                        ui.menu_button(tr(lang, "Muster", "Pattern"), |ui| {
+                                            if ui
+                                                .add_enabled(
+                                                    ctx_info.has_solid,
+                                                    egui::Button::new(tr(
+                                                        lang,
+                                                        "Lochkreis-Muster",
+                                                        "Bolt-Circle Pattern",
+                                                    )),
+                                                )
+                                                .on_disabled_hover_text(no_solid_tip)
+                                                .clicked()
+                                            {
+                                                *center_mode = CenterMode::Viewport3D;
+                                                action = RibbonAction::StartFeatureCmd(
+                                                    PendingFeatureType::BoltCircle,
+                                                );
+                                                ui.close_menu();
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    ctx_info.has_solid,
+                                                    egui::Button::new(tr(
+                                                        lang,
+                                                        "Lineares Muster",
+                                                        "Linear Pattern",
+                                                    )),
+                                                )
+                                                .on_disabled_hover_text(no_solid_tip)
+                                                .clicked()
+                                            {
+                                                *center_mode = CenterMode::Viewport3D;
+                                                action = RibbonAction::StartFeatureCmd(
+                                                    PendingFeatureType::LinearPattern,
+                                                );
+                                                ui.close_menu();
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    ctx_info.has_solid,
+                                                    egui::Button::new(tr(
+                                                        lang,
+                                                        "Kreismuster (Körper)",
+                                                        "Circular Pattern (Body)",
+                                                    )),
+                                                )
+                                                .on_disabled_hover_text(no_solid_tip)
+                                                .clicked()
+                                            {
+                                                *center_mode = CenterMode::Viewport3D;
+                                                action = RibbonAction::StartFeatureCmd(
+                                                    PendingFeatureType::CircularBodyPattern,
+                                                );
+                                                ui.close_menu();
+                                            }
+                                        });
+                                        ui.separator();
+
+                                        // Group 4 (Compact Menus so primary Features row fits 100% cleanly at 1600 px
+                                        // with zero clipped buttons, while keeping 1-click access to Direct Edit,
+                                        // Surfaces, Weldments/Piping, Reference Geometry, and Design Library!):
+                                        let hl_direct = ctx_info.highlight_direct_edit();
+                                        let direct_lbl = if hl_direct && ctx_info.has_solid {
+                                            RichText::new(tr(lang, "Direkt*", "Direct*"))
+                                                .strong()
+                                                .color(tk.accent_info)
+                                        } else {
+                                            RichText::new(tr(lang, "Direkt", "Direct"))
+                                        };
+                                        ui.menu_button(direct_lbl, |ui| {
+                                            for (de, en, cmd) in [
+                                                (
+                                                    "Fläche verschieben",
+                                                    "Move Face",
+                                                    PendingFeatureType::MoveFace,
+                                                ),
+                                                (
+                                                    "Fläche löschen",
+                                                    "Delete Face",
+                                                    PendingFeatureType::DeleteFace,
+                                                ),
+                                                (
+                                                    "Fläche teilen",
+                                                    "Split Face",
+                                                    PendingFeatureType::SplitFace,
+                                                ),
+                                                (
+                                                    "Geometrie heilen",
+                                                    "Deep Heal",
+                                                    PendingFeatureType::DeepHeal,
+                                                ),
+                                            ] {
+                                                if ui
+                                                    .add_enabled(
+                                                        ctx_info.has_solid,
+                                                        egui::Button::new(tr(lang, de, en)),
+                                                    )
+                                                    .on_disabled_hover_text(no_solid_tip)
+                                                    .clicked()
+                                                {
+                                                    *center_mode = CenterMode::Viewport3D;
+                                                    action = RibbonAction::StartFeatureCmd(cmd);
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                        });
+                                        ui.menu_button(tr(lang, "Flächen", "Surfaces"), |ui| {
+                                            for (de, en, cmd, needs_solid) in [
+                                                (
+                                                    "3D-Gravur",
+                                                    "3D Engrave",
+                                                    PendingFeatureType::TextEngrave,
+                                                    true,
+                                                ),
+                                                (
+                                                    "Fläche aufdicken",
+                                                    "Thicken Surface",
+                                                    PendingFeatureType::ThickenSurface,
+                                                    true,
+                                                ),
+                                                (
+                                                    "Fläche füllen",
+                                                    "Fill Surface",
+                                                    PendingFeatureType::FillPatch,
+                                                    false,
+                                                ),
+                                                (
+                                                    "Knit",
+                                                    "Knit Surfaces",
+                                                    PendingFeatureType::SurfaceKnit,
+                                                    true,
+                                                ),
+                                                (
+                                                    "Regelfläche",
+                                                    "Ruled Surface",
+                                                    PendingFeatureType::RuledSurface,
+                                                    false,
+                                                ),
+                                                (
+                                                    "Stahlbau",
+                                                    "Weldment Frame",
+                                                    PendingFeatureType::WeldmentFrame,
+                                                    false,
+                                                ),
+                                                (
+                                                    "Rohrleitung",
+                                                    "Pipe Routing",
+                                                    PendingFeatureType::PipeRouting,
+                                                    false,
+                                                ),
+                                            ] {
+                                                if ui
+                                                    .add_enabled(
+                                                        !needs_solid || ctx_info.has_solid,
+                                                        egui::Button::new(tr(lang, de, en)),
+                                                    )
+                                                    .on_disabled_hover_text(no_solid_tip)
+                                                    .clicked()
+                                                {
+                                                    *center_mode = CenterMode::Viewport3D;
+                                                    action = RibbonAction::StartFeatureCmd(cmd);
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                        });
+                                        ui.menu_button(tr(lang, "Referenz", "Reference"), |ui| {
+                                            if ui
+                                                .button(tr(lang, "Ref-Ebene", "Ref Plane"))
+                                                .clicked()
+                                            {
+                                                *center_mode = CenterMode::Viewport3D;
+                                                action = RibbonAction::StartFeatureCmd(
+                                                    PendingFeatureType::RefPlane,
+                                                );
+                                                ui.close_menu();
+                                            }
+                                            if ui
+                                                .button(tr(lang, "Ref-Achse", "Ref Axis"))
+                                                .clicked()
+                                            {
+                                                *center_mode = CenterMode::Viewport3D;
+                                                action = RibbonAction::StartFeatureCmd(
+                                                    PendingFeatureType::RefAxis,
+                                                );
+                                                ui.close_menu();
+                                            }
+                                            if ui
+                                                .button(tr(lang, "Ref-Punkt", "Ref Point"))
+                                                .clicked()
+                                            {
+                                                *center_mode = CenterMode::Viewport3D;
+                                                action = RibbonAction::StartFeatureCmd(
+                                                    PendingFeatureType::RefPoint,
+                                                );
+                                                ui.close_menu();
+                                            }
+                                        });
+                                        let weitere_lbl = if ctx_info.has_solid
+                                            && ctx_info.highlight_thread_knurl()
+                                        {
+                                            RichText::new(tr(lang, "Weitere*", "Extra*"))
+                                                .strong()
+                                                .color(tk.accent_info)
+                                        } else {
+                                            RichText::new(tr(lang, "Weitere", "Extra"))
+                                        };
+                                        ui.menu_button(weitere_lbl, |ui| {
+                                            for (de, en, cmd, needs_solid, hl) in [
+                                                (
+                                                    "Rändeln (DIN 82)",
+                                                    "Knurl (DIN 82)",
+                                                    PendingFeatureType::Knurl,
+                                                    true,
+                                                    ctx_info.highlight_thread_knurl(),
+                                                ),
+                                                (
+                                                    "Einstich / Freistich",
+                                                    "Groove / Undercut",
+                                                    PendingFeatureType::Groove,
+                                                    true,
+                                                    false,
+                                                ),
+                                                (
+                                                    "Asymmetrische Fase",
+                                                    "Asymmetric Chamfer",
+                                                    PendingFeatureType::AsymmetricChamfer,
+                                                    true,
+                                                    ctx_info.highlight_fillet_chamfer(),
+                                                ),
+                                                (
+                                                    "Formschräge (Draft)",
+                                                    "Draft",
+                                                    PendingFeatureType::Draft,
+                                                    true,
+                                                    false,
+                                                ),
+                                                (
+                                                    "Rohr-Sweep (3D-Leitkurve)",
+                                                    "Pipe Sweep (3D Path)",
+                                                    PendingFeatureType::SweepPipe,
+                                                    false,
+                                                    false,
+                                                ),
+                                                (
+                                                    "Boolesche Operation",
+                                                    "Boolean Combine",
+                                                    PendingFeatureType::BooleanCombine,
+                                                    true,
+                                                    false,
+                                                ),
+                                            ] {
+                                                let lbl = tr(lang, de, en);
+                                                let txt = if hl && ctx_info.has_solid {
+                                                    RichText::new(lbl)
+                                                        .strong()
+                                                        .color(tk.accent_info)
+                                                } else {
+                                                    RichText::new(lbl)
+                                                };
+                                                if ui
+                                                    .add_enabled(
+                                                        !needs_solid || ctx_info.has_solid,
+                                                        egui::Button::new(txt),
+                                                    )
+                                                    .on_disabled_hover_text(no_solid_tip)
+                                                    .clicked()
+                                                {
+                                                    *center_mode = CenterMode::Viewport3D;
+                                                    action = RibbonAction::StartFeatureCmd(cmd);
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                            ui.separator();
+                                            if ui
+                                                .button(
+                                                    RichText::new(tr(
+                                                        lang,
+                                                        "Norm-Bibliothek",
+                                                        "Standard Library",
+                                                    ))
+                                                    .color(tk.accent_info),
+                                                )
+                                                .clicked()
+                                            {
+                                                action = RibbonAction::ToggleLibraryModal;
+                                                ui.close_menu();
+                                            }
+                                        });
+                                    }
 
                     RibbonTab::Sketch => {
                         let in_active_sketch =
@@ -2491,9 +2987,287 @@ pub fn draw_command_ribbon(
                             *ribbon_tab = RibbonTab::Features;
                         }
                     }
-                }
-            });
-            });
+                                }
+                            });
+                        });
+                },
+            );
+
+            // Right-pinned explicit "Mehr »" / "More »" overflow dropdown menu (ALWAYS visible & unclipped
+            // at 1600, 1280, 1024, and 900 px; exposes EVERY command of the active CommandManager tab!)
+            ui.allocate_new_ui(
+                egui::UiBuilder::new()
+                    .max_rect(overflow_rect)
+                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                |ui| {
+                    ui.set_clip_rect(overflow_rect);
+                    let mehr_lbl = RichText::new(tr(lang, "Mehr »", "More »"))
+                        .small()
+                        .strong()
+                        .color(tk.accent_info);
+                    ui.menu_button(mehr_lbl, |ui| {
+                        ui.label(
+                            RichText::new(tr(
+                                lang,
+                                "Alle Werkzeuge im aktuellen Tab:",
+                                "All tools in active tab:",
+                            ))
+                            .small()
+                            .strong()
+                            .color(tk.text_muted),
+                        );
+                        ui.separator();
+                        match *ribbon_tab {
+                            RibbonTab::Features => {
+                                for (de, en, cmd, needs_solid) in [
+                                    ("Austragen", "Extrude", PendingFeatureType::ExtrudeBoss, false),
+                                    ("Schnitt", "Cut", PendingFeatureType::ExtrudeCut, true),
+                                    ("Rotation", "Revolve", PendingFeatureType::RevolveBoss, false),
+                                    ("Rot.-Schnitt", "Rev. Cut", PendingFeatureType::RevolveCut, true),
+                                    ("Bohrung", "Hole", PendingFeatureType::HoleWizard, true),
+                                    ("Gewinde", "Thread", PendingFeatureType::Thread, true),
+                                    ("Verrundung", "Fillet", PendingFeatureType::Fillet, true),
+                                    ("Fase", "Chamfer", PendingFeatureType::Chamfer, true),
+                                    ("Wandung", "Shell", PendingFeatureType::Shell, true),
+                                    ("Rippe", "Rib", PendingFeatureType::Rib, true),
+                                    ("Loft", "Loft", PendingFeatureType::LoftConic, false),
+                                    ("Sweep", "Sweep", PendingFeatureType::SweepProfile, false),
+                                    ("Spiegeln", "Mirror", PendingFeatureType::MirrorBody, true),
+                                    ("Lochkreis-Muster", "Bolt-Circle Pattern", PendingFeatureType::BoltCircle, true),
+                                    ("Lineares Muster", "Linear Pattern", PendingFeatureType::LinearPattern, true),
+                                    ("Kreismuster (Körper)", "Circular Pattern", PendingFeatureType::CircularBodyPattern, true),
+                                ] {
+                                    if ui
+                                        .add_enabled(
+                                            !needs_solid || ctx_info.has_solid,
+                                            egui::Button::new(tr(lang, de, en)),
+                                        )
+                                        .on_disabled_hover_text(no_solid_tip)
+                                        .clicked()
+                                    {
+                                        *center_mode = CenterMode::Viewport3D;
+                                        action = RibbonAction::StartFeatureCmd(cmd);
+                                        ui.close_menu();
+                                    }
+                                }
+                                ui.separator();
+                                for (de, en, cmd, needs_solid) in [
+                                    ("Fläche verschieben", "Move Face", PendingFeatureType::MoveFace, true),
+                                    ("Fläche löschen", "Delete Face", PendingFeatureType::DeleteFace, true),
+                                    ("Fläche teilen", "Split Face", PendingFeatureType::SplitFace, true),
+                                    ("Geometrie heilen", "Deep Heal", PendingFeatureType::DeepHeal, true),
+                                    ("3D-Gravur", "3D Engrave", PendingFeatureType::TextEngrave, true),
+                                    ("Fläche aufdicken", "Thicken Surface", PendingFeatureType::ThickenSurface, true),
+                                    ("Fläche füllen", "Fill Surface", PendingFeatureType::FillPatch, false),
+                                    ("Knit", "Knit Surfaces", PendingFeatureType::SurfaceKnit, true),
+                                    ("Regelfläche", "Ruled Surface", PendingFeatureType::RuledSurface, false),
+                                    ("Stahlbau", "Weldment Frame", PendingFeatureType::WeldmentFrame, false),
+                                    ("Rohrleitung", "Pipe Routing", PendingFeatureType::PipeRouting, false),
+                                    ("Ref-Ebene", "Ref Plane", PendingFeatureType::RefPlane, false),
+                                    ("Ref-Achse", "Ref Axis", PendingFeatureType::RefAxis, false),
+                                    ("Ref-Punkt", "Ref Point", PendingFeatureType::RefPoint, false),
+                                ] {
+                                    if ui
+                                        .add_enabled(
+                                            !needs_solid || ctx_info.has_solid,
+                                            egui::Button::new(tr(lang, de, en)),
+                                        )
+                                        .on_disabled_hover_text(no_solid_tip)
+                                        .clicked()
+                                    {
+                                        *center_mode = CenterMode::Viewport3D;
+                                        action = RibbonAction::StartFeatureCmd(cmd);
+                                        ui.close_menu();
+                                    }
+                                }
+                                ui.separator();
+                                if ui
+                                    .button(
+                                        RichText::new(tr(
+                                            lang,
+                                            "Norm-Bibliothek",
+                                            "Standard Library",
+                                        ))
+                                        .color(tk.accent_info),
+                                    )
+                                    .clicked()
+                                {
+                                    action = RibbonAction::ToggleLibraryModal;
+                                    ui.close_menu();
+                                }
+                            }
+                            RibbonTab::Sketch => {
+                                if ui
+                                    .button(tr(lang, "Neue Skizze", "New Sketch"))
+                                    .clicked()
+                                {
+                                    action = RibbonAction::NewSketchSmart;
+                                    ui.close_menu();
+                                }
+                                for st in [
+                                    SketchTool::Line,
+                                    SketchTool::Centerline,
+                                    SketchTool::Rectangle2Pt,
+                                    SketchTool::CircleCenterRadius,
+                                    SketchTool::Arc3Pt,
+                                    SketchTool::Ellipse,
+                                    SketchTool::Spline,
+                                    SketchTool::Slot,
+                                    SketchTool::Polygon,
+                                    SketchTool::Point,
+                                    SketchTool::SmartDimension,
+                                    SketchTool::PowerTrim,
+                                ] {
+                                    if ui.button(st.label_de()).clicked() {
+                                        action = RibbonAction::SelectSketchTool(st);
+                                        ui.close_menu();
+                                    }
+                                }
+                                if ui.button(tr(lang, "3D-Skizze", "3D Sketch")).clicked() {
+                                    *center_mode = CenterMode::Viewport3D;
+                                    action = RibbonAction::StartFeatureCmd(
+                                        PendingFeatureType::Sketch3D,
+                                    );
+                                    ui.close_menu();
+                                }
+                            }
+                            RibbonTab::SheetMetal => {
+                                if ui
+                                    .button(tr(lang, "Basis-Blech (U-Winkel)", "Base Sheet Metal"))
+                                    .clicked()
+                                {
+                                    *center_mode = CenterMode::Viewport3D;
+                                    action = RibbonAction::StartFeatureCmd(
+                                        PendingFeatureType::SheetMetal,
+                                    );
+                                    ui.close_menu();
+                                }
+                                if ui
+                                    .button(tr(lang, "Abwicklung DXF", "Flat Pattern DXF"))
+                                    .clicked()
+                                {
+                                    action = RibbonAction::ExportFlatPatternDxf;
+                                    ui.close_menu();
+                                }
+                                if ui
+                                    .button(tr(lang, "Abwicklung SVG", "Flat Pattern SVG"))
+                                    .clicked()
+                                {
+                                    action = RibbonAction::ExportFlatPatternSvg;
+                                    ui.close_menu();
+                                }
+                            }
+                            RibbonTab::Evaluate => {
+                                if ui.button(tr(lang, "Messen", "Measure")).clicked() {
+                                    action = RibbonAction::ToggleMeasure;
+                                    ui.close_menu();
+                                }
+                                if ui
+                                    .button(tr(lang, "Masseneigenschaften", "Mass Properties"))
+                                    .clicked()
+                                {
+                                    action = RibbonAction::ToggleMassModal;
+                                    ui.close_menu();
+                                }
+                                if ui
+                                    .button(tr(lang, "Leistungsbewertung", "Profiler"))
+                                    .clicked()
+                                {
+                                    action = RibbonAction::ToggleProfilerModal;
+                                    ui.close_menu();
+                                }
+                                if ui
+                                    .button(tr(lang, "Feature-Erkennung", "Feature Recognition"))
+                                    .clicked()
+                                {
+                                    action = RibbonAction::ToggleFeatureWorksModal;
+                                    ui.close_menu();
+                                }
+                                if ui
+                                    .button(tr(lang, "3D-Diff (Revision)", "3D Diff (Revision)"))
+                                    .clicked()
+                                {
+                                    action = RibbonAction::OpenVisualDiff;
+                                    ui.close_menu();
+                                }
+                                if ui
+                                    .button(tr(lang, "Messlabor & Wuchten", "Metrology & Balancing"))
+                                    .clicked()
+                                {
+                                    *center_mode = CenterMode::Metrology;
+                                    *ribbon_tab = RibbonTab::Engineering;
+                                    ui.close_menu();
+                                }
+                            }
+                            RibbonTab::View => {
+                                for (de, en, v) in [
+                                    ("Vorne", "Front", StandardView::Front),
+                                    ("Hinten", "Back", StandardView::Back),
+                                    ("Oben", "Top", StandardView::Top),
+                                    ("Unten", "Bottom", StandardView::Bottom),
+                                    ("Rechts", "Right", StandardView::Right),
+                                    ("Links", "Left", StandardView::Left),
+                                    ("Isometrisch", "Isometric", StandardView::Isometric),
+                                ] {
+                                    if ui.button(tr(lang, de, en)).clicked() {
+                                        action = RibbonAction::SetStandardView(v);
+                                        ui.close_menu();
+                                    }
+                                }
+                                ui.separator();
+                                if ui.button(tr(lang, "Fit (F)", "Zoom to Fit (F)")).clicked() {
+                                    action = RibbonAction::FitView;
+                                    ui.close_menu();
+                                }
+                                if ui
+                                    .button(tr(lang, "Projektion umschalten (O)", "Toggle Projection (O)"))
+                                    .clicked()
+                                {
+                                    action = RibbonAction::ToggleProjection;
+                                    ui.close_menu();
+                                }
+                                if ui
+                                    .button(tr(lang, "Mesh-Netz umschalten", "Toggle Mesh Wireframe"))
+                                    .clicked()
+                                {
+                                    action = RibbonAction::ToggleMeshWireframe;
+                                    ui.close_menu();
+                                }
+                            }
+                            RibbonTab::Assembly | RibbonTab::Drawing => {
+                                if ui
+                                    .button(tr(
+                                        lang,
+                                        "Zurück zum 3D-Viewport",
+                                        "Back to 3D Viewport",
+                                    ))
+                                    .clicked()
+                                {
+                                    *center_mode = CenterMode::Viewport3D;
+                                    *ribbon_tab = RibbonTab::Features;
+                                    ui.close_menu();
+                                }
+                            }
+                            RibbonTab::Engineering => {
+                                for (de, en, mode) in [
+                                    ("FEM (Intern)", "FEM (Internal)", CenterMode::Fem),
+                                    ("Messlabor & Wuchten", "Metrology & Balancing", CenterMode::Metrology),
+                                    ("CalculiX & Toleranz", "CalculiX & Tolerance", CenterMode::CalculixLab),
+                                    ("OpenFOAM CFD (KSS)", "OpenFOAM CFD", CenterMode::OpenFoamLab),
+                                    ("Bauteil-Optimierer", "Part Optimizer", CenterMode::Optimize),
+                                    ("CAM", "CAM", CenterMode::Cam),
+                                    ("Parameter", "Parameters", CenterMode::Parameters),
+                                ] {
+                                    if ui.button(tr(lang, de, en)).clicked() {
+                                        *center_mode = mode;
+                                        ui.close_menu();
+                                    }
+                                }
+                            }
+                        }
+                    });
+                },
+            );
         });
 
     action
@@ -3020,5 +3794,458 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn c19c7_bug14_ribbon_fits_1600_and_exposes_overflow_menu_at_1600_1024_900() {
+        use egui::Vec2;
+
+        fn collect_texts_with_clip(out: &egui::FullOutput) -> Vec<(String, Rect, Rect)> {
+            fn walk(shape: &egui::Shape, clip: Rect, acc: &mut Vec<(String, Rect, Rect)>) {
+                match shape {
+                    egui::Shape::Text(ts) => {
+                        let rect = ts.galley.rect.translate(ts.pos.to_vec2());
+                        acc.push((ts.galley.text().to_string(), rect, clip));
+                    }
+                    egui::Shape::Vec(list) => {
+                        for s in list {
+                            walk(s, clip, acc);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut acc = Vec::new();
+            for clipped in &out.shapes {
+                walk(&clipped.shape, clipped.clip_rect, &mut acc);
+            }
+            acc
+        }
+
+        let mut ctrl = DocumentController::new(PartDocument::sample_hainbuch_flange());
+        for (w, h) in [(1600.0_f32, 900.0_f32), (1024.0, 640.0), (900.0, 600.0)] {
+            let ctx = egui::Context::default();
+            let mut ribbon_tab = RibbonTab::Features;
+            let mut center_mode = CenterMode::Viewport3D;
+            let mut panels = PanelVisibility::default();
+            let camera = OrbitCamera::default();
+            let mut display_mode = DisplayMode::ShadedWithEdges;
+            let mut show_mesh_wf = false;
+            let mut show_planes = true;
+            let mut show_plane_labels = true;
+            let mut show_grid = true;
+            let mut selection = SelectionEngine::default();
+            let mut section = SectionViewManager::default();
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                ..Default::default()
+            };
+            let mut out = Default::default();
+            for _ in 0..2 {
+                out = ctx.run(raw.clone(), |ctx| {
+                    let _ = draw_command_ribbon(
+                        ctx,
+                        &mut ctrl,
+                        &mut ribbon_tab,
+                        &mut center_mode,
+                        &mut panels,
+                        &camera,
+                        &mut display_mode,
+                        &mut show_mesh_wf,
+                        &mut show_planes,
+                        &mut show_plane_labels,
+                        &mut show_grid,
+                        None,
+                        SketchTool::Line,
+                        None,
+                        None,
+                        false,
+                        None,
+                        ViewportTool::Select,
+                        &mut selection,
+                        &mut section,
+                        false,
+                        false,
+                    );
+                });
+            }
+            let texts = collect_texts_with_clip(&out);
+            let toolbar_texts: Vec<&(String, Rect, Rect)> = texts
+                .iter()
+                .filter(|(_, r, _)| r.center().y >= 60.0 && r.center().y <= 125.0)
+                .collect();
+
+            // Check that at 1600px, ALL standard Features buttons fit cleanly without clipping,
+            // AND at 1024/900px an explicit visible "Mehr »" overflow menu button is rendered inside screen bounds!
+            if w >= 1599.0 {
+                for must_fit in [
+                    "Austragen",
+                    "Schnitt",
+                    "Rotation",
+                    "Bohrung",
+                    "Gewinde",
+                    "Verrundung",
+                    "Fase",
+                    "Wandung",
+                    "Rippe",
+                    "Loft",
+                    "Sweep",
+                    "Spiegeln",
+                    "Muster",
+                ] {
+                    let hit = toolbar_texts
+                        .iter()
+                        .find(|(t, _, _)| t == must_fit)
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "Primary button '{must_fit}' missing at {w}x{h}: {toolbar_texts:?}"
+                            )
+                        });
+                    assert!(
+                        hit.1.right() <= hit.2.right() + 1.0 && hit.1.right() <= w + 1.0,
+                        "Button '{must_fit}' clipped at {w}x{h}: {:?} vs clip {:?}",
+                        hit.1,
+                        hit.2
+                    );
+                }
+            }
+
+            let mehr = toolbar_texts
+                .iter()
+                .find(|(t, _, _)| t.contains("Mehr"))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "Explicit 'Mehr »' overflow menu button MUST be visible at {w}x{h}! Got toolbar: {toolbar_texts:?}"
+                    )
+                });
+            assert!(
+                mehr.1.left() >= 0.0 && mehr.1.right() <= w + 1.0,
+                "'Mehr »' overflow button clipped outside screen bounds at {w}x{h}: {:?}",
+                mehr.1
+            );
+
+            // At 1600x900, verify ZERO rendered toolbar buttons clip past their own scroll clip rect!
+            if w >= 1599.0 {
+                for (lbl, rect, clip) in &toolbar_texts {
+                    assert!(
+                        rect.left() >= clip.left() - 1.0 && rect.right() <= clip.right() + 1.5,
+                        "Toolbar item '{lbl}' clipped at 1600x900: rect={rect:?}, clip={clip:?}"
+                    );
+                }
+            }
+
+            // Open 'Mehr »' overflow menu and verify every secondary/off-screen command is reachable!
+            let mehr_pos = mehr.1.center();
+            let mut click_raw = raw.clone();
+            click_raw.events.push(egui::Event::PointerMoved(mehr_pos));
+            click_raw.events.push(egui::Event::PointerButton {
+                pos: mehr_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            click_raw.events.push(egui::Event::PointerButton {
+                pos: mehr_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = ctx.run(click_raw, |ctx| {
+                let _ = draw_command_ribbon(
+                    ctx,
+                    &mut ctrl,
+                    &mut ribbon_tab,
+                    &mut center_mode,
+                    &mut panels,
+                    &camera,
+                    &mut display_mode,
+                    &mut show_mesh_wf,
+                    &mut show_planes,
+                    &mut show_plane_labels,
+                    &mut show_grid,
+                    None,
+                    SketchTool::Line,
+                    None,
+                    None,
+                    false,
+                    None,
+                    ViewportTool::Select,
+                    &mut selection,
+                    &mut section,
+                    false,
+                    false,
+                );
+            });
+            let out_more = ctx.run(raw, |ctx| {
+                let _ = draw_command_ribbon(
+                    ctx,
+                    &mut ctrl,
+                    &mut ribbon_tab,
+                    &mut center_mode,
+                    &mut panels,
+                    &camera,
+                    &mut display_mode,
+                    &mut show_mesh_wf,
+                    &mut show_planes,
+                    &mut show_plane_labels,
+                    &mut show_grid,
+                    None,
+                    SketchTool::Line,
+                    None,
+                    None,
+                    false,
+                    None,
+                    ViewportTool::Select,
+                    &mut selection,
+                    &mut section,
+                    false,
+                    false,
+                );
+            });
+            let popup_texts = collect_texts_with_clip(&out_more);
+            for expected_overflow_cmd in [
+                "Fläche verschieben",
+                "Geometrie heilen",
+                "3D-Gravur",
+                "Stahlbau",
+                "Rohrleitung",
+                "Norm-Bibliothek",
+            ] {
+                assert!(
+                    popup_texts.iter().any(|(t, _, _)| t == expected_overflow_cmd),
+                    "Overflow menu 'Mehr »' missing '{expected_overflow_cmd}' at {w}x{h}! Got: {popup_texts:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn c19c7_bug16_english_mode_translates_menus_ribbon_statusbar_and_marks_partial_en() {
+        use crate::ui::status_bar::{draw_status_bar_with_level, StatusToastLevel};
+        use crate::ui::UiLanguage;
+        use crate::viewport::MeshBvh;
+        use egui::Vec2;
+
+        fn collect_texts(out: &egui::FullOutput) -> Vec<(String, Rect)> {
+            fn walk(shape: &egui::Shape, acc: &mut Vec<(String, Rect)>) {
+                match shape {
+                    egui::Shape::Text(ts) => {
+                        let rect = ts.galley.rect.translate(ts.pos.to_vec2());
+                        acc.push((ts.galley.text().to_string(), rect));
+                    }
+                    egui::Shape::Vec(list) => {
+                        for s in list {
+                            walk(s, acc);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut acc = Vec::new();
+            for clipped in &out.shapes {
+                walk(&clipped.shape, &mut acc);
+            }
+            acc
+        }
+
+        let mut ctrl = DocumentController::new(PartDocument::sample_hainbuch_flange());
+        let ctx = egui::Context::default();
+        let mut ribbon_tab = RibbonTab::Features;
+        let mut center_mode = CenterMode::Viewport3D;
+        let mut panels = PanelVisibility {
+            ui_lang: UiLanguage::En,
+            ..Default::default()
+        };
+        crate::ui::i18n::set_active_language(UiLanguage::En);
+        let camera = OrbitCamera::default();
+        let mut display_mode = DisplayMode::ShadedWithEdges;
+        let mut show_mesh_wf = false;
+        let mut show_planes = true;
+        let mut show_plane_labels = true;
+        let mut show_grid = true;
+        let mut selection = SelectionEngine::default();
+        let mut section = SectionViewManager::default();
+        let bvh = MeshBvh::default();
+
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 800.0))),
+            ..Default::default()
+        };
+
+        let out = ctx.run(raw.clone(), |ctx| {
+            let _ = draw_command_ribbon(
+                ctx,
+                &mut ctrl,
+                &mut ribbon_tab,
+                &mut center_mode,
+                &mut panels,
+                &camera,
+                &mut display_mode,
+                &mut show_mesh_wf,
+                &mut show_planes,
+                &mut show_plane_labels,
+                &mut show_grid,
+                None,
+                SketchTool::Line,
+                None,
+                None,
+                false,
+                None,
+                ViewportTool::Select,
+                &mut selection,
+                &mut section,
+                false,
+                false,
+            );
+            draw_status_bar_with_level(
+                ctx,
+                &ctrl,
+                &mut panels,
+                None,
+                false,
+                None,
+                ViewportTool::Select,
+                &selection,
+                None,
+                None,
+                None,
+                &bvh,
+                "Ready",
+                "Metal",
+                0,
+                StatusToastLevel::Info,
+            );
+        });
+        let texts = collect_texts(&out);
+
+        // Open "File" menu to inspect submenu items
+        let file_rect = texts
+            .iter()
+            .find(|(t, _)| t == "File")
+            .expect("File menu in EN mode")
+            .1;
+        let mut click_raw = raw.clone();
+        let pos = file_rect.center();
+        click_raw.events.push(egui::Event::PointerMoved(pos));
+        click_raw.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        click_raw.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(click_raw, |ctx| {
+            let _ = draw_command_ribbon(
+                ctx,
+                &mut ctrl,
+                &mut ribbon_tab,
+                &mut center_mode,
+                &mut panels,
+                &camera,
+                &mut display_mode,
+                &mut show_mesh_wf,
+                &mut show_planes,
+                &mut show_plane_labels,
+                &mut show_grid,
+                None,
+                SketchTool::Line,
+                None,
+                None,
+                false,
+                None,
+                ViewportTool::Select,
+                &mut selection,
+                &mut section,
+                false,
+                false,
+            );
+        });
+        let out_menu = ctx.run(raw, |ctx| {
+            let _ = draw_command_ribbon(
+                ctx,
+                &mut ctrl,
+                &mut ribbon_tab,
+                &mut center_mode,
+                &mut panels,
+                &camera,
+                &mut display_mode,
+                &mut show_mesh_wf,
+                &mut show_planes,
+                &mut show_plane_labels,
+                &mut show_grid,
+                None,
+                SketchTool::Line,
+                None,
+                None,
+                false,
+                None,
+                ViewportTool::Select,
+                &mut selection,
+                &mut section,
+                false,
+                false,
+            );
+            draw_status_bar_with_level(
+                ctx,
+                &ctrl,
+                &mut panels,
+                None,
+                false,
+                None,
+                ViewportTool::Select,
+                &selection,
+                None,
+                None,
+                None,
+                &bvh,
+                "Ready",
+                "Metal",
+                0,
+                StatusToastLevel::Info,
+            );
+        });
+        crate::ui::i18n::set_active_language(UiLanguage::De);
+        let menu_texts = collect_texts(&out_menu);
+
+        // 1. File menu items MUST be translated to English
+        assert!(
+            menu_texts.iter().any(|(t, _)| t.contains("Open (.hcad)")),
+            "EN File menu must translate Open (.hcad), got: {menu_texts:?}"
+        );
+        assert!(
+            menu_texts.iter().any(|(t, _)| t.contains("Save (.hcad)")),
+            "EN File menu must translate Save (.hcad), got: {menu_texts:?}"
+        );
+        assert!(
+            menu_texts.iter().any(|(t, _)| t == "Export"),
+            "EN File menu must translate Export, got: {menu_texts:?}"
+        );
+        // 2. Primary Ribbon commands MUST be translated to English
+        assert!(
+            menu_texts.iter().any(|(t, _)| t == "Extrude"),
+            "EN Features ribbon must translate Austragen -> Extrude, got: {menu_texts:?}"
+        );
+        assert!(
+            menu_texts.iter().any(|(t, _)| t == "Fillet"),
+            "EN Features ribbon must translate Verrundung -> Fillet, got: {menu_texts:?}"
+        );
+        // 3. StatusBar MUST translate core labels AND show honest partial-EN indicator "EN*"
+        assert!(
+            menu_texts.iter().any(|(t, _)| t == "Part Mode"),
+            "EN StatusBar must show 'Part Mode', got: {menu_texts:?}"
+        );
+        assert!(
+            menu_texts.iter().any(|(t, _)| t.starts_with("Selection:")),
+            "EN StatusBar must show 'Selection:', got: {menu_texts:?}"
+        );
+        assert!(
+            menu_texts.iter().any(|(t, _)| t == "EN*"),
+            "EN StatusBar language pill must honestly display 'EN*' for partial translation, got: {menu_texts:?}"
+        );
     }
 }

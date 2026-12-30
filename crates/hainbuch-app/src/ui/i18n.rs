@@ -635,10 +635,28 @@ pub enum UiLanguage {
 
 impl UiLanguage {
     /// Two-letter uppercase language code (`"DE"` or `"EN"`).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn code(self) -> &'static str {
         match self {
             UiLanguage::De => "DE",
             UiLanguage::En => "EN",
+        }
+    }
+
+    /// Honest status-bar pill label (`"DE"` or `"EN*"` indicating partial EN coverage where
+    /// specialist FEM/CAM/workholding panels remain partially German).
+    pub fn pill_label(self) -> &'static str {
+        match self {
+            UiLanguage::De => "DE",
+            UiLanguage::En => "EN*",
+        }
+    }
+
+    /// Explicit tooltip explaining language switch & honest partial-EN status.
+    pub fn pill_tooltip(self) -> &'static str {
+        match self {
+            UiLanguage::De => "Sprache umschalten: DE <-> EN (EN*: Kern-UI Englisch; Fach-Module FEM/CAM/Spanntechnik teilweise DE)",
+            UiLanguage::En => "English (partial — core UI EN; specialist FEM/CAM/workholding panels partially DE) — click to switch DE <-> EN",
         }
     }
 
@@ -966,8 +984,100 @@ pub fn drag_length_mm_prefixed(
     drag_length_mm_precision(ui, mm, prefix, speed_mm, range_mm, 2)
 }
 
-/// Bidirectional unit-aware length `egui::DragValue` with configurable metric decimal places
-/// (e.g. `decimals_mm = 3` for micron-level GD&T tolerances like `0.005 mm` / `0.0002 in`).
+#[derive(Debug, Clone, Default)]
+struct DragLengthEditState {
+    editing: bool,
+    buf: String,
+    error_msg: Option<String>,
+}
+
+fn validate_drag_length_input_mm(
+    raw: &str,
+    prefix: &str,
+    unit: UnitSystem,
+    range_mm: &RangeInclusive<f64>,
+    decimals_mm: usize,
+) -> Result<f64, String> {
+    let lang = active_language();
+    let prefix_trimmed = prefix.trim();
+    let cleaned = if !prefix_trimmed.is_empty() {
+        raw.trim()
+            .strip_prefix(prefix_trimmed)
+            .unwrap_or(raw)
+            .trim()
+    } else {
+        raw.trim()
+    };
+    if cleaned.is_empty() {
+        return Err(tr(
+            lang,
+            "Ungültige Eingabe: Wert darf nicht leer sein.",
+            "Invalid input: value must not be empty.",
+        )
+        .to_string());
+    }
+    let Some(parsed_mm) = parse_length_to_mm(cleaned, unit) else {
+        return Err(match lang {
+            UiLanguage::De => format!("Ungültige Zahl '{cleaned}' (z. B. 60 oder 60,5 mm)."),
+            UiLanguage::En => format!("Invalid number '{cleaned}' (e.g. 60 or 60.5 mm)."),
+        });
+    };
+    if !parsed_mm.is_finite() {
+        return Err(tr(
+            lang,
+            "Ungültiger Zahlenwert (NaN / Unendlich nicht zulässig).",
+            "Invalid numeric value (NaN / Infinity not allowed).",
+        )
+        .to_string());
+    }
+    let min_mm = *range_mm.start();
+    let max_mm = *range_mm.end();
+    let dec = match unit {
+        UnitSystem::Mm => decimals_mm,
+        UnitSystem::Inch => decimals_mm + 1,
+    };
+    let min_disp = unit.display_from_mm(min_mm);
+    let max_disp = unit.display_from_mm(max_mm);
+    let suf = unit.length_suffix();
+    if parsed_mm < min_mm - 1e-9 {
+        if min_mm > 0.0 && parsed_mm <= 0.0 {
+            return Err(match lang {
+                UiLanguage::De => format!(
+                    "Ungültiger Wert '{cleaned}': muss > 0 sein ({min_disp:.dec$}..{max_disp:.dec$} {suf})."
+                ),
+                UiLanguage::En => format!(
+                    "Invalid value '{cleaned}': must be > 0 ({min_disp:.dec$}..{max_disp:.dec$} {suf})."
+                ),
+            });
+        }
+        return Err(match lang {
+            UiLanguage::De => {
+                format!("Ungültiger Wert '{cleaned}': Minimum ist {min_disp:.dec$} {suf}.")
+            }
+            UiLanguage::En => {
+                format!("Invalid value '{cleaned}': minimum is {min_disp:.dec$} {suf}.")
+            }
+        });
+    }
+    if parsed_mm > max_mm + 1e-9 {
+        return Err(match lang {
+            UiLanguage::De => {
+                format!("Ungültiger Wert '{cleaned}': Maximum ist {max_disp:.dec$} {suf}.")
+            }
+            UiLanguage::En => {
+                format!("Invalid value '{cleaned}': maximum is {max_disp:.dec$} {suf}.")
+            }
+        });
+    }
+    Ok(parsed_mm.clamp(min_mm, max_mm))
+}
+
+/// Bidirectional unit-aware length numeric control (`Drag` OR click-to-type with strict Enter validation):
+/// - Displays and accepts numeric input in `mm` (MMGS) or `in` (IPS)
+/// - Parses explicit suffixes (`"10 in"`, `"3/8 in"`, `"1 - 1/2 in"`, `"25.4 mm"`, `"2 cm"`) in ANY unit mode
+/// - Preserves keyboard focus cleanly across frames while typing (NEVER emits premature `changed()` mid-typing!)
+/// - Commits on `Enter` (or focus loss) and displays an explicit red validation error on invalid/out-of-range input
+///   instead of silently discarding or clamping!
 pub fn drag_length_mm_precision(
     ui: &mut egui::Ui,
     mm: &mut f64,
@@ -978,10 +1088,10 @@ pub fn drag_length_mm_precision(
 ) -> egui::Response {
     let unit = active_unit_system();
     let f = unit.factor_from_mm();
-    let mut disp = unit.display_from_mm(*mm);
-    let min_d = *range_mm.start() * f;
-    let max_d = *range_mm.end() * f;
-    let speed_d = (speed_mm * f).max(1e-5);
+    let old_mm = *mm;
+    let disp = unit.display_from_mm(old_mm);
+    let min_mm = *range_mm.start();
+    let max_mm = *range_mm.end();
     let suffix = match unit {
         UnitSystem::Mm => " mm",
         UnitSystem::Inch => " in",
@@ -990,31 +1100,139 @@ pub fn drag_length_mm_precision(
         UnitSystem::Mm => decimals_mm,
         UnitSystem::Inch => decimals_mm + 1,
     };
-    let prefix_owned = prefix.trim().to_string();
-    let mut dv = egui::DragValue::new(&mut disp)
-        .speed(speed_d)
-        .range(min_d..=max_d)
-        .fixed_decimals(decimals)
-        .suffix(suffix)
-        .update_while_editing(false)
-        .custom_parser(move |text| {
-            let cleaned = if !prefix_owned.is_empty() {
-                text.trim()
-                    .strip_prefix(prefix_owned.as_str())
-                    .unwrap_or(text)
+
+    let mut value_committed = false;
+    let mut scope_resp = ui
+        .vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            // Derive a unique, frame-stable ID from this `ui.vertical` child scope's auto-ID salt
+            // (`unique_id + 1`). Because `ui.vertical` advances its parent's auto-ID counter by
+            // exactly 1 regardless of child widgets inside (Button vs TextEdit + optional error
+            // label), sibling `drag_length_mm*` controls — both across separate `ui.horizontal`
+            // rows AND inside the same `ui.horizontal` row, even with identical prefixes — NEVER
+            // collide and NEVER shift IDs when an earlier sibling edits or shows a red error.
+            let state_id = ui.auto_id_with("hainbuch_drag_len_state");
+            let edit_id = state_id.with("edit");
+
+            let mut state = ui
+                .data_mut(|d| d.get_temp::<DragLengthEditState>(state_id))
+                .unwrap_or_default();
+
+            let has_edit_focus = ui.memory(|m| m.has_focus(edit_id));
+            if !state.editing && has_edit_focus {
+                state.editing = true;
+                state.buf = format!("{disp:.decimals$}");
+                state.error_msg = None;
+            }
+
+            if state.editing {
+                let text_style = ui.style().drag_value_text_style.clone();
+                let desired_w = ui.spacing().interact_size.x.clamp(76.0, 140.0);
+                let te_resp = ui.add(
+                    egui::TextEdit::singleline(&mut state.buf)
+                        .id(edit_id)
+                        .clip_text(false)
+                        .margin(ui.spacing().button_padding)
+                        .min_size(ui.spacing().interact_size)
+                        .desired_width(desired_w)
+                        .font(text_style),
+                );
+                let escape_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+                if escape_pressed {
+                    state.editing = false;
+                    state.error_msg = None;
+                    ui.memory_mut(|m| m.surrender_focus(edit_id));
+                } else if enter_pressed || te_resp.lost_focus() {
+                    match validate_drag_length_input_mm(
+                        &state.buf,
+                        prefix,
+                        unit,
+                        &range_mm,
+                        decimals_mm,
+                    ) {
+                        Ok(new_mm) => {
+                            if (new_mm - old_mm).abs() > 1e-12 {
+                                *mm = new_mm;
+                                value_committed = true;
+                            }
+                            state.editing = false;
+                            state.error_msg = None;
+                            ui.memory_mut(|m| m.surrender_focus(edit_id));
+                        }
+                        Err(err_msg) => {
+                            state.editing = false;
+                            state.error_msg = Some(err_msg);
+                            ui.memory_mut(|m| m.surrender_focus(edit_id));
+                        }
+                    }
+                } else if te_resp.changed() {
+                    state.error_msg = None;
+                }
             } else {
-                text
-            };
-            parse_length_to_mm(cleaned, unit).map(|parsed_mm| unit.display_from_mm(parsed_mm))
-        });
-    if !prefix.is_empty() {
-        dv = dv.prefix(prefix);
+                let text_style = ui.style().drag_value_text_style.clone();
+                let display_text = format!("{prefix}{disp:.decimals$}{suffix}");
+                let btn =
+                    egui::Button::new(egui::RichText::new(display_text).text_style(text_style))
+                        .wrap_mode(egui::TextWrapMode::Extend)
+                        .sense(egui::Sense::click_and_drag())
+                        .min_size(ui.spacing().interact_size);
+                let btn_resp = ui
+                    .add(btn)
+                    .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+
+                if btn_resp.clicked() {
+                    let initial_buf = format!("{disp:.decimals$}");
+                    let char_len = initial_buf.chars().count();
+                    state.editing = true;
+                    state.buf = initial_buf;
+                    state.error_msg = None;
+                    ui.memory_mut(|m| m.request_focus(edit_id));
+                    let mut te_state =
+                        egui::TextEdit::load_state(ui.ctx(), edit_id).unwrap_or_default();
+                    te_state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::two(
+                            egui::text::CCursor::default(),
+                            egui::text::CCursor::new(char_len),
+                        )));
+                    te_state.store(ui.ctx(), edit_id);
+                } else if btn_resp.dragged() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    let shift = ui.input(|i| i.modifiers.shift_only());
+                    let mdelta = btn_resp.drag_delta();
+                    let delta_pts = (mdelta.x - mdelta.y) as f64;
+                    let step_mm = if shift { speed_mm * 0.1 } else { speed_mm };
+                    let delta_mm = delta_pts * step_mm.max(1e-5 / f.max(1e-9));
+                    if delta_mm.abs() > 0.0 {
+                        let new_mm = (old_mm + delta_mm).clamp(min_mm, max_mm);
+                        if (new_mm - old_mm).abs() > 1e-12 {
+                            *mm = new_mm;
+                            value_committed = true;
+                            state.error_msg = None;
+                        }
+                    }
+                }
+            }
+
+            if let Some(ref err_msg) = state.error_msg {
+                let tk = crate::ui::theme::active_theme_tokens();
+                ui.label(
+                    egui::RichText::new(err_msg)
+                        .small()
+                        .color(tk.accent_primary),
+                );
+            }
+
+            ui.data_mut(|d| d.insert_temp(state_id, state));
+        })
+        .response;
+
+    if value_committed {
+        scope_resp.mark_changed();
     }
-    let resp = ui.add(dv);
-    if resp.changed() {
-        *mm = unit.to_mm(disp);
-    }
-    resp
+    scope_resp
 }
 
 /// Parses a user-typed force string (`"500 N"`, `"100 lbf"`, `"2.5 kN"`, or bare number in `default_unit`)
@@ -1337,6 +1555,284 @@ mod tests {
         assert_eq!(
             display_version_about_subtitle(),
             declared.expected_about_subtitle()
+        );
+    }
+
+    #[test]
+    fn c19c7_bug1_sibling_drag_length_controls_independent_ids_across_and_within_rows() {
+        use egui::{Pos2, Rect, Vec2};
+
+        fn collect_texts(out: &egui::FullOutput) -> Vec<(String, Rect)> {
+            fn walk(shape: &egui::Shape, acc: &mut Vec<(String, Rect)>) {
+                match shape {
+                    egui::Shape::Text(ts) => {
+                        let rect = ts.galley.rect.translate(ts.pos.to_vec2());
+                        acc.push((ts.galley.text().to_string(), rect));
+                    }
+                    egui::Shape::Vec(list) => {
+                        for s in list {
+                            walk(s, acc);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut acc = Vec::new();
+            for clipped in &out.shapes {
+                walk(&clipped.shape, &mut acc);
+            }
+            acc
+        }
+
+        fn base_raw(time: f64) -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0))),
+                time: Some(time),
+                ..Default::default()
+            }
+        }
+
+        set_active_unit_system(UnitSystem::Mm);
+        set_active_language(UiLanguage::De);
+
+        let ctx = egui::Context::default();
+        let mut diam = 10.0_f64;
+        let mut depth = 10.0_f64;
+        let mut x_val = 1.0_f64;
+        let mut y_val = 2.0_f64;
+        let mut z_val = 3.0_f64;
+        let mut bare_a = 4.0_f64;
+        let mut bare_b = 5.0_f64;
+
+        let run_panel = |ctx: &egui::Context,
+                         raw: egui::RawInput,
+                         diam: &mut f64,
+                         depth: &mut f64,
+                         x_val: &mut f64,
+                         y_val: &mut f64,
+                         z_val: &mut f64,
+                         bare_a: &mut f64,
+                         bare_b: &mut f64|
+         -> egui::FullOutput {
+            ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    // Separate ui.horizontal rows (exact FeatureWorks Hole Edit layout)
+                    ui.horizontal(|ui| {
+                        ui.label("Ziel-Durchmesser:");
+                        drag_length_mm_precision(ui, diam, "Ø ", 0.1, 0.5..=200.0, 3);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Ziel-Tiefe:");
+                        drag_length_mm_precision(ui, depth, "T ", 0.1, 0.5..=200.0, 3);
+                    });
+                    // Same ui.horizontal row with X/Y/Z prefixes
+                    ui.horizontal(|ui| {
+                        drag_length_mm_precision(ui, x_val, "X ", 0.1, -500.0..=500.0, 2);
+                        drag_length_mm_precision(ui, y_val, "Y ", 0.1, -500.0..=500.0, 2);
+                        drag_length_mm_precision(ui, z_val, "Z ", 0.1, -500.0..=500.0, 2);
+                    });
+                    // Same ui.horizontal row with IDENTICAL empty "" prefixes!
+                    ui.horizontal(|ui| {
+                        drag_length_mm_precision(ui, bare_a, "", 0.1, 0.1..=500.0, 2);
+                        drag_length_mm_precision(ui, bare_b, "", 0.1, 0.1..=500.0, 2);
+                    });
+                });
+            })
+        };
+
+        let click_and_type = |ctx: &egui::Context,
+                              t0: f64,
+                              target_text: &str,
+                              typed: &str,
+                              diam: &mut f64,
+                              depth: &mut f64,
+                              x_val: &mut f64,
+                              y_val: &mut f64,
+                              z_val: &mut f64,
+                              bare_a: &mut f64,
+                              bare_b: &mut f64|
+         -> egui::FullOutput {
+            let out_pre = run_panel(
+                ctx,
+                base_raw(t0),
+                diam,
+                depth,
+                x_val,
+                y_val,
+                z_val,
+                bare_a,
+                bare_b,
+            );
+            let texts = collect_texts(&out_pre);
+            let pos = texts
+                .iter()
+                .find(|(t, _)| t == target_text)
+                .unwrap_or_else(|| panic!("Expected widget '{target_text}' in {texts:?}"))
+                .1
+                .center();
+            let mut click = base_raw(t0 + 0.05);
+            click.events.push(egui::Event::PointerMoved(pos));
+            click.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            click.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = run_panel(ctx, click, diam, depth, x_val, y_val, z_val, bare_a, bare_b);
+
+            let mut enter = base_raw(t0 + 0.10);
+            enter.events.push(egui::Event::Text(typed.to_string()));
+            enter.events.push(egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let out_commit =
+                run_panel(ctx, enter, diam, depth, x_val, y_val, z_val, bare_a, bare_b);
+            // Settle one frame so any error label / committed value renders cleanly
+            let _ = &out_commit;
+            run_panel(
+                ctx,
+                base_raw(t0 + 0.15),
+                diam,
+                depth,
+                x_val,
+                y_val,
+                z_val,
+                bare_a,
+                bare_b,
+            )
+        };
+
+        // 1. Click Depth ("T 10.000 mm") in row 2, type "9.0" + Enter -> ONLY depth changes!
+        let _ = click_and_type(
+            &ctx,
+            0.1,
+            "T 10.000 mm",
+            "9.0",
+            &mut diam,
+            &mut depth,
+            &mut x_val,
+            &mut y_val,
+            &mut z_val,
+            &mut bare_a,
+            &mut bare_b,
+        );
+        assert!(
+            (depth - 9.0).abs() < 1e-9,
+            "depth must commit 9.0, got {depth}"
+        );
+        assert!(
+            (diam - 10.0).abs() < 1e-9,
+            "diameter must stay untouched at 10.0, got {diam}"
+        );
+
+        // 2. Click Diameter ("Ø 10.000 mm") in row 1, type invalid "abc" + Enter (renders red error
+        //    label inside row 1!), THEN click Depth ("T 9.000 mm") in row 2 and type "25.0" + Enter!
+        let out_err = click_and_type(
+            &ctx,
+            0.4,
+            "Ø 10.000 mm",
+            "abc",
+            &mut diam,
+            &mut depth,
+            &mut x_val,
+            &mut y_val,
+            &mut z_val,
+            &mut bare_a,
+            &mut bare_b,
+        );
+        let err_texts = collect_texts(&out_err);
+        assert!(
+            err_texts
+                .iter()
+                .any(|(t, _)| t.to_lowercase().contains("ungültig")),
+            "Expected red validation error under row 1 diameter: {err_texts:?}"
+        );
+        assert!((diam - 10.0).abs() < 1e-9);
+
+        let _ = click_and_type(
+            &ctx,
+            0.7,
+            "T 9.000 mm",
+            "25.0",
+            &mut diam,
+            &mut depth,
+            &mut x_val,
+            &mut y_val,
+            &mut z_val,
+            &mut bare_a,
+            &mut bare_b,
+        );
+        assert!(
+            (depth - 25.0).abs() < 1e-9,
+            "row 2 depth must commit 25.0 even while row 1 shows error label, got {depth}"
+        );
+        assert!((diam - 10.0).abs() < 1e-9);
+
+        // 3. Same ui.horizontal row (X / Y / Z): edit Y -> ONLY Y changes!
+        let _ = click_and_type(
+            &ctx,
+            1.0,
+            "Y 2.00 mm",
+            "12.5",
+            &mut diam,
+            &mut depth,
+            &mut x_val,
+            &mut y_val,
+            &mut z_val,
+            &mut bare_a,
+            &mut bare_b,
+        );
+        assert!((x_val - 1.0).abs() < 1e-9);
+        assert!(
+            (y_val - 12.5).abs() < 1e-9,
+            "Y must commit 12.5, got {y_val}"
+        );
+        assert!((z_val - 3.0).abs() < 1e-9);
+
+        // 4. Same ui.horizontal row with IDENTICAL "" prefixes: put error on sibling #1, then edit sibling #2!
+        let _ = click_and_type(
+            &ctx,
+            1.3,
+            "4.00 mm",
+            "abc",
+            &mut diam,
+            &mut depth,
+            &mut x_val,
+            &mut y_val,
+            &mut z_val,
+            &mut bare_a,
+            &mut bare_b,
+        );
+        let _ = click_and_type(
+            &ctx,
+            1.6,
+            "5.00 mm",
+            "18.25",
+            &mut diam,
+            &mut depth,
+            &mut x_val,
+            &mut y_val,
+            &mut z_val,
+            &mut bare_a,
+            &mut bare_b,
+        );
+        assert!(
+            (bare_a - 4.0).abs() < 1e-9,
+            "bare_a must stay 4.0, got {bare_a}"
+        );
+        assert!(
+            (bare_b - 18.25).abs() < 1e-9,
+            "bare_b (same row, identical empty prefix, sibling #1 has error) must commit 18.25, got {bare_b}"
         );
     }
 }

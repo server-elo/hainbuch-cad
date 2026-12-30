@@ -117,6 +117,35 @@ pub fn resolve_pbr_params(material: MaterialKind, override_pbr: Option<(f32, f32
     [m.clamp(0.0, 1.0), r.clamp(0.04, 1.0), 0.0, 0.0]
 }
 
+/// Theme-calibrated 3D studio lighting profile ensuring metallic CAD parts stay bright and
+/// well-separated across `Light`, `Dark`, and `HighContrast` themes (never turning flat dark grey
+/// after switching themes).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StudioLightingProfile {
+    /// Multiplicative studio IBL / hemisphere-fill / rim boost (`>= 1.0`).
+    pub studio_boost: f32,
+    /// B-Rep wireframe edge luminance lift factor (`0.0` in Light, `> 0.0` in Dark/HighContrast).
+    pub edge_lift: f32,
+}
+
+/// Resolves the balanced 3D studio lighting profile for the active desktop [`ThemeMode`].
+pub fn studio_lighting_for_theme(mode: crate::ui::theme::ThemeMode) -> StudioLightingProfile {
+    match mode {
+        crate::ui::theme::ThemeMode::Light => StudioLightingProfile {
+            studio_boost: 1.0,
+            edge_lift: 0.0,
+        },
+        crate::ui::theme::ThemeMode::Dark => StudioLightingProfile {
+            studio_boost: 1.24,
+            edge_lift: 0.42,
+        },
+        crate::ui::theme::ThemeMode::HighContrast => StudioLightingProfile {
+            studio_boost: 1.32,
+            edge_lift: 0.56,
+        },
+    }
+}
+
 /// Builds deduplicated triangle-edge line segments from a `RenderMesh` for the
 /// live Mesh-Wireframe inspection overlay.
 pub fn build_triangle_wireframe_segments(mesh: &RenderMesh) -> Vec<([f32; 3], [f32; 3])> {
@@ -150,11 +179,11 @@ pub fn build_triangle_wireframe_segments(mesh: &RenderMesh) -> Vec<([f32; 3], [f
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct CadUniforms {
     view_proj: [[f32; 4]; 4],
-    eye_pos: [f32; 4],
-    base_color: [f32; 4],      // rgb + alpha
-    cap_color: [f32; 4],       // rgb = section cap tint, w = ghost_mode (1.0 = preview ghost)
-    pbr_params: [f32; 4],      // x = metalness (0..1), y = roughness (0.04..1), z/w = reserved
-    hover_counts: [u32; 4],    // x=hover_face, y=hover_edge, z=num_sel_faces, w=num_sel_edges
+    eye_pos: [f32; 4], // xyz = camera eye, w = dark/hc B-Rep edge luminance lift (0..0.65)
+    base_color: [f32; 4], // rgb + alpha
+    cap_color: [f32; 4], // rgb = section cap tint, w = ghost_mode (1.0 = preview ghost)
+    pbr_params: [f32; 4], // x = metalness (0..1), y = roughness (0.04..1), z = studio_boost, w = srgb_encode (0/1)
+    hover_counts: [u32; 4], // x=hover_face, y=hover_edge, z=num_sel_faces, w=num_sel_edges
     cap_body_flags: [u32; 4], // x=num_cap_faces, y=body_selected (0/1), z=fem_heatmap (0/1), w=diag
     sel_faces: [[u32; 4]; 16], // 64 selected face IDs (packed as 16 x vec4<u32>)
     sel_edges: [[u32; 4]; 16], // 64 selected edge IDs (packed as 16 x vec4<u32>)
@@ -275,15 +304,16 @@ fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
 
 fn studio_env_sample(refl_dir: vec3<f32>) -> vec3<f32> {
     let y = clamp(refl_dir.y, -1.0, 1.0);
-    let zenith = vec3<f32>(0.91, 0.93, 0.96);
-    let horizon = vec3<f32>(0.99, 0.99, 1.00);
-    let ground = vec3<f32>(0.42, 0.45, 0.50);
+    let zenith = vec3<f32>(0.94, 0.96, 0.99);
+    let horizon = vec3<f32>(1.00, 1.00, 1.00);
+    let ground = vec3<f32>(0.62, 0.66, 0.72);
     var env = mix(ground, horizon, smoothstep(-0.35, 0.08, y));
     env = mix(env, zenith, smoothstep(0.08, 0.75, y));
-    // Softbox studio reflection bands for realistic machined-steel sheen
-    let softbox1 = smoothstep(0.72, 0.94, dot(refl_dir, normalize(vec3<f32>(0.45, 0.82, 0.36))));
-    let softbox2 = smoothstep(0.78, 0.96, dot(refl_dir, normalize(vec3<f32>(-0.72, 0.46, -0.52))));
-    return env + vec3<f32>(0.55) * softbox1 + vec3<f32>(0.30) * softbox2;
+    // Softbox studio reflection bands for realistic machined-steel sheen across all themes
+    let softbox1 = smoothstep(0.70, 0.94, dot(refl_dir, normalize(vec3<f32>(0.45, 0.82, 0.36))));
+    let softbox2 = smoothstep(0.76, 0.96, dot(refl_dir, normalize(vec3<f32>(-0.72, 0.46, -0.52))));
+    let rim_card = smoothstep(0.60, 0.92, dot(refl_dir, normalize(vec3<f32>(0.15, -0.25, -0.95))));
+    return env + vec3<f32>(0.58) * softbox1 + vec3<f32>(0.34) * softbox2 + vec3<f32>(0.24) * rim_card;
 }
 
 fn safe_normalize(n: vec3<f32>) -> vec3<f32> {
@@ -412,10 +442,17 @@ fn fs_main(f_in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(
         rough = 0.30;
     }
 
-    let f0 = mix(vec3<f32>(0.04), albedo, metalness);
-    var lo = pbr_light(n, v, key_dir, vec3<f32>(2.45, 2.42, 2.36), albedo, metalness, rough, f0);
-    lo = lo + pbr_light(n, v, fill_dir, vec3<f32>(1.05, 1.12, 1.24), albedo, metalness, rough, f0);
-    lo = lo + pbr_light(n, v, rim_dir, vec3<f32>(0.72, 0.78, 0.90), albedo, metalness, rough, f0);
+    // Decode sRGB-authored material/vertex albedo to linear space for physically accurate PBR
+    // lighting and material contrast before filmic tonemapping and gamma-space output encoding.
+    let albedo_lin = select(
+        albedo,
+        pow(max(albedo, vec3<f32>(0.0)), vec3<f32>(2.2)),
+        u.pbr_params.w > 0.5,
+    );
+    let f0 = mix(vec3<f32>(0.04), albedo_lin, metalness);
+    var lo = pbr_light(n, v, key_dir, vec3<f32>(2.45, 2.42, 2.36), albedo_lin, metalness, rough, f0);
+    lo = lo + pbr_light(n, v, fill_dir, vec3<f32>(1.05, 1.12, 1.24), albedo_lin, metalness, rough, f0);
+    lo = lo + pbr_light(n, v, rim_dir, vec3<f32>(0.72, 0.78, 0.90), albedo_lin, metalness, rough, f0);
 
     // Subtle hemisphere AO + screen-space cavity AO (darkens concave bores/pockets) + studio IBL
     let hemi_ao = 0.58 + 0.42 * (n.y * 0.5 + 0.5);
@@ -444,18 +481,25 @@ fn fs_main(f_in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(
         return vec4<f32>(clamp(curv_rgb * shade, vec3<f32>(0.0), vec3<f32>(1.0)), alpha);
     }
 
+    let studio_boost = max(u.pbr_params.z, 1.0);
     let curv = clamp(dot(dndx_v, dpdx_v) + dot(dndy_v, dpdy_v), -1.0, 1.0);
     let cavity_ao = clamp(1.0 + curv * 0.16, 0.78, 1.06);
     let env_col = studio_env_sample(refl_dir);
     let env_fres = fresnel_schlick(ndotv, f0);
-    let env_diff = albedo * (1.0 - metalness) * mix(vec3<f32>(0.34, 0.38, 0.44), vec3<f32>(0.58, 0.63, 0.70), n.y * 0.5 + 0.5);
-    let env_spec = env_col * env_fres * (1.0 - rough * 0.55) * 0.58;
-    let clearcoat = pow(1.0 - ndotv, 4.0) * 0.16 * env_col;
+    let env_diff = albedo_lin * (1.0 - metalness) * mix(vec3<f32>(0.42, 0.46, 0.52), vec3<f32>(0.66, 0.70, 0.76), n.y * 0.5 + 0.5) * studio_boost;
+    let env_spec = env_col * env_fres * (1.0 - rough * 0.52) * 0.85 * studio_boost;
+    let metal_studio_fill = albedo_lin * metalness * 0.22 * studio_boost;
+    let clearcoat = pow(1.0 - ndotv, 4.0) * 0.14 * env_col * studio_boost;
 
-    let color_lin = ((env_diff + env_spec + clearcoat) * hemi_ao + lo) * cavity_ao;
-    // Soft ACES-like filmic shoulder so bright studio highlights stay crisp without harsh clipping
+    let color_lin = ((env_diff + env_spec + metal_studio_fill + clearcoat) * hemi_ao + lo) * cavity_ao;
+    // Soft ACES-like filmic shoulder + proper gamma-space sRGB encoding for Bgra8Unorm/Rgba8Unorm targets
     let mapped = color_lin / (color_lin + vec3<f32>(0.42));
-    let final_rgb = clamp(mapped * 1.18, vec3<f32>(0.0), vec3<f32>(1.0));
+    let tonemapped = clamp(mapped * 1.18, vec3<f32>(0.0), vec3<f32>(1.0));
+    let final_rgb = select(
+        tonemapped,
+        pow(max(tonemapped, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2)),
+        u.pbr_params.w > 0.5,
+    );
     return vec4<f32>(final_rgb, alpha);
 }
 "#;
@@ -531,6 +575,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         } else if (in.edge_id == u.hover_counts.y) {
             // Hovered edge: crisp CAD-Blue
             col = vec4<f32>(0.09, 0.46, 0.96, 1.0);
+        } else if (u.eye_pos.w > 0.01) {
+            // Dark / HighContrast theme: lift near-black B-Rep edges to crisp metallic slate
+            let lifted = mix(col.rgb, vec3<f32>(0.68, 0.74, 0.82), clamp(u.eye_pos.w, 0.0, 0.65));
+            col = vec4<f32>(lifted, col.a);
         }
     }
     return col;
@@ -639,6 +687,7 @@ pub struct CadGpuResources {
 
     uploaded_revision: u64,
     uploaded_fem_revision: u64,
+    target_is_srgb: bool,
 }
 
 impl CadGpuResources {
@@ -1063,6 +1112,7 @@ impl CadGpuResources {
             uploaded_thread_revision: 0,
             uploaded_revision: 0,
             uploaded_fem_revision: 0,
+            target_is_srgb: target_format.is_srgb(),
         }
     }
 
@@ -1631,9 +1681,17 @@ impl egui_wgpu::CallbackTrait for CadViewportCallback {
             1.0
         };
 
+        let studio_lighting = studio_lighting_for_theme(crate::ui::theme::active_theme_mode());
+        let encode_srgb = if res.target_is_srgb { 0.0_f32 } else { 1.0_f32 };
+
         let uniforms = CadUniforms {
             view_proj: self.view_proj.to_cols_array_2d(),
-            eye_pos: [self.eye_pos[0], self.eye_pos[1], self.eye_pos[2], 1.0],
+            eye_pos: [
+                self.eye_pos[0],
+                self.eye_pos[1],
+                self.eye_pos[2],
+                studio_lighting.edge_lift,
+            ],
             base_color: [
                 self.base_color[0],
                 self.base_color[1],
@@ -1644,8 +1702,8 @@ impl egui_wgpu::CallbackTrait for CadViewportCallback {
             pbr_params: [
                 self.pbr_metalness.clamp(0.0, 1.0),
                 self.pbr_roughness.clamp(0.04, 1.0),
-                0.0,
-                0.0,
+                studio_lighting.studio_boost,
+                encode_srgb,
             ],
             hover_counts: [self.hover_face, self.hover_edge, n_sf, n_se],
             cap_body_flags: [
@@ -1663,10 +1721,15 @@ impl egui_wgpu::CallbackTrait for CadViewportCallback {
         if self.ghost_mesh.is_some() {
             let ghost_u = CadUniforms {
                 view_proj: self.view_proj.to_cols_array_2d(),
-                eye_pos: [self.eye_pos[0], self.eye_pos[1], self.eye_pos[2], 1.0],
+                eye_pos: [
+                    self.eye_pos[0],
+                    self.eye_pos[1],
+                    self.eye_pos[2],
+                    studio_lighting.edge_lift,
+                ],
                 base_color: self.ghost_color,
                 cap_color: [1.0, 0.85, 0.25, 1.0],
-                pbr_params: [0.15, 0.45, 0.0, 0.0],
+                pbr_params: [0.15, 0.45, studio_lighting.studio_boost, encode_srgb],
                 hover_counts: [0; 4],
                 cap_body_flags: [0; 4],
                 sel_faces: [[0; 4]; 16],
@@ -3275,6 +3338,245 @@ mod tests {
         assert!(
             (tx - 5.0).abs() < 1e-5 && ty.abs() < 1e-5 && tz.abs() < 1e-5,
             "GPU instance matrix must be floating-origin shifted to [5, 0, 0], got [{tx}, {ty}, {tz}]"
+        );
+    }
+
+    #[test]
+    fn c19c7_bug13_3d_metallic_lighting_stays_bright_across_light_dark_high_contrast() {
+        use crate::ui::theme::{ThemeMode, ThemeTokens};
+
+        // Reference CPU mirror of MESH_SHADER fs_main to verify deterministic metallic PBR luminance
+        // across Light -> Dark -> HighContrast -> Light transitions on gamma-space Bgra8Unorm targets.
+        fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+            let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        }
+        fn studio_env_cpu(refl_dir: Vec3) -> Vec3 {
+            let y = refl_dir.y.clamp(-1.0, 1.0);
+            let zenith = Vec3::new(0.94, 0.96, 0.99);
+            let horizon = Vec3::new(1.00, 1.00, 1.00);
+            let ground = Vec3::new(0.62, 0.66, 0.72);
+            let mut env = ground.lerp(horizon, smoothstep(-0.35, 0.08, y));
+            env = env.lerp(zenith, smoothstep(0.08, 0.75, y));
+            let sb1 = smoothstep(
+                0.70,
+                0.94,
+                refl_dir.dot(Vec3::new(0.45, 0.82, 0.36).normalize()),
+            );
+            let sb2 = smoothstep(
+                0.76,
+                0.96,
+                refl_dir.dot(Vec3::new(-0.72, 0.46, -0.52).normalize()),
+            );
+            let rim = smoothstep(
+                0.60,
+                0.92,
+                refl_dir.dot(Vec3::new(0.15, -0.25, -0.95).normalize()),
+            );
+            env + Vec3::splat(0.58 * sb1 + 0.34 * sb2 + 0.24 * rim)
+        }
+        fn fresnel_schlick_cpu(cos_theta: f32, f0: Vec3) -> Vec3 {
+            let m = (1.0 - cos_theta).clamp(0.0, 1.0);
+            let m2 = m * m;
+            f0 + (Vec3::ONE - f0) * (m2 * m2 * m)
+        }
+        fn pbr_light_cpu(
+            n: Vec3,
+            v: Vec3,
+            l_dir: Vec3,
+            radiance: Vec3,
+            albedo: Vec3,
+            (metalness, rough): (f32, f32),
+            f0: Vec3,
+        ) -> Vec3 {
+            let ndotl = n.dot(l_dir).max(0.0);
+            if ndotl <= 0.0 {
+                return Vec3::ZERO;
+            }
+            let ndotv = n.dot(v).max(0.001);
+            let h = (l_dir + v).normalize_or_zero();
+            let ndoth = n.dot(h).max(0.0);
+            let vdoth = v.dot(h).max(0.0);
+            let alpha = rough * rough;
+            let a2 = alpha * alpha;
+            let d = ndoth * ndoth * (a2 - 1.0) + 1.0;
+            let ndf = a2 / (std::f32::consts::PI * d * d + 1e-5);
+            let k = (rough + 1.0) * (rough + 1.0) * 0.125;
+            let geom =
+                (ndotv / (ndotv * (1.0 - k) + k + 1e-5)) * (ndotl / (ndotl * (1.0 - k) + k + 1e-5));
+            let fres = fresnel_schlick_cpu(vdoth, f0);
+            let spec = (ndf * geom * fres) / (4.0 * ndotv * ndotl + 0.001);
+            let kd = (Vec3::ONE - fres) * (1.0 - metalness);
+            let diff = kd * albedo / std::f32::consts::PI;
+            (diff + spec) * radiance * ndotl
+        }
+        fn eval_pbr_srgb(
+            mat: MaterialKind,
+            n: Vec3,
+            v: Vec3,
+            profile: StudioLightingProfile,
+        ) -> [f32; 3] {
+            let albedo_srgb = Vec3::from_array(mat.base_color());
+            let albedo = Vec3::new(
+                albedo_srgb.x.max(0.0).powf(2.2),
+                albedo_srgb.y.max(0.0).powf(2.2),
+                albedo_srgb.z.max(0.0).powf(2.2),
+            );
+            let (metalness, rough) = pbr_params_for_material(mat);
+            let f0 = Vec3::splat(0.04).lerp(albedo, metalness);
+            let key_dir = Vec3::new(0.55, 0.78, 0.45).normalize();
+            let fill_dir = Vec3::new(-0.65, 0.35, -0.50).normalize();
+            let rim_dir = Vec3::new(0.10, -0.45, -0.88).normalize();
+            let lo = pbr_light_cpu(
+                n,
+                v,
+                key_dir,
+                Vec3::new(2.45, 2.42, 2.36),
+                albedo,
+                (metalness, rough),
+                f0,
+            ) + pbr_light_cpu(
+                n,
+                v,
+                fill_dir,
+                Vec3::new(1.05, 1.12, 1.24),
+                albedo,
+                (metalness, rough),
+                f0,
+            ) + pbr_light_cpu(
+                n,
+                v,
+                rim_dir,
+                Vec3::new(0.72, 0.78, 0.90),
+                albedo,
+                (metalness, rough),
+                f0,
+            );
+            let ndotv = n.dot(v).max(0.001);
+            let hemi_ao = 0.58 + 0.42 * (n.y * 0.5 + 0.5);
+            let refl_dir = (-v) - 2.0 * (-v).dot(n) * n;
+            let boost = profile.studio_boost.max(1.0);
+            let env_col = studio_env_cpu(refl_dir);
+            let env_fres = fresnel_schlick_cpu(ndotv, f0);
+            let env_diff = albedo
+                * (1.0 - metalness)
+                * Vec3::new(0.42, 0.46, 0.52).lerp(Vec3::new(0.66, 0.70, 0.76), n.y * 0.5 + 0.5)
+                * boost;
+            let env_spec = env_col * env_fres * (1.0 - rough * 0.52) * 0.85 * boost;
+            let metal_fill = albedo * metalness * 0.22 * boost;
+            let clearcoat = (1.0 - ndotv).powi(4) * 0.14 * env_col * boost;
+            let color_lin = (env_diff + env_spec + metal_fill + clearcoat) * hemi_ao + lo;
+            let mapped = color_lin / (color_lin + Vec3::splat(0.42));
+            let tonemapped = (mapped * 1.18).clamp(Vec3::ZERO, Vec3::ONE);
+            [
+                tonemapped.x.max(0.0).powf(1.0 / 2.2),
+                tonemapped.y.max(0.0).powf(1.0 / 2.2),
+                tonemapped.z.max(0.0).powf(1.0 / 2.2),
+            ]
+        }
+        fn luma(rgb: [f32; 3]) -> f32 {
+            0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+        }
+
+        // 1. Shader contract checks
+        assert!(MESH_SHADER.contains("u.pbr_params.z") && MESH_SHADER.contains("u.pbr_params.w"));
+        assert!(LINE_SHADER.contains("u.eye_pos.w"));
+
+        // 2. Theme lighting profile invariants across Light -> Dark -> HighContrast -> Light
+        let p_light = studio_lighting_for_theme(ThemeMode::Light);
+        let p_dark = studio_lighting_for_theme(ThemeMode::Dark);
+        let p_hc = studio_lighting_for_theme(ThemeMode::HighContrast);
+        let p_light_back = studio_lighting_for_theme(ThemeMode::Light);
+        assert_eq!(
+            p_light, p_light_back,
+            "Light -> Dark -> Light must restore exact Light profile"
+        );
+        assert!(p_light.studio_boost >= 1.0);
+        assert!(p_dark.studio_boost > p_light.studio_boost);
+        assert!(p_hc.studio_boost >= p_dark.studio_boost);
+        assert!(p_dark.edge_lift > 0.30 && p_hc.edge_lift >= p_dark.edge_lift);
+
+        // 3. Machined AlloySteel42CrMo4 stays bright metallic across ALL faces and ALL themes!
+        let iso_view = Vec3::new(1.0, 0.7, 1.0).normalize();
+        let dark_bg_luma = {
+            let tk = ThemeTokens::for_mode(ThemeMode::Dark);
+            luma([
+                f32::from(tk.viewport_bg_bottom[0]) / 255.0,
+                f32::from(tk.viewport_bg_bottom[1]) / 255.0,
+                f32::from(tk.viewport_bg_bottom[2]) / 255.0,
+            ])
+        };
+
+        for (face_name, normal) in [
+            ("top", Vec3::Y),
+            ("front", Vec3::Z),
+            ("right", Vec3::X),
+            ("left_shadow", Vec3::NEG_X),
+            ("back_shadow", Vec3::NEG_Z),
+        ] {
+            let l_light = luma(eval_pbr_srgb(
+                MaterialKind::AlloySteel42CrMo4,
+                normal,
+                iso_view,
+                p_light,
+            ));
+            let l_dark = luma(eval_pbr_srgb(
+                MaterialKind::AlloySteel42CrMo4,
+                normal,
+                iso_view,
+                p_dark,
+            ));
+            let l_hc = luma(eval_pbr_srgb(
+                MaterialKind::AlloySteel42CrMo4,
+                normal,
+                iso_view,
+                p_hc,
+            ));
+            let l_roundtrip = luma(eval_pbr_srgb(
+                MaterialKind::AlloySteel42CrMo4,
+                normal,
+                iso_view,
+                p_light_back,
+            ));
+
+            assert!(
+                (l_light - l_roundtrip).abs() < 1e-6,
+                "Light->Dark->Light roundtrip must preserve exact steel luminance on {face_name}"
+            );
+            assert!(
+                l_dark >= l_light,
+                "Switching Light->Dark MUST NOT darken steel face '{face_name}' (light={l_light:.3}, dark={l_dark:.3})"
+            );
+            assert!(
+                l_dark >= 0.60,
+                "Steel face '{face_name}' in Dark mode must stay bright metallic (>=0.60), got {l_dark:.3}"
+            );
+            assert!(
+                l_hc >= 0.62,
+                "Steel face '{face_name}' in HighContrast mode must stay bright metallic (>=0.62), got {l_hc:.3}"
+            );
+            assert!(
+                l_dark - dark_bg_luma >= 0.42,
+                "Steel face '{face_name}' must maintain clear contrast against dark backdrop (part={l_dark:.3}, bg={dark_bg_luma:.3})"
+            );
+        }
+
+        // 4. Material contrast preserved: PomDelrin remains visibly darker than machined steel
+        let steel_front = luma(eval_pbr_srgb(
+            MaterialKind::AlloySteel42CrMo4,
+            Vec3::Z,
+            iso_view,
+            p_dark,
+        ));
+        let pom_front = luma(eval_pbr_srgb(
+            MaterialKind::PomDelrin,
+            Vec3::Z,
+            iso_view,
+            p_dark,
+        ));
+        assert!(
+            steel_front > pom_front + 0.12,
+            "Metallic steel ({steel_front:.3}) must remain distinctly brighter than dark POM ({pom_front:.3})"
         );
     }
 }

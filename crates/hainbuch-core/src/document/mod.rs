@@ -1510,6 +1510,387 @@ pub fn export_step_with_semantic_material(
     })
 }
 
+/// Explicit structured interchange loss report documenting what a neutral CAD format
+/// (especially IGES 5.3, STL, BREP, OBJ, glTF, or STEP) cannot preserve during export or import.
+///
+/// Surfaces exact feature collapse (`N -> 1` imported solid), dropped sketches, parametric holes,
+/// threads, PMI annotations, analytic surface classification, and material provenance instead of
+/// returning a silent lossless OK.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NeutralInterchangeLossReport {
+    pub format: String,
+    pub direction: String,
+    pub lossy_neutral_format: bool,
+    pub preserves_parametric_features: bool,
+    pub preserves_analytic_surfaces: bool,
+    pub preserves_threads_and_pmi: bool,
+    pub preserves_material: bool,
+    pub original_feature_count: usize,
+    pub resulting_feature_count: usize,
+    pub dropped_parametric_features: usize,
+    pub dropped_sketches_count: usize,
+    pub dropped_hole_features_count: usize,
+    pub dropped_thread_features_count: usize,
+    pub dropped_pmi_count: usize,
+    pub lost_capabilities: Vec<String>,
+    pub warnings: Vec<String>,
+    pub summary_de: String,
+}
+
+/// Evaluates honest interchange fidelity and metadata/feature loss when exporting `doc`
+/// to a neutral CAD format (`IGES`, `STEP`, `STL`, `BREP`, `OBJ`, `glTF`).
+pub fn assess_neutral_export_loss(
+    doc: &PartDocument,
+    format: crate::step_validation::CanonicalExportFormat,
+) -> NeutralInterchangeLossReport {
+    let active_features: Vec<&FeatureNode> =
+        doc.features.iter().filter(|f| !f.suppressed).collect();
+    let original_feature_count = active_features.len();
+    let resulting_feature_count = usize::from(original_feature_count > 0);
+    let dropped_parametric_features =
+        original_feature_count.saturating_sub(resulting_feature_count);
+    let dropped_sketches_count = active_features
+        .iter()
+        .filter(|f| {
+            matches!(
+                f.kind,
+                FeatureKind::Sketch { .. } | FeatureKind::Sketch3D { .. }
+            )
+        })
+        .count();
+    let dropped_hole_features_count = active_features
+        .iter()
+        .filter(|f| {
+            matches!(
+                f.kind,
+                FeatureKind::HoleWizard { .. }
+                    | FeatureKind::CircularHolePattern { .. }
+                    | FeatureKind::ExtrudeCut { .. }
+            )
+        })
+        .count();
+    let dropped_thread_features_count = active_features
+        .iter()
+        .filter(|f| {
+            matches!(f.kind, FeatureKind::Thread { .. })
+                || matches!(
+                    &f.kind,
+                    FeatureKind::HoleWizard {
+                        thread_designation: Some(_),
+                        ..
+                    }
+                )
+        })
+        .count();
+    let dropped_pmi_count = doc.pmi_gdt.len() + doc.pmi_datums.len() + doc.pmi_dimensions.len();
+
+    let (
+        fmt_label,
+        lossy,
+        preserves_analytic,
+        preserves_threads_pmi,
+        preserves_material,
+        lost_caps,
+        mut warnings,
+    ) = match format {
+        crate::step_validation::CanonicalExportFormat::Iges => (
+            "IGES 5.3",
+            true,
+            false,
+            false,
+            false,
+            vec![
+                "parametric_feature_tree".into(),
+                "sketches_and_parameters".into(),
+                "parametric_holes_and_threads".into(),
+                "analytic_cylinder_cone_torus_surfaces".into(),
+                "pmi_gdt_and_datums".into(),
+                "engineering_material_and_density".into(),
+            ],
+            vec![
+                format!(
+                    "IGES 5.3 ist ein verlustbehaftetes Geometrie-Austauschformat: Parametrischer Feature-Baum kollabiert beim Reimport ({original_feature_count} -> {resulting_feature_count} importierter Festkoerper; {dropped_parametric_features} parametrische Features gehen verloren)."
+                ),
+                format!(
+                    "IGES speichert KEINE Skizzen ({dropped_sketches_count}), KEINE parametrischen Bohrungen/Gewinde ({dropped_hole_features_count} Bohrungs-/Schnitt-Features, {dropped_thread_features_count} Gewinde), KEINE PMI/GD&T ({dropped_pmi_count}) und KEINEN Werkstoff."
+                ),
+                "OCCT-IGES-Export wandelt analytische Zylinder/Kegel/Tori in getrimmte Rotationsflaechen (Type 144/120) um — automatische FeatureWorks-Bohrungs-/Gewindeerkennung nach Reimport ist dadurch eingeschraenkt bzw. verloren.".into(),
+            ],
+        ),
+        crate::step_validation::CanonicalExportFormat::Stl
+        | crate::step_validation::CanonicalExportFormat::Obj
+        | crate::step_validation::CanonicalExportFormat::Gltf => (
+            format.as_str(),
+            true,
+            false,
+            false,
+            false,
+            vec![
+                "parametric_feature_tree".into(),
+                "exact_brep_analytic_surfaces".into(),
+                "parametric_holes_and_threads".into(),
+                "pmi_gdt_and_datums".into(),
+                "engineering_material_and_density".into(),
+            ],
+            vec![format!(
+                "{} ist ein facettiertes Dreiecksnetz-Format: Parametrischer Feature-Baum ({original_feature_count} -> {resulting_feature_count}), exakte B-Rep-Analytik, Bohrungen/Gewinde, PMI ({dropped_pmi_count}) und Werkstoff gehen verloren.",
+                format.as_str().to_ascii_uppercase()
+            )],
+        ),
+        crate::step_validation::CanonicalExportFormat::Brep => (
+            "OCCT BREP",
+            true,
+            true,
+            false,
+            false,
+            vec![
+                "parametric_feature_tree".into(),
+                "sketches_and_parameters".into(),
+                "pmi_gdt_and_datums".into(),
+                "engineering_material_and_density".into(),
+            ],
+            vec![format!(
+                "BREP speichert exakte B-Rep-Geometrie, aber keinen parametrischen Feature-Baum ({original_feature_count} -> {resulting_feature_count}), keine PMI ({dropped_pmi_count}) und keinen Werkstoff."
+            )],
+        ),
+        crate::step_validation::CanonicalExportFormat::Step
+        | crate::step_validation::CanonicalExportFormat::StepAp242 => {
+            let ap242 = format == crate::step_validation::CanonicalExportFormat::StepAp242;
+            let mut lost = vec![
+                "parametric_feature_tree".into(),
+                "sketches_and_parameters".into(),
+            ];
+            if !ap242 {
+                lost.push("pmi_gdt_and_datums".into());
+            }
+            let warns = if original_feature_count > 1 {
+                vec![format!(
+                    "STEP ist ein neutrales B-Rep-Format: Analytische Flaechen und Werkstoff bleiben erhalten, der parametrische Feature-Baum kollabiert beim Reimport ({original_feature_count} -> {resulting_feature_count})."
+                )]
+            } else {
+                Vec::new()
+            };
+            (
+                if ap242 { "STEP AP242" } else { "STEP AP214" },
+                original_feature_count > 1 || (!ap242 && dropped_pmi_count > 0),
+                true,
+                ap242,
+                doc.has_verified_material(),
+                lost,
+                warns,
+            )
+        }
+        other => (
+            other.as_str(),
+            true,
+            false,
+            false,
+            false,
+            vec!["parametric_feature_tree".into()],
+            vec![format!(
+                "Exportformat '{}' erhaelt keinen parametrischen Feature-Baum ({original_feature_count} -> {resulting_feature_count}).",
+                other.as_str()
+            )],
+        ),
+    };
+
+    if format == crate::step_validation::CanonicalExportFormat::Iges && doc.has_verified_material()
+    {
+        warnings.push(format!(
+            "Verifizierter Werkstoff '{}' geht beim IGES-Export verloren (Reimport startet fail-closed als UnassignedUnknown).",
+            doc.material_display_name()
+        ));
+    }
+    let summary_de = if warnings.is_empty() {
+        format!("{fmt_label}-Export abgeschlossen.")
+    } else {
+        warnings[0].clone()
+    };
+
+    NeutralInterchangeLossReport {
+        format: fmt_label.to_string(),
+        direction: "export".into(),
+        lossy_neutral_format: lossy,
+        preserves_parametric_features: false,
+        preserves_analytic_surfaces: preserves_analytic,
+        preserves_threads_and_pmi: preserves_threads_pmi,
+        preserves_material,
+        original_feature_count,
+        resulting_feature_count,
+        dropped_parametric_features,
+        dropped_sketches_count,
+        dropped_hole_features_count,
+        dropped_thread_features_count,
+        dropped_pmi_count,
+        lost_capabilities: lost_caps,
+        warnings,
+        summary_de,
+    }
+}
+
+/// Evaluates honest interchange loss on an imported neutral CAD document (e.g. `.iges`/`.igs`,
+/// `.stl`, `.step`/`.stp`, `.brep`).
+pub fn assess_neutral_import_loss(
+    doc: &PartDocument,
+    path: &Path,
+    build: Option<&RebuildOutput>,
+) -> NeutralInterchangeLossReport {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let resulting_feature_count = doc.features.len();
+    let analytic_cyl_count = build.map_or(0, |b| {
+        b.mesh
+            .faces
+            .iter()
+            .filter(|f| f.is_cylindrical && f.is_internal)
+            .count()
+    });
+    match ext.as_str() {
+        "iges" | "igs" => {
+            let mut warnings: Vec<String> = vec![
+                "IGES 5.3 Import (verlustbehaftetes Neutralformat): Keine parametrische Feature-Historie (1 importierter Festkoerper), keine Skizzen, keine parametrischen Bohrungen/Gewinde, keine PMI/GD&T und kein verifizierter Werkstoff (UnassignedUnknown).".into(),
+                "OCCT IGES Type 144/120 wandelt analytische Zylinder/Kegel/Tori in getrimmte Rotationsflaechen um — Bohrungen und Gewinde koennen dadurch in FeatureWorks nicht mehr als analytische Zylinder erkannt werden.".into(),
+            ];
+            if build.is_some() && analytic_cyl_count == 0 {
+                warnings.push(
+                    "Hinweis: 0 analytische Innenzylinder-Flaechen im importierten IGES-Koerper gefunden (typische Folge der IGES-Type-120-Herabstufung).".into(),
+                );
+            }
+            let summary_de = warnings[0].clone();
+            NeutralInterchangeLossReport {
+                format: "IGES 5.3".into(),
+                direction: "import".into(),
+                lossy_neutral_format: true,
+                preserves_parametric_features: false,
+                preserves_analytic_surfaces: false,
+                preserves_threads_and_pmi: false,
+                preserves_material: doc.has_verified_material(),
+                original_feature_count: resulting_feature_count,
+                resulting_feature_count,
+                dropped_parametric_features: 0,
+                dropped_sketches_count: 0,
+                dropped_hole_features_count: 0,
+                dropped_thread_features_count: 0,
+                dropped_pmi_count: 0,
+                lost_capabilities: vec![
+                    "parametric_feature_tree".into(),
+                    "sketches_and_parameters".into(),
+                    "parametric_holes_and_threads".into(),
+                    "analytic_cylinder_cone_torus_surfaces".into(),
+                    "pmi_gdt_and_datums".into(),
+                    "engineering_material_and_density".into(),
+                ],
+                warnings,
+                summary_de,
+            }
+        }
+        "stl" => {
+            let w = "STL Import (verlustbehaftetes Dreiecksnetz): Keine parametrische Historie, keine analytischen B-Rep-Flaechen, keine Bohrungen/Gewinde/PMI und kein Werkstoff.".to_string();
+            NeutralInterchangeLossReport {
+                format: "STL".into(),
+                direction: "import".into(),
+                lossy_neutral_format: true,
+                preserves_parametric_features: false,
+                preserves_analytic_surfaces: false,
+                preserves_threads_and_pmi: false,
+                preserves_material: false,
+                original_feature_count: resulting_feature_count,
+                resulting_feature_count,
+                dropped_parametric_features: 0,
+                dropped_sketches_count: 0,
+                dropped_hole_features_count: 0,
+                dropped_thread_features_count: 0,
+                dropped_pmi_count: 0,
+                lost_capabilities: vec![
+                    "parametric_feature_tree".into(),
+                    "exact_brep_analytic_surfaces".into(),
+                    "parametric_holes_and_threads".into(),
+                    "pmi_gdt_and_datums".into(),
+                    "engineering_material_and_density".into(),
+                ],
+                warnings: vec![w.clone()],
+                summary_de: w,
+            }
+        }
+        "step" | "stp" => {
+            let has_pmi = !doc.pmi_gdt.is_empty()
+                || !doc.pmi_datums.is_empty()
+                || !doc.pmi_dimensions.is_empty();
+            let w = "STEP Import: Exakte analytische B-Rep-Geometrie geladen, jedoch ohne parametrischen Feature-Baum (1 importierter Festkoerper).".to_string();
+            NeutralInterchangeLossReport {
+                format: "STEP".into(),
+                direction: "import".into(),
+                lossy_neutral_format: true,
+                preserves_parametric_features: false,
+                preserves_analytic_surfaces: true,
+                preserves_threads_and_pmi: has_pmi,
+                preserves_material: doc.has_verified_material(),
+                original_feature_count: resulting_feature_count,
+                resulting_feature_count,
+                dropped_parametric_features: 0,
+                dropped_sketches_count: 0,
+                dropped_hole_features_count: 0,
+                dropped_thread_features_count: 0,
+                dropped_pmi_count: 0,
+                lost_capabilities: vec![
+                    "parametric_feature_tree".into(),
+                    "sketches_and_parameters".into(),
+                ],
+                warnings: vec![w.clone()],
+                summary_de: w,
+            }
+        }
+        _ => {
+            let w = format!(
+                "Neutralformat-Import (.{ext}): Keine parametrische Feature-Historie vorhanden."
+            );
+            NeutralInterchangeLossReport {
+                format: ext.to_ascii_uppercase(),
+                direction: "import".into(),
+                lossy_neutral_format: true,
+                preserves_parametric_features: false,
+                preserves_analytic_surfaces: matches!(ext.as_str(), "brep" | "brp"),
+                preserves_threads_and_pmi: false,
+                preserves_material: doc.has_verified_material(),
+                original_feature_count: resulting_feature_count,
+                resulting_feature_count,
+                dropped_parametric_features: 0,
+                dropped_sketches_count: 0,
+                dropped_hole_features_count: 0,
+                dropped_thread_features_count: 0,
+                dropped_pmi_count: 0,
+                lost_capabilities: vec!["parametric_feature_tree".into()],
+                warnings: vec![w.clone()],
+                summary_de: w,
+            }
+        }
+    }
+}
+
+/// Shared fail-closed CAD export dispatcher returning both the validated [`CanonicalExportFormat`]
+/// and an explicit [`NeutralInterchangeLossReport`] documenting any feature/PMI/material/surface
+/// loss inherent to the neutral target format (e.g. IGES 5.3 feature collapse `N -> 1`).
+pub fn export_part_cad_checked_with_report(
+    doc: &PartDocument,
+    solid: &BrepSolid,
+    format: &str,
+    path: &Path,
+    deflection_mm: Option<f64>,
+) -> Result<
+    (
+        crate::step_validation::CanonicalExportFormat,
+        NeutralInterchangeLossReport,
+    ),
+    String,
+> {
+    let canonical = export_part_cad_checked(doc, solid, format, path, deflection_mm)?;
+    let report = assess_neutral_export_loss(doc, canonical);
+    Ok((canonical, report))
+}
+
 /// Shared fail-closed CAD export dispatcher that strictly validates `format` against `path`'s
 /// file extension BEFORE creating or truncating any file (`0` bytes written on mismatch!).
 pub fn export_part_cad_checked(
@@ -3251,6 +3632,23 @@ impl PartDocument {
             .is_some_and(|e| e.eq_ignore_ascii_case("step") || e.eq_ignore_ascii_case("stp"));
         if is_step {
             let _ = doc.hydrate_step_semantic_pmi(path, &build.mesh, &build.tnp_registry);
+        }
+        let is_iges = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("iges") || e.eq_ignore_ascii_case("igs"));
+        if is_iges {
+            let loss_report = assess_neutral_import_loss(&doc, path, Some(&build));
+            let fid = doc.features.first().map(|f| f.id).unwrap_or(1);
+            for warn_msg in loss_report.warnings {
+                build
+                    .diagnostics
+                    .push(crate::eval::FeatureDiagnostic::warning(
+                        fid,
+                        crate::eval::DiagCode::Kernel,
+                        warn_msg,
+                    ));
+            }
         }
         Ok((doc, build))
     }

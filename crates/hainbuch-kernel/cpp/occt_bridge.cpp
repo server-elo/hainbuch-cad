@@ -88,6 +88,9 @@
 #include <Geom_BSplineSurface.hxx>
 #include <Geom_Curve.hxx>
 #include <Geom_CylindricalSurface.hxx>
+#include <Geom_Line.hxx>
+#include <Geom_Plane.hxx>
+#include <NCollection_Sequence.hxx>
 #include <IGESControl_Reader.hxx>
 #include <IGESControl_Writer.hxx>
 #include <Interface_Static.hxx>
@@ -208,6 +211,7 @@
 #include <set>
 #include <stdexcept>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 namespace hainbuch {
@@ -12503,6 +12507,163 @@ std::unique_ptr<ShapeHandle> copy_shape(const ShapeHandle& shape) {
     }
 }
 
+namespace {
+
+struct ExtractedPlanarTriFace {
+    gp_Pnt p0;
+    gp_Pnt p1;
+    gp_Pnt p2;
+    gp_Dir normal;
+    double area = 0.0;
+};
+
+static bool try_extract_planar_triangle_face(
+    const TopoDS_Face& face,
+    ExtractedPlanarTriFace& out_tri) {
+    TopLoc_Location surf_loc;
+    Handle(Geom_Surface) surf = BRep_Tool::Surface(face, surf_loc);
+    Handle(Geom_Plane) plane = Handle(Geom_Plane)::DownCast(surf);
+    if (plane.IsNull()) {
+        return false;
+    }
+
+    TopoDS_Wire wire;
+    int wire_count = 0;
+    for (TopoDS_Iterator fit(face, Standard_False, Standard_True); fit.More(); fit.Next()) {
+        if (fit.Value().ShapeType() != TopAbs_WIRE) {
+            return false;
+        }
+        if (++wire_count > 1) {
+            return false;
+        }
+        wire = TopoDS::Wire(fit.Value());
+    }
+    if (wire_count != 1) {
+        return false;
+    }
+
+    TopoDS_Vertex vf[3];
+    TopoDS_Vertex vl[3];
+    int edge_count = 0;
+    for (TopoDS_Iterator wit(wire, Standard_False, Standard_True); wit.More(); wit.Next()) {
+        if (wit.Value().ShapeType() != TopAbs_EDGE) {
+            return false;
+        }
+        if (edge_count >= 3) {
+            return false;
+        }
+        const TopoDS_Edge& edge = TopoDS::Edge(wit.Value());
+        if (BRep_Tool::Degenerated(edge)) {
+            return false;
+        }
+        TopLoc_Location eloc;
+        Standard_Real cf = 0.0, cl = 0.0;
+        Handle(Geom_Curve) crv = BRep_Tool::Curve(edge, eloc, cf, cl);
+        if (Handle(Geom_Line)::DownCast(crv).IsNull()) {
+            return false;
+        }
+        TopExp::Vertices(edge, vf[edge_count], vl[edge_count], Standard_True);
+        if (vf[edge_count].IsNull() || vl[edge_count].IsNull()) {
+            return false;
+        }
+        ++edge_count;
+    }
+    if (edge_count != 3) {
+        return false;
+    }
+
+    gp_Pnt p0, p1, p2;
+    if (vl[0].IsSame(vf[1]) && vl[1].IsSame(vf[2]) && vl[2].IsSame(vf[0])) {
+        p0 = BRep_Tool::Pnt(vf[0]);
+        p1 = BRep_Tool::Pnt(vf[1]);
+        p2 = BRep_Tool::Pnt(vf[2]);
+    } else if (vf[0].IsSame(vl[1]) && vf[1].IsSame(vl[2]) && vf[2].IsSame(vl[0])) {
+        p0 = BRep_Tool::Pnt(vl[0]);
+        p1 = BRep_Tool::Pnt(vl[1]);
+        p2 = BRep_Tool::Pnt(vl[2]);
+    } else {
+        return false;
+    }
+
+    if (!std::isfinite(p0.X()) || !std::isfinite(p0.Y()) || !std::isfinite(p0.Z()) ||
+        !std::isfinite(p1.X()) || !std::isfinite(p1.Y()) || !std::isfinite(p1.Z()) ||
+        !std::isfinite(p2.X()) || !std::isfinite(p2.Y()) || !std::isfinite(p2.Z())) {
+        return false;
+    }
+
+    gp_Pln pln = plane->Pln();
+    if (!surf_loc.IsIdentity()) {
+        pln.Transform(surf_loc.Transformation());
+    }
+    gp_Dir outward_dir = pln.Axis().Direction();
+    if (!pln.Direct()) {
+        outward_dir.Reverse();
+    }
+    if (face.Orientation() == TopAbs_REVERSED) {
+        outward_dir.Reverse();
+    }
+
+    gp_Vec cross = gp_Vec(p0, p1).Crossed(gp_Vec(p0, p2));
+    const double cross_mag = cross.Magnitude();
+    if (!std::isfinite(cross_mag) || cross_mag <= 1e-18) {
+        return false;
+    }
+    if (cross.Dot(gp_Vec(outward_dir)) < 0.0) {
+        std::swap(p1, p2);
+    }
+
+    out_tri.p0 = p0;
+    out_tri.p1 = p1;
+    out_tri.p2 = p2;
+    out_tri.normal = outward_dir;
+    out_tri.area = 0.5 * cross_mag;
+    return true;
+}
+
+static bool try_extract_all_planar_triangles(
+    const TopTools_IndexedMapOfShape& face_map,
+    std::vector<ExtractedPlanarTriFace>& out_tris,
+    double out_bmin[3],
+    double out_bmax[3],
+    bool check_cancel) {
+    const int n_faces = face_map.Extent();
+    if (n_faces <= 4000) {
+        return false;
+    }
+    out_tris.clear();
+    out_tris.resize(static_cast<size_t>(n_faces));
+    bool have_bbox = false;
+    for (int f_idx = 1; f_idx <= n_faces; ++f_idx) {
+        if (check_cancel && ((static_cast<uint32_t>(f_idx) & 4095U) == 0U) && occt_is_cancelled()) {
+            out_tris.clear();
+            return false;
+        }
+        ExtractedPlanarTriFace& tri = out_tris[static_cast<size_t>(f_idx - 1)];
+        if (!try_extract_planar_triangle_face(TopoDS::Face(face_map(f_idx)), tri)) {
+            out_tris.clear();
+            return false;
+        }
+        for (const gp_Pnt* pp : {&tri.p0, &tri.p1, &tri.p2}) {
+            if (!have_bbox) {
+                out_bmin[0] = out_bmax[0] = pp->X();
+                out_bmin[1] = out_bmax[1] = pp->Y();
+                out_bmin[2] = out_bmax[2] = pp->Z();
+                have_bbox = true;
+            } else {
+                out_bmin[0] = std::min(out_bmin[0], pp->X());
+                out_bmin[1] = std::min(out_bmin[1], pp->Y());
+                out_bmin[2] = std::min(out_bmin[2], pp->Z());
+                out_bmax[0] = std::max(out_bmax[0], pp->X());
+                out_bmax[1] = std::max(out_bmax[1], pp->Y());
+                out_bmax[2] = std::max(out_bmax[2], pp->Z());
+            }
+        }
+    }
+    return have_bbox;
+}
+
+} // namespace
+
 TessellationResult tessellate_shape(
     const ShapeHandle& shape,
     double linear_deflection,
@@ -12519,6 +12680,329 @@ TessellationResult tessellate_shape(
             !is_valid_pos(angular_deflection, 1e-6)) {
             return out;
         }
+
+        // O(N) exact fast path for dense faceted planar-triangle B-Rep solids (> 4,000 planar
+        // triangular faces, e.g. imported fine STLs): avoids BRepMesh_IncrementalMesh + 116k
+        // per-face BRepGProp/GCPnts setups while emitting exact vertices, normals, FaceMeta,
+        // FNV-1a adjacency hashes, and straight-line EdgeMeta/wireframe.
+        {
+            TopTools_IndexedMapOfShape fast_face_map;
+            TopExp::MapShapes(shape.shape, TopAbs_FACE, fast_face_map);
+            std::vector<ExtractedPlanarTriFace> fast_tris;
+            double bmin[3] = {0.0, 0.0, 0.0};
+            double bmax[3] = {0.0, 0.0, 0.0};
+            if (try_extract_all_planar_triangles(fast_face_map, fast_tris, bmin, bmax, true)) {
+                if (occt_is_cancelled()) {
+                    return TessellationResult{};
+                }
+                const size_t n_faces = fast_tris.size();
+                const double origin_x = 0.5 * (bmin[0] + bmax[0]);
+                const double origin_y = 0.5 * (bmin[1] + bmax[1]);
+                const double origin_z = 0.5 * (bmin[2] + bmax[2]);
+                out.origin_x = origin_x;
+                out.origin_y = origin_y;
+                out.origin_z = origin_z;
+
+                out.faces.reserve(n_faces);
+                out.positions.reserve(n_faces * 9U);
+                out.local_positions.reserve(n_faces * 9U);
+                out.normals.reserve(n_faces * 9U);
+                out.vert_face_ids.reserve(n_faces * 3U);
+                out.indices.reserve(n_faces * 3U);
+
+                for (size_t i = 0; i < n_faces; ++i) {
+                    if ((i & 4095U) == 0U && occt_is_cancelled()) {
+                        return TessellationResult{};
+                    }
+                    const ExtractedPlanarTriFace& tri = fast_tris[i];
+                    const uint32_t fid = static_cast<uint32_t>(i + 1U);
+                    const double cx = (tri.p0.X() + tri.p1.X() + tri.p2.X()) / 3.0;
+                    const double cy = (tri.p0.Y() + tri.p1.Y() + tri.p2.Y()) / 3.0;
+                    const double cz = (tri.p0.Z() + tri.p1.Z() + tri.p2.Z()) / 3.0;
+                    const double x0 = std::min({tri.p0.X(), tri.p1.X(), tri.p2.X()});
+                    const double y0 = std::min({tri.p0.Y(), tri.p1.Y(), tri.p2.Y()});
+                    const double z0 = std::min({tri.p0.Z(), tri.p1.Z(), tri.p2.Z()});
+                    const double x1 = std::max({tri.p0.X(), tri.p1.X(), tri.p2.X()});
+                    const double y1 = std::max({tri.p0.Y(), tri.p1.Y(), tri.p2.Y()});
+                    const double z1 = std::max({tri.p0.Z(), tri.p1.Z(), tri.p2.Z()});
+
+                    FaceMeta fmeta{};
+                    fmeta.id = fid;
+                    fmeta.area = tri.area;
+                    fmeta.cx = static_cast<float>(cx);
+                    fmeta.cy = static_cast<float>(cy);
+                    fmeta.cz = static_cast<float>(cz);
+                    fmeta.cx_f64 = cx;
+                    fmeta.cy_f64 = cy;
+                    fmeta.cz_f64 = cz;
+                    fmeta.nx = static_cast<float>(tri.normal.X());
+                    fmeta.ny = static_cast<float>(tri.normal.Y());
+                    fmeta.nz = static_cast<float>(tri.normal.Z());
+                    fmeta.is_planar = true;
+                    fmeta.is_cylindrical = false;
+                    fmeta.is_internal = false;
+                    fmeta.radius = 0.0;
+                    fmeta.cyl_u_span_rad = 0.0;
+                    fmeta.cyl_v_span_mm = 0.0;
+                    fmeta.has_closed_circular_edge = false;
+                    fmeta.axis_ox = 0.0f;
+                    fmeta.axis_oy = 0.0f;
+                    fmeta.axis_oz = 0.0f;
+                    fmeta.axis_ox_f64 = 0.0;
+                    fmeta.axis_oy_f64 = 0.0;
+                    fmeta.axis_oz_f64 = 0.0;
+                    fmeta.surface_type = 0;
+                    fmeta.bmin_x = static_cast<float>(x0);
+                    fmeta.bmin_y = static_cast<float>(y0);
+                    fmeta.bmin_z = static_cast<float>(z0);
+                    fmeta.bmax_x = static_cast<float>(x1);
+                    fmeta.bmax_y = static_cast<float>(y1);
+                    fmeta.bmax_z = static_cast<float>(z1);
+                    fmeta.bmin_x_f64 = x0;
+                    fmeta.bmin_y_f64 = y0;
+                    fmeta.bmin_z_f64 = z0;
+                    fmeta.bmax_x_f64 = x1;
+                    fmeta.bmax_y_f64 = y1;
+                    fmeta.bmax_z_f64 = z1;
+                    out.faces.push_back(fmeta);
+
+                    const uint32_t base_v = static_cast<uint32_t>(i * 3U);
+                    for (const gp_Pnt* pp : {&tri.p0, &tri.p1, &tri.p2}) {
+                        out.positions.push_back(static_cast<float>(pp->X()));
+                        out.positions.push_back(static_cast<float>(pp->Y()));
+                        out.positions.push_back(static_cast<float>(pp->Z()));
+                        out.local_positions.push_back(static_cast<float>(pp->X() - origin_x));
+                        out.local_positions.push_back(static_cast<float>(pp->Y() - origin_y));
+                        out.local_positions.push_back(static_cast<float>(pp->Z() - origin_z));
+                        out.normals.push_back(fmeta.nx);
+                        out.normals.push_back(fmeta.ny);
+                        out.normals.push_back(fmeta.nz);
+                        out.vert_face_ids.push_back(fid);
+                    }
+                    out.indices.push_back(base_v + 0U);
+                    out.indices.push_back(base_v + 1U);
+                    out.indices.push_back(base_v + 2U);
+                }
+
+                TopTools_IndexedMapOfShape edge_map;
+                TopExp::MapShapes(shape.shape, TopAbs_EDGE, edge_map);
+                TopTools_IndexedDataMapOfShapeListOfShape edge_faces_map;
+                TopExp::MapShapesAndAncestors(shape.shape, TopAbs_EDGE, TopAbs_FACE, edge_faces_map);
+
+                // Adjacency hashes (identical FNV-1a formula, flat O(N) storage with <= 3 neighbors per triangle).
+                {
+                    struct TriAdj {
+                        uint32_t nb[3] = {0, 0, 0};
+                        uint8_t count = 0;
+                    };
+                    std::vector<TriAdj> adj(n_faces);
+                    std::unordered_map<uint32_t, std::vector<uint32_t>> extra_adj;
+                    auto add_nb = [&](uint32_t a, uint32_t b) {
+                        TriAdj& ta = adj[a];
+                        for (uint8_t k = 0; k < ta.count; ++k) {
+                            if (ta.nb[k] == b) return;
+                        }
+                        if (ta.count < 3U) {
+                            ta.nb[ta.count++] = b;
+                        } else {
+                            auto& ex = extra_adj[a];
+                            if (std::find(ex.begin(), ex.end(), b) == ex.end()) {
+                                ex.push_back(b);
+                            }
+                        }
+                    };
+                    for (int e_idx = 1; e_idx <= edge_faces_map.Extent(); ++e_idx) {
+                        if ((static_cast<uint32_t>(e_idx) & 4095U) == 0U && occt_is_cancelled()) {
+                            return TessellationResult{};
+                        }
+                        const TopTools_ListOfShape& fl = edge_faces_map.FindFromIndex(e_idx);
+                        uint32_t inc_buf[4];
+                        size_t inc_len = 0;
+                        std::vector<uint32_t> inc_big;
+                        for (TopTools_ListOfShape::Iterator it(fl); it.More(); it.Next()) {
+                            const int fidx = fast_face_map.FindIndex(it.Value());
+                            if (fidx >= 1 && static_cast<size_t>(fidx) <= n_faces) {
+                                const uint32_t u = static_cast<uint32_t>(fidx - 1);
+                                bool dup = false;
+                                for (size_t q = 0; q < inc_len; ++q) {
+                                    if (inc_buf[q] == u) { dup = true; break; }
+                                }
+                                if (!dup && inc_len < 4U) {
+                                    inc_buf[inc_len++] = u;
+                                } else if (!dup) {
+                                    if (inc_big.empty()) {
+                                        inc_big.assign(inc_buf, inc_buf + inc_len);
+                                    }
+                                    if (std::find(inc_big.begin(), inc_big.end(), u) == inc_big.end()) {
+                                        inc_big.push_back(u);
+                                    }
+                                }
+                            }
+                        }
+                        if (inc_big.empty()) {
+                            for (size_t i = 0; i < inc_len; ++i) {
+                                for (size_t j = i + 1U; j < inc_len; ++j) {
+                                    add_nb(inc_buf[i], inc_buf[j]);
+                                    add_nb(inc_buf[j], inc_buf[i]);
+                                }
+                            }
+                        } else {
+                            for (size_t i = 0; i < inc_big.size(); ++i) {
+                                for (size_t j = i + 1U; j < inc_big.size(); ++j) {
+                                    add_nb(inc_big[i], inc_big[j]);
+                                    add_nb(inc_big[j], inc_big[i]);
+                                }
+                            }
+                        }
+                    }
+
+                    std::vector<std::pair<uint8_t, int64_t>> sigs;
+                    sigs.reserve(4);
+                    for (size_t f = 0; f < n_faces; ++f) {
+                        sigs.clear();
+                        const TriAdj& ta = adj[f];
+                        for (uint8_t k = 0; k < ta.count; ++k) {
+                            const FaceMeta& nfm = out.faces[ta.nb[k]];
+                            const double area_val = std::isfinite(nfm.area) ? std::abs(nfm.area) : 0.0;
+                            sigs.emplace_back(nfm.surface_type, static_cast<int64_t>(std::llround(area_val * 10.0)));
+                        }
+                        if (!extra_adj.empty()) {
+                            auto ex_it = extra_adj.find(static_cast<uint32_t>(f));
+                            if (ex_it != extra_adj.end()) {
+                                for (uint32_t nb : ex_it->second) {
+                                    const FaceMeta& nfm = out.faces[nb];
+                                    const double area_val = std::isfinite(nfm.area) ? std::abs(nfm.area) : 0.0;
+                                    sigs.emplace_back(nfm.surface_type, static_cast<int64_t>(std::llround(area_val * 10.0)));
+                                }
+                            }
+                        }
+                        std::sort(sigs.begin(), sigs.end());
+                        uint64_t h = 14695981039346656037ULL;
+                        auto mix_u8 = [&](uint8_t byte) {
+                            h ^= static_cast<uint64_t>(byte);
+                            h *= 1099511628211ULL;
+                        };
+                        const uint32_t cnt = static_cast<uint32_t>(sigs.size());
+                        for (int b = 0; b < 4; ++b) {
+                            mix_u8(static_cast<uint8_t>((cnt >> (b * 8)) & 0xFF));
+                        }
+                        for (const auto& kv : sigs) {
+                            mix_u8(kv.first);
+                            const uint64_t qa = static_cast<uint64_t>(kv.second);
+                            for (int b = 0; b < 8; ++b) {
+                                mix_u8(static_cast<uint8_t>((qa >> (b * 8)) & 0xFF));
+                            }
+                        }
+                        out.faces[f].adjacency_hash = h;
+                    }
+                }
+
+                const size_t n_edges = static_cast<size_t>(edge_map.Extent());
+                out.edges.reserve(n_edges);
+                out.edge_positions.reserve(n_edges * 6U);
+                out.local_edge_positions.reserve(n_edges * 6U);
+                out.edge_segment_ids.reserve(n_edges * 2U);
+
+                for (int e_idx = 1; e_idx <= edge_map.Extent(); ++e_idx) {
+                    if ((static_cast<uint32_t>(e_idx) & 4095U) == 0U && occt_is_cancelled()) {
+                        return TessellationResult{};
+                    }
+                    const TopoDS_Edge& edge = TopoDS::Edge(edge_map(e_idx));
+                    if (BRep_Tool::Degenerated(edge)) {
+                        continue;
+                    }
+                    uint32_t face_a = 0;
+                    uint32_t face_b = 0;
+                    if (edge_faces_map.Contains(edge)) {
+                        const TopTools_ListOfShape& fl = edge_faces_map.FindFromKey(edge);
+                        if (fl.Extent() == 1 || (fl.Extent() == 2 && fl.First().IsSame(fl.Last()))) {
+                            continue;
+                        }
+                        for (TopTools_ListOfShape::Iterator it(fl); it.More(); it.Next()) {
+                            const int fidx = fast_face_map.FindIndex(it.Value());
+                            if (fidx <= 0) continue;
+                            const uint32_t uid = static_cast<uint32_t>(fidx);
+                            if (face_a == 0U) {
+                                face_a = uid;
+                            } else if (face_b == 0U && uid != face_a) {
+                                face_b = uid;
+                                break;
+                            }
+                        }
+                    }
+                    TopoDS_Vertex vf, vl;
+                    TopExp::Vertices(edge, vf, vl, Standard_False);
+                    if (vf.IsNull() || vl.IsNull()) {
+                        continue;
+                    }
+                    const gp_Pnt pa = BRep_Tool::Pnt(vf);
+                    const gp_Pnt pb = BRep_Tool::Pnt(vl);
+                    const gp_Vec dv(pa, pb);
+                    const double len = dv.Magnitude();
+                    if (!std::isfinite(len) || len <= 1e-12) {
+                        continue;
+                    }
+                    const double mx = 0.5 * (pa.X() + pb.X());
+                    const double my = 0.5 * (pa.Y() + pb.Y());
+                    const double mz = 0.5 * (pa.Z() + pb.Z());
+
+                    EdgeMeta emeta{};
+                    emeta.id = static_cast<uint32_t>(e_idx);
+                    emeta.length = len;
+                    emeta.mx = static_cast<float>(mx);
+                    emeta.my = static_cast<float>(my);
+                    emeta.mz = static_cast<float>(mz);
+                    emeta.mx_f64 = mx;
+                    emeta.my_f64 = my;
+                    emeta.mz_f64 = mz;
+                    emeta.tx = static_cast<float>(dv.X() / len);
+                    emeta.ty = static_cast<float>(dv.Y() / len);
+                    emeta.tz = static_cast<float>(dv.Z() / len);
+                    emeta.curve_type = 0;
+                    emeta.is_circular = false;
+                    emeta.radius = 0.0;
+                    const double ex0 = std::min(pa.X(), pb.X());
+                    const double ey0 = std::min(pa.Y(), pb.Y());
+                    const double ez0 = std::min(pa.Z(), pb.Z());
+                    const double ex1 = std::max(pa.X(), pb.X());
+                    const double ey1 = std::max(pa.Y(), pb.Y());
+                    const double ez1 = std::max(pa.Z(), pb.Z());
+                    emeta.bmin_x = static_cast<float>(ex0);
+                    emeta.bmin_y = static_cast<float>(ey0);
+                    emeta.bmin_z = static_cast<float>(ez0);
+                    emeta.bmax_x = static_cast<float>(ex1);
+                    emeta.bmax_y = static_cast<float>(ey1);
+                    emeta.bmax_z = static_cast<float>(ez1);
+                    emeta.bmin_x_f64 = ex0;
+                    emeta.bmin_y_f64 = ey0;
+                    emeta.bmin_z_f64 = ez0;
+                    emeta.bmax_x_f64 = ex1;
+                    emeta.bmax_y_f64 = ey1;
+                    emeta.bmax_z_f64 = ez1;
+                    emeta.face_a = face_a;
+                    emeta.face_b = face_b;
+                    out.edges.push_back(emeta);
+
+                    out.edge_positions.push_back(static_cast<float>(pa.X()));
+                    out.edge_positions.push_back(static_cast<float>(pa.Y()));
+                    out.edge_positions.push_back(static_cast<float>(pa.Z()));
+                    out.edge_positions.push_back(static_cast<float>(pb.X()));
+                    out.edge_positions.push_back(static_cast<float>(pb.Y()));
+                    out.edge_positions.push_back(static_cast<float>(pb.Z()));
+                    out.local_edge_positions.push_back(static_cast<float>(pa.X() - origin_x));
+                    out.local_edge_positions.push_back(static_cast<float>(pa.Y() - origin_y));
+                    out.local_edge_positions.push_back(static_cast<float>(pa.Z() - origin_z));
+                    out.local_edge_positions.push_back(static_cast<float>(pb.X() - origin_x));
+                    out.local_edge_positions.push_back(static_cast<float>(pb.Y() - origin_y));
+                    out.local_edge_positions.push_back(static_cast<float>(pb.Z() - origin_z));
+                    out.edge_segment_ids.push_back(static_cast<uint32_t>(e_idx));
+                    out.edge_segment_ids.push_back(static_cast<uint32_t>(e_idx));
+                }
+
+                return out;
+            }
+        }
+
         // Purge any stale cached OCCT triangulation / edge polygons so re-tessellating
         // at a finer or coarser deflection always generates a fresh mesh at the exact request.
         // RAII guard ensures the live memory ledger reflects the exact post-meshing footprint
@@ -13206,6 +13690,67 @@ MassPropsResult compute_mass_props(const ShapeHandle& shape) {
         if (shape.shape.IsNull()) {
             return out;
         }
+
+        // O(N) exact analytical polyhedral fast path for dense faceted planar-triangle solids
+        // (> 4,000 triangular faces, e.g. imported fine STLs): avoids slow adaptive 2D Gauss
+        // quadrature + BRepBndLib::AddOptimal across 100k+ planar faces while producing exact
+        // machine-precision volume, center of mass, surface area, and tight bounding box.
+        {
+            TopTools_IndexedMapOfShape fast_faces;
+            TopExp::MapShapes(shape.shape, TopAbs_FACE, fast_faces);
+            std::vector<ExtractedPlanarTriFace> fast_tris;
+            double bmin[3] = {0.0, 0.0, 0.0};
+            double bmax[3] = {0.0, 0.0, 0.0};
+            if (try_extract_all_planar_triangles(fast_faces, fast_tris, bmin, bmax, false)) {
+                const gp_Pnt ref_pt(
+                    0.5 * (bmin[0] + bmax[0]),
+                    0.5 * (bmin[1] + bmax[1]),
+                    0.5 * (bmin[2] + bmax[2]));
+                double vol6 = 0.0;
+                double cx_num = 0.0;
+                double cy_num = 0.0;
+                double cz_num = 0.0;
+                double area_sum = 0.0;
+                for (const ExtractedPlanarTriFace& tri : fast_tris) {
+                    const gp_Vec d0(ref_pt, tri.p0);
+                    const gp_Vec d1(ref_pt, tri.p1);
+                    const gp_Vec d2(ref_pt, tri.p2);
+                    const double v6 = d0.Dot(d1.Crossed(d2));
+                    vol6 += v6;
+                    cx_num += v6 * (d0.X() + d1.X() + d2.X());
+                    cy_num += v6 * (d0.Y() + d1.Y() + d2.Y());
+                    cz_num += v6 * (d0.Z() + d1.Z() + d2.Z());
+                    area_sum += tri.area;
+                }
+                const double signed_vol = vol6 / 6.0;
+                out.volume_mm3 = std::isfinite(signed_vol) ? std::abs(signed_vol) : 0.0;
+                if (std::isfinite(vol6) && std::abs(vol6) > 1e-18) {
+                    const double inv = 1.0 / (4.0 * vol6);
+                    const double com_x = ref_pt.X() + cx_num * inv;
+                    const double com_y = ref_pt.Y() + cy_num * inv;
+                    const double com_z = ref_pt.Z() + cz_num * inv;
+                    out.com_x = std::isfinite(com_x) ? com_x : 0.0;
+                    out.com_y = std::isfinite(com_y) ? com_y : 0.0;
+                    out.com_z = std::isfinite(com_z) ? com_z : 0.0;
+                }
+                out.surface_area_mm2 = std::isfinite(area_sum) ? area_sum : 0.0;
+                out.bbox_min_x = bmin[0];
+                out.bbox_min_y = bmin[1];
+                out.bbox_min_z = bmin[2];
+                out.bbox_max_x = bmax[0];
+                out.bbox_max_y = bmax[1];
+                out.bbox_max_z = bmax[2];
+
+                TopTools_IndexedMapOfShape edges, solids;
+                TopExp::MapShapes(shape.shape, TopAbs_EDGE, edges);
+                TopExp::MapShapes(shape.shape, TopAbs_SOLID, solids);
+                out.num_faces = static_cast<uint32_t>(fast_faces.Extent());
+                out.num_edges = static_cast<uint32_t>(edges.Extent());
+                out.num_solids = static_cast<uint32_t>(solids.Extent());
+                return out;
+            }
+        }
+
         Bnd_Box bbox;
         // Use exact tight B-Rep extrema (AddOptimal, ignoring stale triangulation & control-polygon hulls)
         // so mass_properties bounding boxes are accurate to sub-micron precision before & after STEP round-trips.
@@ -15056,9 +15601,360 @@ std::unique_ptr<ShapeHandle> import_brep_shape(rust::Str path) {
     }
 }
 
+namespace {
+
+struct StlCellKey {
+    int64_t ix;
+    int64_t iy;
+    int64_t iz;
+    bool operator==(const StlCellKey& o) const noexcept {
+        return ix == o.ix && iy == o.iy && iz == o.iz;
+    }
+};
+
+struct StlCellKeyHash {
+    static inline uint64_t splitmix64(uint64_t x) noexcept {
+        x += 0x9e3779b97f4a7c15ULL;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+        return x ^ (x >> 31);
+    }
+
+    size_t operator()(const StlCellKey& k) const noexcept {
+        uint64_t h = splitmix64(static_cast<uint64_t>(k.ix));
+        h ^= splitmix64(static_cast<uint64_t>(k.iy) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+        h ^= splitmix64(static_cast<uint64_t>(k.iz) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+        return static_cast<size_t>(h);
+    }
+};
+
+struct StlU64Hash {
+    size_t operator()(uint64_t x) const noexcept {
+        return static_cast<size_t>(StlCellKeyHash::splitmix64(x));
+    }
+};
+
+struct StlRawTri {
+    uint32_t v0;
+    uint32_t v1;
+    uint32_t v2;
+};
+
+struct StlManifoldEdge {
+    uint32_t u = 0;
+    uint32_t v = 0;
+    uint32_t tri_fwd = 0;
+    uint32_t tri_rev = 0;
+    uint32_t fwd_count = 0;
+    uint32_t rev_count = 0;
+};
+
+struct StlManifoldTri {
+    uint32_t v[3] = {0, 0, 0};
+    uint32_t e[3] = {0, 0, 0};
+    bool e_fwd[3] = {false, false, false};
+};
+
+struct StlManifoldMesh {
+    std::vector<gp_Pnt> verts;
+    std::vector<StlManifoldEdge> edges;
+    std::vector<StlManifoldTri> tris;
+};
+
+enum class StlManifoldBuildStatus {
+    Ok,
+    TopologyError,
+    DegenerateError,
+};
+
+static StlManifoldBuildStatus build_stl_manifold_topology(
+    const std::vector<gp_Pnt>& raw_pts,
+    const std::vector<StlRawTri>& raw_tris,
+    double weld_tol_mm,
+    StlManifoldMesh& out_mesh,
+    std::string& out_error) {
+    out_mesh.verts.clear();
+    out_mesh.edges.clear();
+    out_mesh.tris.clear();
+    out_error.clear();
+
+    const size_t n_raw_pts = raw_pts.size();
+    const size_t n_raw_tris = raw_tris.size();
+    if (n_raw_pts == 0 || n_raw_tris == 0) {
+        out_error = "E_INVALID_INPUT|STL mesh is not a closed watertight solid (empty triangulation)";
+        return StlManifoldBuildStatus::DegenerateError;
+    }
+
+    const double inv_cell = 1.0 / weld_tol_mm;
+    const double tol_sq = weld_tol_mm * weld_tol_mm;
+
+    std::vector<uint32_t> raw_to_welded(n_raw_pts, 0);
+    out_mesh.verts.reserve(n_raw_pts);
+    std::vector<uint32_t> next_in_cell;
+    next_in_cell.reserve(n_raw_pts);
+    std::unordered_map<StlCellKey, uint32_t, StlCellKeyHash> cell_head;
+    cell_head.reserve(n_raw_pts * 2 + 16);
+
+    static constexpr uint32_t kNoNext = UINT32_MAX;
+
+    auto find_in_cell = [&](const StlCellKey& key, const gp_Pnt& pt, uint32_t& found_idx) -> bool {
+        auto it = cell_head.find(key);
+        if (it == cell_head.end()) {
+            return false;
+        }
+        double best_d2 = tol_sq;
+        bool matched = false;
+        uint32_t cur = it->second;
+        while (cur != kNoNext) {
+            const double d2 = out_mesh.verts[cur].SquareDistance(pt);
+            if (d2 <= best_d2) {
+                best_d2 = d2;
+                found_idx = cur;
+                matched = true;
+                if (d2 == 0.0) {
+                    return true;
+                }
+            }
+            cur = next_in_cell[cur];
+        }
+        return matched;
+    };
+
+    for (size_t i = 0; i < n_raw_pts; ++i) {
+        if ((i & 2047U) == 0U) {
+            occt_throw_if_cancelled("ImportSTL");
+        }
+        const gp_Pnt& pt = raw_pts[i];
+        const int64_t cx = static_cast<int64_t>(std::floor(pt.X() * inv_cell));
+        const int64_t cy = static_cast<int64_t>(std::floor(pt.Y() * inv_cell));
+        const int64_t cz = static_cast<int64_t>(std::floor(pt.Z() * inv_cell));
+        const StlCellKey own_key{cx, cy, cz};
+
+        uint32_t matched_idx = 0;
+        bool matched = find_in_cell(own_key, pt, matched_idx);
+        if (!matched) {
+            double best_d2 = tol_sq;
+            for (int64_t dx = -1; dx <= 1; ++dx) {
+                for (int64_t dy = -1; dy <= 1; ++dy) {
+                    for (int64_t dz = -1; dz <= 1; ++dz) {
+                        if (dx == 0 && dy == 0 && dz == 0) {
+                            continue;
+                        }
+                        const StlCellKey nb{cx + dx, cy + dy, cz + dz};
+                        auto it = cell_head.find(nb);
+                        if (it == cell_head.end()) {
+                            continue;
+                        }
+                        uint32_t cur = it->second;
+                        while (cur != kNoNext) {
+                            const double d2 = out_mesh.verts[cur].SquareDistance(pt);
+                            if (d2 <= best_d2) {
+                                best_d2 = d2;
+                                matched_idx = cur;
+                                matched = true;
+                            }
+                            cur = next_in_cell[cur];
+                        }
+                    }
+                }
+            }
+        }
+
+        if (matched) {
+            raw_to_welded[i] = matched_idx;
+        } else {
+            const uint32_t new_idx = static_cast<uint32_t>(out_mesh.verts.size());
+            out_mesh.verts.push_back(pt);
+            auto it = cell_head.find(own_key);
+            if (it == cell_head.end()) {
+                next_in_cell.push_back(kNoNext);
+                cell_head.emplace(own_key, new_idx);
+            } else {
+                next_in_cell.push_back(it->second);
+                it->second = new_idx;
+            }
+            raw_to_welded[i] = new_idx;
+        }
+    }
+
+    out_mesh.tris.reserve(n_raw_tris);
+    out_mesh.edges.reserve((n_raw_tris * 3U) / 2U + 16U);
+    std::unordered_map<uint64_t, uint32_t, StlU64Hash> edge_lookup;
+    edge_lookup.reserve(n_raw_tris * 3U + 32U);
+
+    size_t zero_area_tris = 0;
+    for (size_t i = 0; i < n_raw_tris; ++i) {
+        if ((i & 2047U) == 0U) {
+            occt_throw_if_cancelled("ImportSTL");
+        }
+        const uint32_t v0 = raw_to_welded[raw_tris[i].v0];
+        const uint32_t v1 = raw_to_welded[raw_tris[i].v1];
+        const uint32_t v2 = raw_to_welded[raw_tris[i].v2];
+
+        // A sliver triangle whose two vertices welded onto the same point contributes an
+        // opposing edge pair (A->B and B->A) that cancels cleanly; skip it safely.
+        if (v0 == v1 || v1 == v2 || v2 == v0) {
+            continue;
+        }
+
+        const gp_Pnt& p0 = out_mesh.verts[v0];
+        const gp_Pnt& p1 = out_mesh.verts[v1];
+        const gp_Pnt& p2 = out_mesh.verts[v2];
+        const gp_Vec e01(p0, p1);
+        const gp_Vec e02(p0, p2);
+        const double e01_sq = e01.SquareMagnitude();
+        const double e02_sq = e02.SquareMagnitude();
+        const double e12_sq = p1.SquareDistance(p2);
+        if (e01_sq <= 1e-14 || e02_sq <= 1e-14 || e12_sq <= 1e-14) {
+            ++zero_area_tris;
+            continue;
+        }
+        const gp_Vec cross = e01.Crossed(e02);
+        const double cross_sq = cross.SquareMagnitude();
+        if (!std::isfinite(cross_sq) || cross_sq <= 1e-30 || cross_sq <= 1e-22 * e01_sq * e02_sq) {
+            ++zero_area_tris;
+            continue;
+        }
+
+        const uint32_t tri_idx = static_cast<uint32_t>(out_mesh.tris.size());
+        StlManifoldTri mt{};
+        mt.v[0] = v0;
+        mt.v[1] = v1;
+        mt.v[2] = v2;
+
+        const uint32_t vs[3] = {v0, v1, v2};
+        for (int k = 0; k < 3; ++k) {
+            const uint32_t a = vs[k];
+            const uint32_t b = vs[(k + 1) % 3];
+            const bool is_fwd = (a < b);
+            const uint32_t u = is_fwd ? a : b;
+            const uint32_t v = is_fwd ? b : a;
+            const uint64_t key = (static_cast<uint64_t>(u) << 32) | static_cast<uint64_t>(v);
+            auto it = edge_lookup.find(key);
+            uint32_t e_idx = 0;
+            if (it == edge_lookup.end()) {
+                e_idx = static_cast<uint32_t>(out_mesh.edges.size());
+                StlManifoldEdge me{};
+                me.u = u;
+                me.v = v;
+                if (is_fwd) {
+                    me.fwd_count = 1;
+                    me.tri_fwd = tri_idx;
+                } else {
+                    me.rev_count = 1;
+                    me.tri_rev = tri_idx;
+                }
+                out_mesh.edges.push_back(me);
+                edge_lookup.emplace(key, e_idx);
+            } else {
+                e_idx = it->second;
+                StlManifoldEdge& me = out_mesh.edges[e_idx];
+                if (is_fwd) {
+                    me.fwd_count++;
+                    me.tri_fwd = tri_idx;
+                } else {
+                    me.rev_count++;
+                    me.tri_rev = tri_idx;
+                }
+            }
+            mt.e[k] = e_idx;
+            mt.e_fwd[k] = is_fwd;
+        }
+        out_mesh.tris.push_back(mt);
+    }
+
+    if (out_mesh.tris.empty()) {
+        out_error =
+            "E_INVALID_INPUT|STL mesh is not a closed watertight solid (degenerate/zero-area triangles=" +
+            std::to_string(zero_area_tris) + ")";
+        return StlManifoldBuildStatus::DegenerateError;
+    }
+
+    if (zero_area_tris > 0) {
+        out_error =
+            "E_INVALID_INPUT|STL mesh is not a closed watertight solid (degenerate/zero-area triangles=" +
+            std::to_string(zero_area_tris) + ")";
+        return StlManifoldBuildStatus::DegenerateError;
+    }
+
+    size_t open_edges = 0;
+    size_t non_manifold_edges = 0;
+    size_t inconsistent_edges = 0;
+    for (size_t i = 0; i < out_mesh.edges.size(); ++i) {
+        if ((i & 4095U) == 0U) {
+            occt_throw_if_cancelled("ImportSTL");
+        }
+        const StlManifoldEdge& me = out_mesh.edges[i];
+        const uint32_t total = me.fwd_count + me.rev_count;
+        if (total == 1U) {
+            ++open_edges;
+        } else if (total > 2U) {
+            ++non_manifold_edges;
+        } else if (me.fwd_count != 1U || me.rev_count != 1U) {
+            ++inconsistent_edges;
+        }
+    }
+
+    if (open_edges > 0 || non_manifold_edges > 0 || inconsistent_edges > 0) {
+        out_error =
+            "E_INVALID_INPUT|STL mesh is not a closed watertight solid (open_edges=" +
+            std::to_string(open_edges) + ", non_manifold_edges=" +
+            std::to_string(non_manifold_edges) + ", inconsistent_orientation_edges=" +
+            std::to_string(inconsistent_edges) + ")";
+        return StlManifoldBuildStatus::TopologyError;
+    }
+
+    return StlManifoldBuildStatus::Ok;
+}
+
+// Exact generalized winding number of a closed oriented triangle shell around query point `q`
+// using the Van Oosterom & Strackee (1983) spherical triangle solid-angle formula.
+// Returns ~1.0 when `q` is strictly inside an outward-oriented closed shell, ~0.0 when outside.
+static double compute_shell_winding_number(
+    const std::vector<gp_Pnt>& verts,
+    const std::vector<StlManifoldTri>& tris,
+    const std::vector<uint32_t>& shell_tri_indices,
+    const gp_Pnt& q) {
+    double solid_angle_sum = 0.0;
+    const double qx = q.X();
+    const double qy = q.Y();
+    const double qz = q.Z();
+    for (size_t i = 0; i < shell_tri_indices.size(); ++i) {
+        if ((i & 4095U) == 0U) {
+            occt_throw_if_cancelled("ImportSTL");
+        }
+        const StlManifoldTri& t = tris[shell_tri_indices[i]];
+        const gp_Pnt& p0 = verts[t.v[0]];
+        const gp_Pnt& p1 = verts[t.v[1]];
+        const gp_Pnt& p2 = verts[t.v[2]];
+        const double ax = p0.X() - qx, ay = p0.Y() - qy, az = p0.Z() - qz;
+        const double bx = p1.X() - qx, by = p1.Y() - qy, bz = p1.Z() - qz;
+        const double cx = p2.X() - qx, cy = p2.Y() - qy, cz = p2.Z() - qz;
+        const double la = std::sqrt(ax * ax + ay * ay + az * az);
+        const double lb = std::sqrt(bx * bx + by * by + bz * bz);
+        const double lc = std::sqrt(cx * cx + cy * cy + cz * cz);
+        if (la <= 1e-12 || lb <= 1e-12 || lc <= 1e-12) {
+            continue;
+        }
+        const double num =
+            ax * (by * cz - bz * cy) +
+            ay * (bz * cx - bx * cz) +
+            az * (bx * cy - by * cx);
+        const double ab = ax * bx + ay * by + az * bz;
+        const double bc = bx * cx + by * cy + bz * cz;
+        const double ca = cx * ax + cy * ay + cz * az;
+        const double denom = la * lb * lc + ab * lc + bc * la + ca * lb;
+        solid_angle_sum += 2.0 * std::atan2(num, denom);
+    }
+    return solid_angle_sum / (4.0 * M_PI);
+}
+
+} // namespace
+
 std::unique_ptr<ShapeHandle> import_stl_shape_scaled(rust::Str path, double scale_factor) {
-    static constexpr std::streamoff MAX_STL_FILE_BYTES = 50LL * 1024LL * 1024LL; // 50 MiB
-    static constexpr int MAX_STL_TRIANGLES = 100000;
+    static constexpr std::streamoff MAX_STL_FILE_BYTES = 100LL * 1024LL * 1024LL; // 100 MiB
+    static constexpr int MAX_STL_TRIANGLES = 250000;
+    static constexpr int MAX_STL_UNIFY_TRIANGLES = 4000;
 
     if (!std::isfinite(scale_factor) || scale_factor <= 1e-4 || scale_factor > 1e4) {
         throw std::runtime_error(
@@ -15067,158 +15963,541 @@ std::unique_ptr<ShapeHandle> import_stl_shape_scaled(rust::Str path, double scal
     occt_throw_if_cancelled("ImportSTL");
     std::string p = to_std_string(path);
 
-    // Guard 1 (pure filesystem pre-check outside OCCT mutex): verify file opens and size <= 50 MiB
-    // before acquiring `g_occt_kernel_mutex` to prevent I/O stalls from blocking other kernel callers.
+    // Guard 1 (pure filesystem pre-check outside OCCT mutex): verify file opens, is non-empty,
+    // <= 100 MiB, and fast-reject oversized binary STLs before allocating OCCT memory.
     {
         std::ifstream ifs(p, std::ios::binary | std::ios::ate);
         if (!ifs.is_open()) {
             throw std::runtime_error("E_IO|OCCT STL read failed: " + p);
         }
-        std::streamoff file_size = ifs.tellg();
-        if (file_size < 0) {
+        const std::streamoff file_size = ifs.tellg();
+        if (file_size <= 0) {
             throw std::runtime_error("E_IO|OCCT STL read failed: " + p);
         }
         if (file_size > MAX_STL_FILE_BYTES) {
             throw std::runtime_error(
-                "E_INVALID_INPUT|STL file exceeds maximum allowed size of 50 MiB");
+                "E_INVALID_INPUT|STL file exceeds maximum allowed size of 100 MiB (" +
+                std::to_string(static_cast<long long>(file_size)) + " bytes)");
+        }
+        if (file_size >= 84) {
+            ifs.seekg(80, std::ios::beg);
+            unsigned char count_bytes[4] = {0, 0, 0, 0};
+            if (ifs.read(reinterpret_cast<char*>(count_bytes), 4)) {
+                const uint32_t bin_tris =
+                    static_cast<uint32_t>(count_bytes[0]) |
+                    (static_cast<uint32_t>(count_bytes[1]) << 8) |
+                    (static_cast<uint32_t>(count_bytes[2]) << 16) |
+                    (static_cast<uint32_t>(count_bytes[3]) << 24);
+                const uint64_t expected_bin_size =
+                    84ULL + 50ULL * static_cast<uint64_t>(bin_tris);
+                if (static_cast<uint64_t>(file_size) == expected_bin_size) {
+                    if (bin_tris == 0U) {
+                        throw std::runtime_error("E_IO|OCCT STL read failed: " + p);
+                    }
+                    if (bin_tris > static_cast<uint32_t>(MAX_STL_TRIANGLES)) {
+                        throw std::runtime_error(
+                            "E_INVALID_INPUT|STL mesh exceeds maximum allowed 250000 triangles (got " +
+                            std::to_string(bin_tris) + ")");
+                    }
+                }
+            }
         }
     }
 
     OcctScopedLock kernel_lock(g_occt_kernel_mutex, "ImportSTL");
     try {
-        std::lock_guard<std::mutex> lock(g_occt_exchange_mutex);
-        silence_occt_stdout();
+        // Guard 2: Single-pass STL read via RWStl::ReadFile (no duplicate StlAPI_Reader pass!).
+        NCollection_Sequence<Handle(Poly_Triangulation)> tri_list;
+        {
+            std::lock_guard<std::mutex> lock(g_occt_exchange_mutex);
+            silence_occt_stdout();
+            occt_throw_if_cancelled("ImportSTL");
+            Handle(Message_ProgressIndicator) read_prog;
+#if OCC_VERSION_HEX >= 0x070600
+            RWStl::ReadFile(
+                p.c_str(),
+                M_PI / 2.0,
+                tri_list,
+                make_cancel_progress_range(read_prog));
+#else
+            Handle(Poly_Triangulation) single =
+                RWStl::ReadFile(p.c_str(), make_cancel_progress_range(read_prog));
+            if (!single.IsNull()) {
+                tri_list.Append(single);
+            }
+#endif
+        }
+        occt_throw_if_cancelled("ImportSTL");
 
-        // Guard 2: Load triangulation via RWStl first and reject meshes > 100,000 triangles
-        // before BRep topology creation / BRepBuilderAPI_Sewing (prevents CPU/memory DoS).
-        Handle(Poly_Triangulation) tri = RWStl::ReadFile(p.c_str());
-        if (tri.IsNull() || tri->NbTriangles() <= 0) {
+        int64_t total_raw_tris = 0;
+        int64_t total_raw_nodes = 0;
+        for (Standard_Integer d = 1; d <= tri_list.Length(); ++d) {
+            const Handle(Poly_Triangulation)& tri = tri_list.Value(d);
+            if (tri.IsNull() || tri->NbTriangles() <= 0 || tri->NbNodes() <= 0) {
+                continue;
+            }
+            total_raw_tris += static_cast<int64_t>(tri->NbTriangles());
+            total_raw_nodes += static_cast<int64_t>(tri->NbNodes());
+        }
+        if (total_raw_tris <= 0 || total_raw_nodes <= 0) {
             throw std::runtime_error("E_IO|OCCT STL read failed: " + p);
         }
-        if (tri->NbTriangles() > MAX_STL_TRIANGLES) {
+        if (total_raw_tris > static_cast<int64_t>(MAX_STL_TRIANGLES)) {
             throw std::runtime_error(
-                "E_INVALID_INPUT|STL mesh exceeds maximum allowed 100000 triangles (got " +
-                std::to_string(tri->NbTriangles()) + ")");
+                "E_INVALID_INPUT|STL mesh exceeds maximum allowed 250000 triangles (got " +
+                std::to_string(total_raw_tris) + ")");
         }
 
-        StlAPI_Reader reader;
-        TopoDS_Shape raw;
-        if (!reader.Read(raw, p.c_str()) || raw.IsNull()) {
-            throw std::runtime_error("E_IO|OCCT STL read failed: " + p);
+        // Flatten all domains into scaled millimeter coordinates (exact f64) with strict
+        // finiteness & coordinate-range validation.
+        std::vector<gp_Pnt> raw_pts;
+        std::vector<StlRawTri> raw_tris;
+        raw_pts.reserve(static_cast<size_t>(total_raw_nodes));
+        raw_tris.reserve(static_cast<size_t>(total_raw_tris));
+
+        for (Standard_Integer d = 1; d <= tri_list.Length(); ++d) {
+            const Handle(Poly_Triangulation)& tri = tri_list.Value(d);
+            if (tri.IsNull() || tri->NbTriangles() <= 0 || tri->NbNodes() <= 0) {
+                continue;
+            }
+            const uint32_t base_node = static_cast<uint32_t>(raw_pts.size());
+            const Standard_Integer nb_nodes = tri->NbNodes();
+            const Standard_Integer nb_tris = tri->NbTriangles();
+
+            for (Standard_Integer n = 1; n <= nb_nodes; ++n) {
+                if ((static_cast<uint32_t>(n) & 2047U) == 0U) {
+                    occt_throw_if_cancelled("ImportSTL");
+                }
+                const gp_Pnt pt = tri->Node(n);
+                const double x = pt.X() * scale_factor;
+                const double y = pt.Y() * scale_factor;
+                const double z = pt.Z() * scale_factor;
+                if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
+                    std::abs(x) > 1e9 || std::abs(y) > 1e9 || std::abs(z) > 1e9) {
+                    throw std::runtime_error(
+                        "E_INVALID_INPUT|STL mesh contains non-finite or out-of-range vertex coordinates");
+                }
+                raw_pts.emplace_back(x, y, z);
+            }
+
+            for (Standard_Integer t = 1; t <= nb_tris; ++t) {
+                if ((static_cast<uint32_t>(t) & 2047U) == 0U) {
+                    occt_throw_if_cancelled("ImportSTL");
+                }
+                Standard_Integer n1 = 0, n2 = 0, n3 = 0;
+                tri->Triangle(t).Get(n1, n2, n3);
+                if (n1 < 1 || n1 > nb_nodes ||
+                    n2 < 1 || n2 > nb_nodes ||
+                    n3 < 1 || n3 > nb_nodes) {
+                    throw std::runtime_error(
+                        "E_IO|OCCT STL read failed: invalid triangle vertex index");
+                }
+                raw_tris.push_back(StlRawTri{
+                    base_node + static_cast<uint32_t>(n1 - 1),
+                    base_node + static_cast<uint32_t>(n2 - 1),
+                    base_node + static_cast<uint32_t>(n3 - 1),
+                });
+            }
+        }
+        // Release RWStl triangulations immediately before B-Rep allocation to minimize peak RAM.
+        tri_list.Clear();
+
+        // O(N) vertex welding + strict 2-manifold closed-orientation verification.
+        // Try tight 1e-5 mm welding first (preserves micro-features); retry once at 1e-4 mm
+        // (matching historical BRepBuilderAPI_Sewing(1e-4)) only if boundary tolerances drift
+        // from float32/ASCII rounding at large coordinates.
+        StlManifoldMesh mesh;
+        std::string topo_err;
+        StlManifoldBuildStatus status =
+            build_stl_manifold_topology(raw_pts, raw_tris, 1e-5, mesh, topo_err);
+        if (status == StlManifoldBuildStatus::TopologyError) {
+            StlManifoldMesh retry_mesh;
+            std::string retry_err;
+            const StlManifoldBuildStatus retry_status =
+                build_stl_manifold_topology(raw_pts, raw_tris, 1e-4, retry_mesh, retry_err);
+            if (retry_status == StlManifoldBuildStatus::Ok) {
+                mesh = std::move(retry_mesh);
+                status = StlManifoldBuildStatus::Ok;
+            }
+        }
+        if (status != StlManifoldBuildStatus::Ok) {
+            throw std::runtime_error(topo_err);
         }
 
-        // Double-check face count before Sewing (e.g., multi-solid ASCII STLs).
-        int face_count = 0;
-        for (TopExp_Explorer fexp(raw, TopAbs_FACE); fexp.More(); fexp.Next()) {
-            if (++face_count > MAX_STL_TRIANGLES) {
+        // Release raw temporary vectors before OCCT B-Rep construction.
+        raw_pts.clear();
+        raw_pts.shrink_to_fit();
+        raw_tris.clear();
+        raw_tris.shrink_to_fit();
+
+        // O(N) BFS connected shell extraction, exact anchored signed volume, and outward orientation.
+        struct StlShellComp {
+            std::vector<uint32_t> tri_indices;
+            double abs_vol = 0.0;
+            double bmin[3] = {0.0, 0.0, 0.0};
+            double bmax[3] = {0.0, 0.0, 0.0};
+            gp_Pnt sample_pt;
+            TopoDS_Shell shell;
+            int depth = 0;
+            int parent_idx = -1;
+            size_t body_idx = 0;
+        };
+
+        const size_t n_tris = mesh.tris.size();
+        std::vector<uint8_t> visited(n_tris, 0);
+        std::vector<uint32_t> bfs_queue;
+        bfs_queue.reserve(n_tris);
+        std::vector<StlShellComp> components;
+
+        for (size_t seed = 0; seed < n_tris; ++seed) {
+            if (visited[seed]) {
+                continue;
+            }
+            occt_throw_if_cancelled("ImportSTL");
+            StlShellComp comp;
+            bfs_queue.clear();
+            visited[seed] = 1;
+            bfs_queue.push_back(static_cast<uint32_t>(seed));
+            size_t q_head = 0;
+            while (q_head < bfs_queue.size()) {
+                if ((q_head & 4095U) == 0U) {
+                    occt_throw_if_cancelled("ImportSTL");
+                }
+                const uint32_t cur = bfs_queue[q_head++];
+                comp.tri_indices.push_back(cur);
+                const StlManifoldTri& mt = mesh.tris[cur];
+                for (int k = 0; k < 3; ++k) {
+                    const StlManifoldEdge& me = mesh.edges[mt.e[k]];
+                    const uint32_t nb = (me.tri_fwd == cur) ? me.tri_rev : me.tri_fwd;
+                    if (!visited[nb]) {
+                        visited[nb] = 1;
+                        bfs_queue.push_back(nb);
+                    }
+                }
+            }
+
+            // Compute exact divergence-theorem signed volume anchored at first vertex of shell
+            // (eliminates catastrophic cancellation at far coordinates) plus tight bbox & sample point.
+            const gp_Pnt& p_ref = mesh.verts[mesh.tris[comp.tri_indices[0]].v[0]];
+            comp.bmin[0] = comp.bmax[0] = p_ref.X();
+            comp.bmin[1] = comp.bmax[1] = p_ref.Y();
+            comp.bmin[2] = comp.bmax[2] = p_ref.Z();
+            double vol6 = 0.0;
+            double best_area_sq = -1.0;
+            comp.sample_pt = p_ref;
+
+            for (size_t i = 0; i < comp.tri_indices.size(); ++i) {
+                if ((i & 4095U) == 0U) {
+                    occt_throw_if_cancelled("ImportSTL");
+                }
+                const StlManifoldTri& mt = mesh.tris[comp.tri_indices[i]];
+                const gp_Pnt& p0 = mesh.verts[mt.v[0]];
+                const gp_Pnt& p1 = mesh.verts[mt.v[1]];
+                const gp_Pnt& p2 = mesh.verts[mt.v[2]];
+
+                for (const gp_Pnt* pp : {&p0, &p1, &p2}) {
+                    comp.bmin[0] = std::min(comp.bmin[0], pp->X());
+                    comp.bmin[1] = std::min(comp.bmin[1], pp->Y());
+                    comp.bmin[2] = std::min(comp.bmin[2], pp->Z());
+                    comp.bmax[0] = std::max(comp.bmax[0], pp->X());
+                    comp.bmax[1] = std::max(comp.bmax[1], pp->Y());
+                    comp.bmax[2] = std::max(comp.bmax[2], pp->Z());
+                }
+
+                const gp_Vec d0(p_ref, p0);
+                const gp_Vec d1(p_ref, p1);
+                const gp_Vec d2(p_ref, p2);
+                vol6 += d0.Dot(d1.Crossed(d2));
+
+                const gp_Vec e01(p0, p1);
+                const gp_Vec e02(p0, p2);
+                const double a_sq = e01.Crossed(e02).SquareMagnitude();
+                if (a_sq > best_area_sq) {
+                    best_area_sq = a_sq;
+                    comp.sample_pt = gp_Pnt(
+                        (p0.X() + p1.X() + p2.X()) / 3.0,
+                        (p0.Y() + p1.Y() + p2.Y()) / 3.0,
+                        (p0.Z() + p1.Z() + p2.Z()) / 3.0);
+                }
+            }
+
+            const double signed_vol = vol6 / 6.0;
+            if (!std::isfinite(signed_vol) || std::abs(signed_vol) < 1e-6) {
                 throw std::runtime_error(
-                    "E_INVALID_INPUT|STL mesh exceeds maximum allowed 100000 triangles");
+                    "E_INVALID_INPUT|STL mesh is not a closed watertight solid (zero or non-finite shell volume)");
             }
+            comp.abs_vol = std::abs(signed_vol);
+
+            // Normalize every closed shell component to strictly outward orientation (+volume).
+            // Internal void cavities are subsequently reversed when nested inside an outer body.
+            if (signed_vol < 0.0) {
+                for (uint32_t t_idx : comp.tri_indices) {
+                    StlManifoldTri& mt = mesh.tris[t_idx];
+                    std::swap(mt.v[1], mt.v[2]);
+                    const uint32_t e0 = mt.e[0];
+                    const uint32_t e1 = mt.e[1];
+                    const uint32_t e2 = mt.e[2];
+                    const bool f0 = mt.e_fwd[0];
+                    const bool f1 = mt.e_fwd[1];
+                    const bool f2 = mt.e_fwd[2];
+                    mt.e[0] = e2;
+                    mt.e_fwd[0] = !f2;
+                    mt.e[1] = e1;
+                    mt.e_fwd[1] = !f1;
+                    mt.e[2] = e0;
+                    mt.e_fwd[2] = !f0;
+                }
+            }
+            components.push_back(std::move(comp));
         }
 
-        // Apply uniform scale (e.g., 25.4 for inch -> mm) prior to Sewing so tolerances
-        // and volume checks operate in consistent millimeter space.
-        if (std::abs(scale_factor - 1.0) > 1e-12) {
-            gp_Trsf trsf;
-            trsf.SetScale(gp_Pnt(0.0, 0.0, 0.0), scale_factor);
-            BRepBuilderAPI_Transform xform(raw, trsf, Standard_True);
-            if (!xform.IsDone() || xform.Shape().IsNull()) {
-                throw std::runtime_error("E_OPERATION_FAILED|OCCT STL scale transform failed");
-            }
-            raw = xform.Shape();
-        }
-
-        BRepBuilderAPI_Sewing sewer(1e-4);
-        sewer.Add(raw);
-        sewer.Perform();
-        TopoDS_Shape sewed = sewer.SewedShape();
-        if (sewed.IsNull() || sewer.NbFreeEdges() > 0) {
+        if (components.empty()) {
             throw std::runtime_error("E_INVALID_INPUT|STL mesh is not a closed watertight solid");
         }
 
-        std::vector<TopoDS_Shell> shells;
-        for (TopExp_Explorer exp(sewed, TopAbs_SHELL); exp.More(); exp.Next()) {
-            TopoDS_Shell shell = TopoDS::Shell(exp.Current());
-            if (!BRep_Tool::IsClosed(shell)) {
+        // O(N) direct OCCT topological B-Rep builder (zero BRepBuilderAPI_Sewing!):
+        // Each unique TopoDS_Vertex and shared TopoDS_Edge is created ONCE; every planar
+        // triangular TopoDS_Face directly references its 3 shared TopoDS_Edges.
+        BRep_Builder bb;
+        const double kTol = Precision::Confusion(); // 1e-7 mm (<< 1e-5 mm min edge length)
+
+        std::vector<TopoDS_Vertex> occt_verts(mesh.verts.size());
+        for (size_t i = 0; i < mesh.verts.size(); ++i) {
+            if ((i & 2047U) == 0U) {
+                occt_throw_if_cancelled("ImportSTL");
+            }
+            bb.MakeVertex(occt_verts[i], mesh.verts[i], kTol);
+        }
+
+        std::vector<TopoDS_Edge> occt_edges(mesh.edges.size());
+        for (size_t i = 0; i < mesh.edges.size(); ++i) {
+            if ((i & 2047U) == 0U) {
+                occt_throw_if_cancelled("ImportSTL");
+            }
+            const StlManifoldEdge& me = mesh.edges[i];
+            const gp_Pnt& pu = mesh.verts[me.u];
+            const gp_Pnt& pv = mesh.verts[me.v];
+            const gp_Vec dv(pu, pv);
+            const double len = dv.Magnitude();
+            if (!std::isfinite(len) || len <= kTol * 2.0) {
+                throw std::runtime_error(
+                    "E_INVALID_INPUT|STL mesh is not a closed watertight solid (degenerate edge length)");
+            }
+            const gp_Dir dir(dv.X() / len, dv.Y() / len, dv.Z() / len);
+            Handle(Geom_Line) line3d = new Geom_Line(pu, dir);
+
+            TopoDS_Edge edge;
+            bb.MakeEdge(edge, line3d, kTol);
+            TopoDS_Vertex vu = occt_verts[me.u];
+            vu.Orientation(TopAbs_FORWARD);
+            TopoDS_Vertex vv = occt_verts[me.v];
+            vv.Orientation(TopAbs_REVERSED);
+            bb.Add(edge, vu);
+            bb.Add(edge, vv);
+            bb.Range(edge, 0.0, len);
+            bb.SameParameter(edge, Standard_True);
+            bb.SameRange(edge, Standard_True);
+            bb.UpdateVertex(vu, 0.0, edge, kTol);
+            bb.UpdateVertex(vv, len, edge, kTol);
+            occt_edges[i] = edge;
+        }
+
+        for (StlShellComp& comp : components) {
+            TopoDS_Shell shell;
+            bb.MakeShell(shell);
+            for (size_t i = 0; i < comp.tri_indices.size(); ++i) {
+                if ((i & 2047U) == 0U) {
+                    occt_throw_if_cancelled("ImportSTL");
+                }
+                const StlManifoldTri& mt = mesh.tris[comp.tri_indices[i]];
+                const gp_Pnt& p0 = mesh.verts[mt.v[0]];
+                const gp_Pnt& p1 = mesh.verts[mt.v[1]];
+                const gp_Pnt& p2 = mesh.verts[mt.v[2]];
+                const gp_Vec e01(p0, p1);
+                const gp_Vec e02(p0, p2);
+                const gp_Vec n_vec = e01.Crossed(e02);
+                const double n_len = n_vec.Magnitude();
+                const double e01_len = e01.Magnitude();
+                if (!std::isfinite(n_len) || n_len <= 1e-15 ||
+                    !std::isfinite(e01_len) || e01_len <= kTol * 2.0) {
+                    throw std::runtime_error(
+                        "E_INVALID_INPUT|STL mesh is not a closed watertight solid (degenerate face normal)");
+                }
+                const gp_Dir normal(n_vec.X() / n_len, n_vec.Y() / n_len, n_vec.Z() / n_len);
+                const gp_Dir x_dir(e01.X() / e01_len, e01.Y() / e01_len, e01.Z() / e01_len);
+                Handle(Geom_Plane) plane = new Geom_Plane(gp_Ax3(p0, normal, x_dir));
+
+                TopoDS_Face face;
+                bb.MakeFace(face, plane, kTol);
+                TopoDS_Wire wire;
+                bb.MakeWire(wire);
+                for (int k = 0; k < 3; ++k) {
+                    TopoDS_Edge e_use = occt_edges[mt.e[k]];
+                    e_use.Orientation(mt.e_fwd[k] ? TopAbs_FORWARD : TopAbs_REVERSED);
+                    bb.Add(wire, e_use);
+                }
+                wire.Closed(Standard_True);
+                bb.Add(face, wire);
+                bb.Add(shell, face);
+            }
+            shell.Closed(Standard_True);
+            comp.shell = shell;
+        }
+
+        // Assemble outer solids and classify nested internal cavity shells in O(N) using exact
+        // solid-angle winding numbers (handles hollow parts & multi-body STLs without ray degeneracies).
+        TopoDS_Shape result;
+        int outer_solid_count = 0;
+        double net_volume_mm3 = 0.0;
+
+        if (components.size() == 1U) {
+            TopoDS_Solid solid;
+            bb.MakeSolid(solid);
+            bb.Add(solid, components[0].shell);
+            result = solid;
+            outer_solid_count = 1;
+            net_volume_mm3 = components[0].abs_vol;
+        } else {
+            std::sort(
+                components.begin(),
+                components.end(),
+                [](const StlShellComp& a, const StlShellComp& b) {
+                    return a.abs_vol > b.abs_vol;
+                });
+
+            std::vector<TopoDS_Solid> outer_bodies;
+            for (size_t i = 0; i < components.size(); ++i) {
+                occt_throw_if_cancelled("ImportSTL");
+                int depth = 0;
+                int immediate_parent = -1;
+                const StlShellComp& ci = components[i];
+                for (size_t j = 0; j < i; ++j) {
+                    const StlShellComp& cj = components[j];
+                    if (cj.abs_vol <= ci.abs_vol * (1.0 + 1e-6)) {
+                        continue;
+                    }
+                    if (ci.sample_pt.X() < cj.bmin[0] - 1e-4 || ci.sample_pt.X() > cj.bmax[0] + 1e-4 ||
+                        ci.sample_pt.Y() < cj.bmin[1] - 1e-4 || ci.sample_pt.Y() > cj.bmax[1] + 1e-4 ||
+                        ci.sample_pt.Z() < cj.bmin[2] - 1e-4 || ci.sample_pt.Z() > cj.bmax[2] + 1e-4) {
+                        continue;
+                    }
+                    const double wn = compute_shell_winding_number(
+                        mesh.verts, mesh.tris, cj.tri_indices, ci.sample_pt);
+                    if (std::abs(wn) > 0.5) {
+                        ++depth;
+                        immediate_parent = static_cast<int>(j);
+                    }
+                }
+                components[i].depth = depth;
+                components[i].parent_idx = immediate_parent;
+
+                if ((depth % 2) == 0 || immediate_parent < 0) {
+                    TopoDS_Solid body;
+                    bb.MakeSolid(body);
+                    bb.Add(body, components[i].shell);
+                    components[i].body_idx = outer_bodies.size();
+                    outer_bodies.push_back(body);
+                    net_volume_mm3 += components[i].abs_vol;
+                } else {
+                    int enc = immediate_parent;
+                    if ((components[static_cast<size_t>(enc)].depth % 2) != 0) {
+                        for (int k = immediate_parent; k >= 0; --k) {
+                            const StlShellComp& ck = components[static_cast<size_t>(k)];
+                            if ((ck.depth % 2) == 0 && ck.depth == depth - 1) {
+                                const double wn = compute_shell_winding_number(
+                                    mesh.verts, mesh.tris, ck.tri_indices, ci.sample_pt);
+                                if (std::abs(wn) > 0.5) {
+                                    enc = k;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    const size_t target_body = components[static_cast<size_t>(enc)].body_idx;
+                    TopoDS_Shell void_shell = TopoDS::Shell(components[i].shell.Reversed());
+                    bb.Add(outer_bodies[target_body], void_shell);
+                    net_volume_mm3 -= components[i].abs_vol;
+                }
+            }
+
+            outer_solid_count = static_cast<int>(outer_bodies.size());
+            if (outer_bodies.size() == 1U) {
+                result = outer_bodies[0];
+            } else if (!outer_bodies.empty()) {
+                TopoDS_Compound comp;
+                bb.MakeCompound(comp);
+                for (const TopoDS_Solid& sol : outer_bodies) {
+                    bb.Add(comp, sol);
+                }
+                result = comp;
+            }
+        }
+
+        if (outer_solid_count == 0 || result.IsNull() ||
+            !std::isfinite(net_volume_mm3) || net_volume_mm3 < 1e-6) {
+            throw std::runtime_error("E_INVALID_INPUT|STL mesh is not a closed watertight solid");
+        }
+
+        // For smaller meshes (<= 4,000 triangles), also run full BRepCheck_Analyzer and coplanar
+        // face unification (e.g. merges 12 box triangles into 6 clean planar B-Rep faces in < 200 ms).
+        // For dense faceted STL meshes (> 4,000 triangles), skip quadratic ShapeUpgrade_UnifySameDomain
+        // and redundant BRepCheck_Analyzer since we already mathematically proved closed 2-manifold
+        // watertight orientation, non-degenerate faces, shared edges, and positive finite volume in O(N).
+        if (static_cast<int>(n_tris) <= MAX_STL_UNIFY_TRIANGLES) {
+            occt_throw_if_cancelled("ImportSTL");
+            GProp_GProps vprops;
+            BRepGProp::VolumeProperties(result, vprops);
+            if (std::isfinite(vprops.Mass()) && vprops.Mass() < -1e-6) {
+                result.Reverse();
+                BRepGProp::VolumeProperties(result, vprops);
+            }
+            if (!std::isfinite(vprops.Mass()) || vprops.Mass() < 1e-6) {
                 throw std::runtime_error("E_INVALID_INPUT|STL mesh is not a closed watertight solid");
             }
-            BRepCheck_Analyzer chk(shell);
-            if (!chk.IsValid()) {
-                const ShapeFixBudgetCpp stl_sh_budget = compute_shape_fix_budget_for_shape(shell);
-                Handle(ShapeFix_Shape) fix = new ShapeFix_Shape(shell);
-                apply_shape_fix_budget(fix, stl_sh_budget);
-                fix->Perform();
-                if (!fix->Shape().IsNull()) {
-                    for (TopExp_Explorer sexp(fix->Shape(), TopAbs_SHELL); sexp.More(); sexp.Next()) {
-                        TopoDS_Shell fixed_sh = TopoDS::Shell(sexp.Current());
-                        if (!BRep_Tool::IsClosed(fixed_sh)) {
-                            throw std::runtime_error(
-                                "E_INVALID_INPUT|STL mesh is not a closed watertight solid");
+
+            BRepCheck_Analyzer analyzer(result);
+            if (!analyzer.IsValid()) {
+                const ShapeFixBudgetCpp stl_fin_budget = compute_shape_fix_budget_for_shape(result);
+                Handle(ShapeFix_Shape) fix_final = new ShapeFix_Shape(result);
+                apply_shape_fix_budget(fix_final, stl_fin_budget);
+                fix_final->Perform();
+                if (!fix_final->Shape().IsNull()) {
+                    result = fix_final->Shape();
+                }
+                BRepCheck_Analyzer recheck(result);
+                if (!recheck.IsValid()) {
+                    throw std::runtime_error(
+                        "E_INVALID_SHAPE|Imported STL solid failed BRepCheck_Analyzer validation");
+                }
+            }
+
+            try {
+                occt_throw_if_cancelled("ImportSTL");
+                const ShapeFixBudgetCpp stl_uni_budget = compute_shape_fix_budget_for_shape(result);
+                const ShapePreservationSnapshotCpp pre_stl = capture_preservation_snapshot(result, 1e-6);
+                if (pre_stl.solid_count == outer_solid_count && pre_stl.volume_mm3 > 1e-6) {
+                    ShapeUpgrade_UnifySameDomain unify(result, Standard_True, Standard_True, Standard_False);
+                    unify.SetSafeInputMode(Standard_True);
+                    unify.SetLinearTolerance(std::min(1e-4, stl_uni_budget.max_tol_mm));
+                    unify.SetAngularTolerance(1e-4);
+                    unify.Build();
+                    const TopoDS_Shape& unified = unify.Shape();
+                    if (!unified.IsNull() && BRepCheck_Analyzer(unified).IsValid()) {
+                        const ShapePreservationSnapshotCpp post_stl =
+                            capture_preservation_snapshot(unified, 1e-6);
+                        if (check_shape_preservation(
+                                pre_stl, post_stl, std::max(1e-4, stl_uni_budget.max_tol_mm), false)) {
+                            result = unified;
                         }
-                        shells.push_back(fixed_sh);
-                    }
-                    continue;
-                }
-            }
-            shells.push_back(shell);
-        }
-        int outer_solid_count = 0;
-        TopoDS_Shape result = assemble_solids_with_cavities(shells, &outer_solid_count);
-        if (outer_solid_count == 0 || result.IsNull()) {
-            throw std::runtime_error("E_INVALID_INPUT|STL mesh is not a closed watertight solid");
-        }
-
-        GProp_GProps vprops;
-        BRepGProp::VolumeProperties(result, vprops);
-        if (std::isfinite(vprops.Mass()) && vprops.Mass() < -1e-6) {
-            result.Reverse();
-            BRepGProp::VolumeProperties(result, vprops);
-        }
-        if (!std::isfinite(vprops.Mass()) || vprops.Mass() < 1e-6) {
-            throw std::runtime_error("E_INVALID_INPUT|STL mesh is not a closed watertight solid");
-        }
-
-        BRepCheck_Analyzer analyzer(result);
-        if (!analyzer.IsValid()) {
-            const ShapeFixBudgetCpp stl_fin_budget = compute_shape_fix_budget_for_shape(result);
-            Handle(ShapeFix_Shape) fix_final = new ShapeFix_Shape(result);
-            apply_shape_fix_budget(fix_final, stl_fin_budget);
-            fix_final->Perform();
-            if (!fix_final->Shape().IsNull()) {
-                result = fix_final->Shape();
-            }
-            BRepCheck_Analyzer recheck(result);
-            if (!recheck.IsValid()) {
-                throw std::runtime_error(
-                    "E_INVALID_SHAPE|Imported STL solid failed BRepCheck_Analyzer validation");
-            }
-        }
-
-        // Merge coplanar adjacent STL triangles into clean unified planar B-Rep faces.
-        // Guarded by full feature/tolerance-budget preservation gate (solid count, bbox, volume, area, tol).
-        try {
-            const ShapeFixBudgetCpp stl_uni_budget = compute_shape_fix_budget_for_shape(result);
-            const ShapePreservationSnapshotCpp pre_stl = capture_preservation_snapshot(result, 1e-6);
-            if (pre_stl.solid_count == outer_solid_count && pre_stl.volume_mm3 > 1e-6) {
-                ShapeUpgrade_UnifySameDomain unify(result, Standard_True, Standard_True, Standard_False);
-                unify.SetSafeInputMode(Standard_True);
-                unify.SetLinearTolerance(std::min(1e-4, stl_uni_budget.max_tol_mm));
-                unify.SetAngularTolerance(1e-4);
-                unify.Build();
-                const TopoDS_Shape& unified = unify.Shape();
-                if (!unified.IsNull() && BRepCheck_Analyzer(unified).IsValid()) {
-                    const ShapePreservationSnapshotCpp post_stl =
-                        capture_preservation_snapshot(unified, 1e-6);
-                    if (check_shape_preservation(
-                            pre_stl, post_stl, std::max(1e-4, stl_uni_budget.max_tol_mm), false)) {
-                        result = unified;
                     }
                 }
+            } catch (const Standard_Failure&) {
+                // Keep pre-unification valid solid on OCCT unification error.
+            } catch (const OcctCancelledError&) {
+                throw;
+            } catch (...) {
+                // Keep pre-unification valid solid on unexpected error.
             }
-        } catch (const Standard_Failure&) {
-            // Keep pre-unification valid solid on OCCT unification error.
-        } catch (...) {
-            // Keep pre-unification valid solid on unexpected error.
         }
 
         return std::make_unique<ShapeHandle>(result);

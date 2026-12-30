@@ -168,6 +168,84 @@ pub struct OptimizationActionResult {
     pub after: PartEngineeringSnapshot,
 }
 
+impl OptimizationActionResult {
+    /// Evaluates honestly whether `self.after` achieved `target_grade` (both static `G_stat` and
+    /// dynamic `G_dyn`) with watertight geometry, returning `(target_achieved, overall_verdict)`.
+    pub fn evaluate_balancing_verdict(
+        &self,
+        target_grade: Iso1940Grade,
+    ) -> (bool, crate::verify::OverallEngineeringVerdict) {
+        let target_g = target_grade.max_mm_s();
+        let target_achieved = self.after.balancing_g_mm_s.is_finite()
+            && self.after.dynamic_g_mm_s.is_finite()
+            && self.after.balancing_g_mm_s <= target_g + 1.0e-9
+            && self.after.dynamic_g_mm_s <= target_g + 1.0e-9;
+        let verify_clean = self.after.mesh_watertight
+            && self.after.volume_mm3.is_finite()
+            && self.after.volume_mm3 > 0.0;
+        let verdict = if target_achieved && verify_clean {
+            crate::verify::OverallEngineeringVerdict::Pass
+        } else {
+            crate::verify::OverallEngineeringVerdict::Fail
+        };
+        (target_achieved, verdict)
+    }
+}
+
+/// Authoritative fail-closed ISO 1940-1 auto-balancing report separating target achievement,
+/// post-balance geometry verification, and document commit state.
+///
+/// `overall_verdict` is [`crate::verify::OverallEngineeringVerdict::Pass`] **ONLY** when
+/// `target_achieved && verify_clean`; whenever the requested target grade (e.g. `G2.5`) is
+/// missed or post-balance verification fails, `overall_verdict` is `Fail`, `committed` is `false`,
+/// and no unconfirmed balance bore is committed into the part document.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BalancingOptimizationReport {
+    pub action_name: String,
+    pub target_grade: Iso1940Grade,
+    pub target_g_mm_s: f64,
+    pub before_effective_g_mm_s: f64,
+    pub residual_g_stat_mm_s: f64,
+    pub residual_g_dyn_mm_s: f64,
+    pub residual_effective_g_mm_s: f64,
+    pub residual_grade_achieved: String,
+    pub target_achieved: bool,
+    pub verify_clean: bool,
+    pub overall_verdict: crate::verify::OverallEngineeringVerdict,
+    pub passed: bool,
+    pub applied: bool,
+    pub committed: bool,
+    pub already_balanced: bool,
+    pub feature_id_added: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_best_g_stat_mm_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_best_g_dyn_mm_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_best_grade: Option<String>,
+    #[serde(default)]
+    pub failure_reasons: Vec<String>,
+    pub summary_de: String,
+    pub details_de: Vec<String>,
+    pub before: PartEngineeringSnapshot,
+    pub after: PartEngineeringSnapshot,
+}
+
+impl BalancingOptimizationReport {
+    /// Converts this balancing report into the generic [`OptimizationActionResult`].
+    pub fn into_action_result(self) -> OptimizationActionResult {
+        OptimizationActionResult {
+            action_name: self.action_name,
+            applied: self.applied,
+            feature_id_added: self.feature_id_added,
+            summary_de: self.summary_de,
+            details_de: self.details_de,
+            before: self.before,
+            after: self.after,
+        }
+    }
+}
+
 // ============================================================================
 // 2. Mutation 1: Closed-Loop ISO 1940-1 Auto-Balance Hole Insertion
 // ============================================================================
@@ -180,6 +258,7 @@ struct BalanceHoleSpec {
     r_drill_mm: f64,
     diameter_mm: f64,
     depth_mm: f64,
+    is_radial: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -202,12 +281,27 @@ fn is_auto_balance_feature_name(name: &str) -> bool {
 /// Computes exact CoG & dynamic couple unbalance and inserts closed-loop empirically calibrated
 /// `FeatureKind::HoleWizard` balance hole(s) (`"Wuchtbohrung_ISO1940_Auto"` and, when dynamic
 /// couple unbalance requires two correction planes, `"Wuchtbohrung_ISO1940_Auto_P2"`), verifying
-/// 3D B-Rep local wall/bore/cone ligament safety, watertight single-solid topology, and strict
-/// improvement in `max(G_stat, G_dyn)` before committing.
+/// 3D B-Rep local wall/bore/cone ligament safety, watertight single-solid topology, strict B-Rep
+/// validity, and actual attainment of `cfg.target_grade` before committing.
+///
+/// Delegates to [`auto_balance_part_verified`]: if `cfg.target_grade` is missed or post-balance
+/// verification fails, `*doc` is left strictly untouched (`applied = false`, zero unconfirmed
+/// balance bores written).
 pub fn apply_auto_balance_hole(
     doc: &mut PartDocument,
     cfg: &AutoBalanceConfig,
 ) -> Result<OptimizationActionResult, CoreError> {
+    auto_balance_part_verified(doc, cfg).map(BalancingOptimizationReport::into_action_result)
+}
+
+/// Fail-closed verified ISO 1940-1 auto-balancer returning a complete [`BalancingOptimizationReport`]
+/// with explicit `target_achieved`, `residual_grade_achieved`, `verify_clean`, `committed`, and
+/// `overall_verdict` (`Pass` ONLY when `target_achieved && verify_clean`; `Fail` whenever the target
+/// grade is missed or post-balance verification fails, never writing unconfirmed bores to `*doc`).
+pub fn auto_balance_part_verified(
+    doc: &mut PartDocument,
+    cfg: &AutoBalanceConfig,
+) -> Result<BalancingOptimizationReport, CoreError> {
     if !cfg.rpm.is_finite() || cfg.rpm <= 0.0 {
         return Err(CoreError::InvalidDocument(
             "Ungültige Drehzahl für Auto-Auswuchten (rpm muss endlich und > 0 sein).".into(),
@@ -250,11 +344,88 @@ pub fn apply_auto_balance_hole(
     }
     let before_eff_g = before.balancing_g_mm_s.max(before.dynamic_g_mm_s);
     let target_g = cfg.target_grade.max_mm_s();
+    let make_failed_report =
+        |before: PartEngineeringSnapshot,
+         summary_de: String,
+         details_de: Vec<String>,
+         failure_reasons: Vec<String>,
+         candidate_best: Option<(f64, f64, String)>| {
+            let residual_g_stat_mm_s = before.balancing_g_mm_s;
+            let residual_g_dyn_mm_s = before.dynamic_g_mm_s;
+            let residual_effective_g_mm_s = residual_g_stat_mm_s.max(residual_g_dyn_mm_s);
+            let residual_grade_achieved = before.balancing_grade.clone();
+            let (candidate_best_g_stat_mm_s, candidate_best_g_dyn_mm_s, candidate_best_grade) =
+                match candidate_best {
+                    Some((gs, gd, gr)) => (Some(gs), Some(gd), Some(gr)),
+                    None => (None, None, None),
+                };
+            BalancingOptimizationReport {
+                action_name: "Auto-Auswuchten (ISO 1940-1)".to_string(),
+                target_grade: cfg.target_grade,
+                target_g_mm_s: target_g,
+                before_effective_g_mm_s: before_eff_g,
+                residual_g_stat_mm_s,
+                residual_g_dyn_mm_s,
+                residual_effective_g_mm_s,
+                residual_grade_achieved,
+                target_achieved: false,
+                verify_clean: false,
+                overall_verdict: crate::verify::OverallEngineeringVerdict::Fail,
+                passed: false,
+                applied: false,
+                committed: false,
+                already_balanced: false,
+                feature_id_added: None,
+                candidate_best_g_stat_mm_s,
+                candidate_best_g_dyn_mm_s,
+                candidate_best_grade,
+                failure_reasons,
+                summary_de,
+                details_de,
+                after: before.clone(),
+                before,
+            }
+        };
+
     if before_eff_g <= target_g + 1.0e-9 {
-        return Ok(OptimizationActionResult {
+        let before_verify_clean = build_before.solid.as_ref().is_some_and(|s| {
+            let audit = s.validate_geometry_report();
+            audit.is_valid && audit.open_shell_count == 0 && before.mesh_watertight
+        }) && !has_rebuild_errors(&build_before);
+        let verdict = if before_verify_clean {
+            crate::verify::OverallEngineeringVerdict::Pass
+        } else {
+            crate::verify::OverallEngineeringVerdict::Fail
+        };
+        let failure_reasons = if before_verify_clean {
+            Vec::new()
+        } else {
+            vec![
+                "Ausgangs-B-Rep verletzt Geometrie-/Wasserdichtigkeitspruefung trotz erfuellter Wuchtguete."
+                    .into(),
+            ]
+        };
+        return Ok(BalancingOptimizationReport {
             action_name: "Auto-Auswuchten (ISO 1940-1)".to_string(),
+            target_grade: cfg.target_grade,
+            target_g_mm_s: target_g,
+            before_effective_g_mm_s: before_eff_g,
+            residual_g_stat_mm_s: before.balancing_g_mm_s,
+            residual_g_dyn_mm_s: before.dynamic_g_mm_s,
+            residual_effective_g_mm_s: before_eff_g,
+            residual_grade_achieved: before.balancing_grade.clone(),
+            target_achieved: true,
+            verify_clean: before_verify_clean,
+            overall_verdict: verdict,
+            passed: verdict.is_pass(),
             applied: false,
+            committed: false,
+            already_balanced: true,
             feature_id_added: None,
+            candidate_best_g_stat_mm_s: None,
+            candidate_best_g_dyn_mm_s: None,
+            candidate_best_grade: None,
+            failure_reasons,
             summary_de: format!(
                 "Bauteil erfüllt bereits {} statisch & dynamisch (G_stat = {:.3}, G_dyn = {:.3} <= {:.1} mm/s) - keine Wuchtbohrung erforderlich.",
                 cfg.target_grade.label(),
@@ -310,20 +481,24 @@ pub fn apply_auto_balance_hole(
     let e_mm = e_a.hypot(e_b);
     let min_possible_dia = 2.0_f64.min(max_dia);
     if max_depth < 1.0 || r_outer <= 2.0 * wall_margin + min_possible_dia {
-        return Ok(OptimizationActionResult {
-            action_name: "Auto-Auswuchten (ISO 1940-1)".to_string(),
-            applied: false,
-            feature_id_added: None,
-            summary_de:
-                "Geometrie bietet keinen ausreichenden Bauraum für eine sichere Wuchtbohrung."
-                    .to_string(),
-            details_de: vec![format!(
+        let reason = format!(
+            "Geometrie bietet keinen ausreichenden Bauraum für eine sichere Wuchtbohrung (Ziel {} nicht erreicht; R={:.1} mm, L={:.1} mm, Wand={:.1} mm).",
+            cfg.target_grade.label(),
+            r_outer,
+            axial_span,
+            wall_margin
+        );
+        return Ok(make_failed_report(
+            before,
+            "Geometrie bietet keinen ausreichenden Bauraum für eine sichere Wuchtbohrung."
+                .to_string(),
+            vec![format!(
                 "Außenradius R = {:.1} mm, axiale Länge L = {:.1} mm, Mindestwandstärke = {:.1} mm.",
                 r_outer, axial_span, wall_margin
             )],
-            after: before.clone(),
-            before,
-        });
+            vec![reason],
+            None,
+        ));
     }
 
     let base_inertia = base_solid.inertia_tensor();
@@ -501,6 +676,7 @@ pub fn apply_auto_balance_hole(
                         r_drill_mm: r_drill,
                         diameter_mm: dia,
                         depth_mm: d1_active,
+                        is_radial: false,
                     }],
                     g_stat_mm_s: eval_1_active.g_stat_mm_s,
                     g_dyn_mm_s: eval_1_active.g_dyn_mm_s,
@@ -582,6 +758,7 @@ pub fn apply_auto_balance_hole(
                                     r_drill_mm: r_drill,
                                     diameter_mm: dia,
                                     depth_mm: depth_2,
+                                    is_radial: false,
                                 }],
                                 g_stat_mm_s: g2_stat,
                                 g_dyn_mm_s: g2_dyn,
@@ -642,6 +819,7 @@ pub fn apply_auto_balance_hole(
                                                     r_drill_mm: r_drill,
                                                     diameter_mm: dia,
                                                     depth_mm: depth_3,
+                                                    is_radial: false,
                                                 }],
                                                 g_stat_mm_s: eval_3.g_stat_mm_s,
                                                 g_dyn_mm_s: eval_3.g_dyn_mm_s,
@@ -724,7 +902,8 @@ pub fn apply_auto_balance_hole(
                 // Split max depth per end safely so opposing holes never meet in the middle
                 let two_plane_max_depth =
                     max_depth.min(((axial_span - wall_margin) * 0.5).max(1.0));
-                let two_plane_fracs: [f64; 8] = [0.86, 0.82, 0.78, 0.70, 0.62, 0.54, 0.46, 0.40];
+                let two_plane_fracs: [f64; 10] =
+                    [0.88, 0.84, 0.80, 0.74, 0.68, 0.62, 0.56, 0.50, 0.44, 0.38];
 
                 for &frac in &two_plane_fracs {
                     let r_min = (wall_margin + 0.5 * min_possible_dia).min(r_outer * 0.5);
@@ -858,6 +1037,7 @@ pub fn apply_auto_balance_hole(
                             r_drill_mm: r_drill,
                             diameter_mm: dia1,
                             depth_mm: d1,
+                            is_radial: false,
                         };
                         let hole2 = BalanceHoleSpec {
                             plane: plane2,
@@ -866,6 +1046,7 @@ pub fn apply_auto_balance_hole(
                             r_drill_mm: r_drill,
                             diameter_mm: dia2,
                             depth_mm: d2,
+                            is_radial: false,
                         };
                         let Some(ev) = evaluate_two_plane_balance_candidate(
                             base_solid,
@@ -941,36 +1122,308 @@ pub fn apply_auto_balance_hole(
         }
     }
 
+    // ------------------------------------------------------------------------
+    // Stage 3: Radial OD Balancing at Couple-Canceling Axial Station
+    // Activated when axial 1-plane & 2-plane holes cannot satisfy `max(G_stat, G_dyn) <= target_g`
+    // (e.g. hollow stepped chucks with thin clamping noses where real Schenck/Hainbuch balancing
+    // drills radially into the outer cylindrical wall at `s* = s_com + (C · u_hat) / U_stat`).
+    // ------------------------------------------------------------------------
+    let need_radial = best
+        .as_ref()
+        .map(|c| c.effective_g_mm_s > target_g)
+        .unwrap_or(true);
+    if need_radial && e_mm > 1.0e-7 && u_before_g_mm > 1.0e-6 {
+        let (u_a, u_b) = (e_a / e_mm, e_b / e_mm);
+        let s_min = mp_before.bbox_min[ax_idx];
+        let s_max = mp_before.bbox_max[ax_idx];
+        let s_com = mp_before.center_of_mass[ax_idx];
+        let c_proj = c_before[0] * u_a + c_before[1] * u_b;
+        let s_target =
+            (s_com + c_proj / u_before_g_mm).clamp(s_min + 2.5, (s_max - 2.5).max(s_min + 2.5));
+        let mut s_candidates: Vec<f64> = Vec::new();
+        for &delta_s in &[0.0_f64, -0.8, 0.8, -1.8, 1.8] {
+            let sc = (s_target + delta_s).clamp(s_min + 2.5, (s_max - 2.5).max(s_min + 2.5));
+            if s_candidates.iter().all(|&prev| (prev - sc).abs() > 0.2) {
+                s_candidates.push(sc);
+            }
+        }
+        'radial_station: for s_coord in s_candidates {
+            let (raw_plane, x_mm, y_mm) =
+                radial_balance_hole_plane_and_xy(mp_before, cfg.axis, r_outer, u_a, u_b, s_coord);
+            let Some((d_enter, d_exit)) = probe_local_axial_solid_span(
+                &build_base.mesh,
+                raw_plane,
+                x_mm,
+                y_mm,
+                r_outer * 1.1,
+            ) else {
+                continue;
+            };
+            let plane_shift = if d_enter > 0.5 { d_enter - 0.25 } else { 0.0 };
+            let plane = PlaneRef::new(raw_plane.base, raw_plane.offset_mm + plane_shift);
+            let air_lead = (d_enter - plane_shift).max(0.0);
+            let local_max_depth = cfg
+                .max_hole_depth_mm
+                .min((d_exit - plane_shift - wall_margin - 0.25).max(0.0));
+            if local_max_depth < 2.0 + air_lead {
+                continue;
+            }
+            let r_entry = (r_outer - d_enter).max(2.0);
+            let target_metal_d = (0.60 * (local_max_depth - air_lead))
+                .clamp(4.0, (local_max_depth - air_lead).max(1.0));
+            let r_mid_est = (r_entry - 0.5 * target_metal_d).max(2.0);
+            let dv_est = (u_before_g_mm / r_mid_est) / (density * 1.0e-3);
+            let dia_init = round_tenth(
+                (4.0 * dv_est / (PI * target_metal_d))
+                    .sqrt()
+                    .clamp(2.0, max_dia),
+            )
+            .clamp(2.0, max_dia);
+            let radial_depth_for_dia = |d_try: f64| -> f64 {
+                let area = 0.25 * PI * d_try * d_try;
+                let v_lin = u_before_g_mm / (density * 1.0e-3 * area);
+                let disc = (r_entry * r_entry - 2.0 * v_lin).max(0.0);
+                let metal_d = if disc > 0.0 {
+                    r_entry - disc.sqrt()
+                } else {
+                    local_max_depth - air_lead
+                };
+                (air_lead + metal_d).clamp((1.0 + air_lead).min(local_max_depth), local_max_depth)
+            };
+            let dia_candidates = [
+                dia_init,
+                round_tenth((dia_init * 0.85).clamp(2.0, max_dia)),
+                round_tenth((dia_init * 0.72).clamp(2.0, max_dia)),
+                round_tenth((dia_init * 1.15).clamp(2.0, max_dia)),
+                10.0_f64.min(max_dia),
+                8.0_f64.min(max_dia),
+                6.0_f64.min(max_dia),
+            ];
+            let mut tried_dias: Vec<f64> = Vec::new();
+            for &d_try in &dia_candidates {
+                if d_try < 2.0 || d_try > max_dia + 1.0e-6 {
+                    continue;
+                }
+                if tried_dias.iter().any(|&p| (p - d_try).abs() < 0.15) {
+                    continue;
+                }
+                tried_dias.push(d_try);
+                let depth_1 = radial_depth_for_dia(d_try);
+                if !balance_hole_has_safe_wall_ligament_mesh_ex(
+                    &build_base.mesh,
+                    plane,
+                    x_mm,
+                    y_mm,
+                    d_try,
+                    depth_1,
+                    wall_margin,
+                    true,
+                ) {
+                    continue;
+                }
+                let Some(eval_1) = evaluate_balance_hole_candidate(
+                    base_solid,
+                    plane,
+                    x_mm,
+                    y_mm,
+                    d_try,
+                    depth_1,
+                    density,
+                    rpm,
+                    cfg.axis,
+                    cfg.target_grade,
+                    u_a,
+                    u_b,
+                ) else {
+                    continue;
+                };
+                let delta_u_1 = u_before_g_mm - eval_1.u_proj_g_mm;
+                if delta_u_1 <= 1.0e-3 * u_before_g_mm {
+                    continue;
+                }
+                let r_eff = (r_entry - 0.5 * (depth_1 - air_lead)).max(1.0);
+                let mut best_rad = BalanceCandidate {
+                    holes: vec![BalanceHoleSpec {
+                        plane,
+                        x_mm,
+                        y_mm,
+                        r_drill_mm: r_eff,
+                        diameter_mm: d_try,
+                        depth_mm: depth_1,
+                        is_radial: true,
+                    }],
+                    g_stat_mm_s: eval_1.g_stat_mm_s,
+                    g_dyn_mm_s: eval_1.g_dyn_mm_s,
+                    effective_g_mm_s: eval_1.effective_g_mm_s,
+                    volume_removed_mm3: (mp_before.volume_mm3 - eval_1.volume_mm3).max(0.0),
+                    passes_used: 1,
+                };
+
+                // Pass 2: Empirical radial depth calibration
+                let metal_d1 = (depth_1 - air_lead).max(0.25);
+                let sens = delta_u_1 / metal_d1;
+                let depth_2 = (air_lead + u_before_g_mm / sens)
+                    .clamp((1.0 + air_lead).min(local_max_depth), local_max_depth);
+                if (depth_2 - depth_1).abs() > 0.02
+                    && balance_hole_has_safe_wall_ligament_mesh_ex(
+                        &build_base.mesh,
+                        plane,
+                        x_mm,
+                        y_mm,
+                        d_try,
+                        depth_2,
+                        wall_margin,
+                        true,
+                    )
+                {
+                    if let Some(eval_2) = evaluate_balance_hole_candidate(
+                        base_solid,
+                        plane,
+                        x_mm,
+                        y_mm,
+                        d_try,
+                        depth_2,
+                        density,
+                        rpm,
+                        cfg.axis,
+                        cfg.target_grade,
+                        u_a,
+                        u_b,
+                    ) {
+                        if eval_2.effective_g_mm_s < best_rad.effective_g_mm_s - 1.0e-6 {
+                            best_rad = BalanceCandidate {
+                                holes: vec![BalanceHoleSpec {
+                                    plane,
+                                    x_mm,
+                                    y_mm,
+                                    r_drill_mm: (r_entry - 0.5 * (depth_2 - air_lead)).max(1.0),
+                                    diameter_mm: d_try,
+                                    depth_mm: depth_2,
+                                    is_radial: true,
+                                }],
+                                g_stat_mm_s: eval_2.g_stat_mm_s,
+                                g_dyn_mm_s: eval_2.g_dyn_mm_s,
+                                effective_g_mm_s: eval_2.effective_g_mm_s,
+                                volume_removed_mm3: (mp_before.volume_mm3 - eval_2.volume_mm3)
+                                    .max(0.0),
+                                passes_used: 2,
+                            };
+                        }
+                        // Pass 3: Exact secant refinement (accounts for radial `r(t) = r_entry - t` nonlinearity)
+                        if eval_2.g_stat_mm_s > target_g * 0.25 && (depth_2 - depth_1).abs() > 0.05
+                        {
+                            let slope =
+                                (eval_1.u_proj_g_mm - eval_2.u_proj_g_mm) / (depth_2 - depth_1);
+                            if slope > 1.0e-5 {
+                                let depth_3 = (depth_2 + eval_2.u_proj_g_mm / slope)
+                                    .clamp((1.0 + air_lead).min(local_max_depth), local_max_depth);
+                                if (depth_3 - depth_2).abs() > 0.02
+                                    && balance_hole_has_safe_wall_ligament_mesh_ex(
+                                        &build_base.mesh,
+                                        plane,
+                                        x_mm,
+                                        y_mm,
+                                        d_try,
+                                        depth_3,
+                                        wall_margin,
+                                        true,
+                                    )
+                                {
+                                    if let Some(eval_3) = evaluate_balance_hole_candidate(
+                                        base_solid,
+                                        plane,
+                                        x_mm,
+                                        y_mm,
+                                        d_try,
+                                        depth_3,
+                                        density,
+                                        rpm,
+                                        cfg.axis,
+                                        cfg.target_grade,
+                                        u_a,
+                                        u_b,
+                                    ) {
+                                        if eval_3.effective_g_mm_s
+                                            < best_rad.effective_g_mm_s - 1.0e-6
+                                        {
+                                            best_rad = BalanceCandidate {
+                                                holes: vec![BalanceHoleSpec {
+                                                    plane,
+                                                    x_mm,
+                                                    y_mm,
+                                                    r_drill_mm: (r_entry
+                                                        - 0.5 * (depth_3 - air_lead))
+                                                        .max(1.0),
+                                                    diameter_mm: d_try,
+                                                    depth_mm: depth_3,
+                                                    is_radial: true,
+                                                }],
+                                                g_stat_mm_s: eval_3.g_stat_mm_s,
+                                                g_dyn_mm_s: eval_3.g_dyn_mm_s,
+                                                effective_g_mm_s: eval_3.effective_g_mm_s,
+                                                volume_removed_mm3: (mp_before.volume_mm3
+                                                    - eval_3.volume_mm3)
+                                                    .max(0.0),
+                                                passes_used: 3,
+                                            };
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let is_better = match &best {
+                    None => true,
+                    Some(prev) => best_rad.effective_g_mm_s < prev.effective_g_mm_s - 1.0e-6,
+                };
+                if is_better {
+                    best = Some(best_rad);
+                }
+                if let Some(ref cand) = best {
+                    if cand.effective_g_mm_s <= target_g {
+                        break 'radial_station;
+                    }
+                }
+                // Found a geometrically legal diameter at this station; no need to test all smaller fallback diameters
+                break;
+            }
+        }
+    }
+
     let Some(winner) = best else {
-        return Ok(OptimizationActionResult {
-            action_name: "Auto-Auswuchten (ISO 1940-1)".to_string(),
-            applied: false,
-            feature_id_added: None,
-            summary_de: "Keine fehlerfreie Wuchtbohrung mit sicherer 3D-Wandstärke im zulässigen Bauraum gefunden — Dokument unverändert.".to_string(),
-            details_de: vec![format!(
+        let msg = "Keine fehlerfreie Wuchtbohrung mit sicherer 3D-Wandstärke im zulässigen Bauraum gefunden — Dokument unverändert.".to_string();
+        return Ok(make_failed_report(
+            before,
+            msg.clone(),
+            vec![format!(
                 "Alle geprüften Radien (max. Ø{max_dia:.1} mm × {max_depth:.1} mm, Mindestwandstärke {wall_margin:.1} mm) ergaben keinen kollisions- und durchbruchsfreien Materialabtrag."
             )],
-            after: before.clone(),
-            before,
-        });
+            vec![msg],
+            None,
+        ));
     };
 
     if winner.effective_g_mm_s >= before_eff_g - 1.0e-6 {
-        return Ok(OptimizationActionResult {
-            action_name: "Auto-Auswuchten (ISO 1940-1)".to_string(),
-            applied: false,
-            feature_id_added: None,
-            summary_de: format!(
-                "Keine Verbesserung gegenüber max(G_stat, G_dyn) = {:.2} mm/s erreicht — Dokument unverändert.",
-                before_eff_g
-            ),
-            details_de: vec![format!(
+        let msg = format!(
+            "Keine Verbesserung gegenüber max(G_stat, G_dyn) = {:.2} mm/s erreicht — Dokument unverändert.",
+            before_eff_g
+        );
+        return Ok(make_failed_report(
+            before,
+            msg.clone(),
+            vec![format!(
                 "Bester zulässiger Kandidat erreichte G_stat = {:.2} mm/s, G_dyn = {:.2} mm/s.",
                 winner.g_stat_mm_s, winner.g_dyn_mm_s
             )],
-            after: before.clone(),
-            before,
-        });
+            vec![msg],
+            Some((
+                winner.g_stat_mm_s,
+                winner.g_dyn_mm_s,
+                format!("G_eff={:.2} mm/s", winner.effective_g_mm_s),
+            )),
+        ));
     }
 
     // Final exact OCCT B-Rep local wall ligament + full document rebuild + watertightness audit
@@ -979,7 +1432,7 @@ pub fn apply_auto_balance_hole(
     let mut progressive_solid: Option<hainbuch_kernel::BrepSolid> = None;
     for (idx, h) in winner.holes.iter().enumerate() {
         let check_solid = progressive_solid.as_ref().unwrap_or(base_solid);
-        if !balance_hole_has_safe_wall_ligament(
+        if !balance_hole_has_safe_wall_ligament_ex(
             check_solid,
             h.plane,
             h.x_mm,
@@ -987,18 +1440,16 @@ pub fn apply_auto_balance_hole(
             h.diameter_mm,
             h.depth_mm,
             wall_margin,
+            h.is_radial,
         ) {
-            return Ok(OptimizationActionResult {
-                action_name: "Auto-Auswuchten (ISO 1940-1)".to_string(),
-                applied: false,
-                feature_id_added: None,
-                summary_de:
-                    "Wuchtbohrung unterschreitet die exakte 3D-B-Rep-Mindestwandstärke — Dokument unverändert."
-                        .to_string(),
-                details_de: Vec::new(),
-                after: before.clone(),
+            let msg = "Wuchtbohrung unterschreitet die exakte 3D-B-Rep-Mindestwandstärke — Dokument unverändert.".to_string();
+            return Ok(make_failed_report(
                 before,
-            });
+                msg.clone(),
+                Vec::new(),
+                vec![msg],
+                None,
+            ));
         }
         if idx + 1 < winner.holes.len() {
             let cut_cyl = hainbuch_kernel::BrepSolid::extrude_circle(
@@ -1028,56 +1479,142 @@ pub fn apply_auto_balance_hole(
         );
     }
     let winner_build = verify_doc.rebuild_incremental(&mut cache, 0.25);
-    if has_rebuild_errors(&winner_build)
-        || winner_build.solid.is_none()
-        || winner_build.mass_props.num_solids != 1
-    {
-        return Ok(OptimizationActionResult {
-            action_name: "Auto-Auswuchten (ISO 1940-1)".to_string(),
-            applied: false,
-            feature_id_added: None,
-            summary_de:
-                "Vollständiger OCCT-Rebuild der gewählten Wuchtbohrung schlug fehl — Dokument unverändert."
-                    .to_string(),
-            details_de: Vec::new(),
-            after: before.clone(),
+    let Some(winner_solid) = winner_build.solid.as_ref() else {
+        let msg = "Vollständiger OCCT-Rebuild der gewählten Wuchtbohrung schlug fehl — Dokument unverändert.".to_string();
+        return Ok(make_failed_report(
             before,
-        });
+            msg.clone(),
+            Vec::new(),
+            vec![msg],
+            None,
+        ));
+    };
+    if has_rebuild_errors(&winner_build) || winner_build.mass_props.num_solids != 1 {
+        let msg = "Vollständiger OCCT-Rebuild der gewählten Wuchtbohrung schlug fehl — Dokument unverändert.".to_string();
+        return Ok(make_failed_report(
+            before,
+            msg.clone(),
+            Vec::new(),
+            vec![msg],
+            None,
+        ));
     }
-    if !winner_build
+    let winner_audit = winner_solid.validate_geometry_report();
+    let winner_mesh_watertight = winner_build
         .mesh
         .audit_mesh_quality(Some(winner_build.mass_props.volume_mm3))
-        .watertight
+        .watertight;
+    if !winner_mesh_watertight
+        || !winner_audit.is_valid
+        || winner_audit.open_shell_count > 0
+        || winner_audit.solid_count != 1
     {
-        return Ok(OptimizationActionResult {
-            action_name: "Auto-Auswuchten (ISO 1940-1)".to_string(),
-            applied: false,
-            feature_id_added: None,
-            summary_de:
-                "Wuchtbohrung verletzt die Wasserdichtigkeit des B-Rep-Netzes — Dokument unverändert."
-                    .to_string(),
-            details_de: Vec::new(),
-            after: before.clone(),
+        let msg = "Wuchtbohrung verletzt die Wasserdichtigkeit oder B-Rep-Topologie des Festkörpers — Dokument unverändert.".to_string();
+        return Ok(make_failed_report(
             before,
-        });
+            msg.clone(),
+            winner_audit.issues,
+            vec![msg],
+            None,
+        ));
     }
 
     // Capture post-optimization snapshot on `verify_doc` BEFORE mutating `*doc` so any fallible
-    // snapshot error leaves `*doc` strictly untouched (transactional guarantee).
-    let after = capture_engineering_snapshot_from_build(
+    // snapshot error or missed target leaves `*doc` strictly untouched (transactional guarantee).
+    let after_cand = capture_engineering_snapshot_from_build(
         &verify_doc,
         &winner_build,
         rpm,
         cfg.axis,
         cfg.target_grade,
     )?;
-    if !after.balancing_g_mm_s.is_finite() || !after.dynamic_g_mm_s.is_finite() {
+    if !after_cand.balancing_g_mm_s.is_finite() || !after_cand.dynamic_g_mm_s.is_finite() {
         return Err(CoreError::InvalidDocument(
             "Nach-Wucht-Analyse lieferte nicht-endliche G-Werte — Dokument unverändert.".into(),
         ));
     }
 
-    // Commit winning feature(s) directly into *doc (replacing any prior auto-balance holes cleanly)
+    let achieved_static_target = after_cand.balancing_g_mm_s <= target_g + 1.0e-9;
+    let achieved_dynamic_target = after_cand.dynamic_g_mm_s <= target_g + 1.0e-9;
+    let target_achieved = achieved_static_target && achieved_dynamic_target;
+    let after_cand_eff_g = after_cand.balancing_g_mm_s.max(after_cand.dynamic_g_mm_s);
+
+    // Fail-closed: if the requested ISO 1940-1 target grade (e.g. G2.5) is NOT achieved within
+    // geometric/wall-thickness limits, DO NOT write unconfirmed balance bores into `*doc`!
+    if !target_achieved {
+        let mut failure_reasons = Vec::new();
+        if !achieved_static_target {
+            failure_reasons.push(format!(
+                "Statische Zielgüte {} verfehlt: bester Kandidat G_stat = {:.2} mm/s > {:.1} mm/s (erreicht: {}).",
+                cfg.target_grade.label(),
+                after_cand.balancing_g_mm_s,
+                target_g,
+                after_cand.balancing_grade
+            ));
+        }
+        if !achieved_dynamic_target {
+            failure_reasons.push(format!(
+                "Dynamische 2-Ebenen-Zielgüte {} verfehlt: bester Kandidat G_dyn = {:.2} mm/s > {:.1} mm/s (Rest-Momentenunwucht C = {:.1} g·mm²).",
+                cfg.target_grade.label(),
+                after_cand.dynamic_g_mm_s,
+                target_g,
+                after_cand.couple_unbalance_g_mm2
+            ));
+        }
+        let summary_de = format!(
+            "FEHLGESCHLAGEN: Zielgüte {} nicht erreicht — bester zulässiger Kandidat erreicht nur G_stat = {:.2} mm/s, G_dyn = {:.2} mm/s ({}, Ziel <= {:.1} mm/s). Keine unbestätigte Wuchtbohrung geschrieben (Dokument unverändert).",
+            cfg.target_grade.label(),
+            after_cand.balancing_g_mm_s,
+            after_cand.dynamic_g_mm_s,
+            after_cand.balancing_grade,
+            target_g
+        );
+        let details_de = vec![
+            format!(
+                "Ausgangszustand unverändert: G_stat = {:.2} mm/s, G_dyn = {:.2} mm/s ({}).",
+                before.balancing_g_mm_s, before.dynamic_g_mm_s, before.balancing_grade
+            ),
+            format!(
+                "Bester geprüfter Bohrungskandidat (verworfen, nicht committet): G_stat = {:.2} mm/s, G_dyn = {:.2} mm/s ({}, max_eff = {:.2} mm/s vs. Ziel {:.1} mm/s).",
+                after_cand.balancing_g_mm_s,
+                after_cand.dynamic_g_mm_s,
+                after_cand.balancing_grade,
+                after_cand_eff_g,
+                target_g
+            ),
+            format!(
+                "Bohrungsgrenzen: max. Ø{max_dia:.1} mm × {max_depth:.1} mm, Mindestwandstärke {wall_margin:.1} mm."
+            ),
+        ];
+        return Ok(BalancingOptimizationReport {
+            action_name: "Auto-Auswuchten (ISO 1940-1)".to_string(),
+            target_grade: cfg.target_grade,
+            target_g_mm_s: target_g,
+            before_effective_g_mm_s: before_eff_g,
+            residual_g_stat_mm_s: after_cand.balancing_g_mm_s,
+            residual_g_dyn_mm_s: after_cand.dynamic_g_mm_s,
+            residual_effective_g_mm_s: after_cand_eff_g,
+            residual_grade_achieved: after_cand.balancing_grade.clone(),
+            target_achieved: false,
+            verify_clean: true,
+            overall_verdict: crate::verify::OverallEngineeringVerdict::Fail,
+            passed: false,
+            applied: false,
+            committed: false,
+            already_balanced: false,
+            feature_id_added: None,
+            candidate_best_g_stat_mm_s: Some(after_cand.balancing_g_mm_s),
+            candidate_best_g_dyn_mm_s: Some(after_cand.dynamic_g_mm_s),
+            candidate_best_grade: Some(after_cand.balancing_grade),
+            failure_reasons,
+            summary_de,
+            details_de,
+            after: before.clone(),
+            before,
+        });
+    }
+
+    // Commit winning verified feature(s) directly into *doc (replacing any prior auto-balance holes cleanly)
     if had_prior_balance_hole {
         doc.features
             .retain(|f| !is_auto_balance_feature_name(&f.name));
@@ -1096,34 +1633,17 @@ pub fn apply_auto_balance_hole(
         added_fids.push(fid);
     }
     let primary_fid = added_fids[0];
-
+    let after = after_cand;
     let after_eff_g = after.balancing_g_mm_s.max(after.dynamic_g_mm_s);
     let improvement_pct = if before_eff_g > 1.0e-9 {
         (1.0 - after_eff_g / before_eff_g) * 100.0
     } else {
         0.0
     };
-    let achieved_static_target = after.balancing_g_mm_s <= target_g + 1.0e-9;
-    let achieved_dynamic_target = after.dynamic_g_mm_s <= target_g + 1.0e-9;
-    let status_tag = if achieved_static_target && achieved_dynamic_target {
-        format!(
-            "Zielgüte {} statisch & dynamisch erreicht",
-            cfg.target_grade.label()
-        )
-    } else if achieved_static_target {
-        format!(
-            "Statisch {} erreicht, aber 2-Ebenen G_dyn = {:.2} mm/s (Rest-Momentenunwucht C = {:.1} g·mm²)",
-            cfg.target_grade.label(),
-            after.dynamic_g_mm_s,
-            after.couple_unbalance_g_mm2
-        )
-    } else {
-        format!(
-            "Unwucht deutlich reduziert ({}, Ziel {})",
-            after.balancing_grade,
-            cfg.target_grade.label()
-        )
-    };
+    let status_tag = format!(
+        "Zielgüte {} statisch & dynamisch erreicht",
+        cfg.target_grade.label()
+    );
 
     let primary_hole = &winner.holes[0];
     let summary_de = if winner.holes.len() == 2 {
@@ -1187,10 +1707,27 @@ pub fn apply_auto_balance_hole(
         winner.passes_used
     ));
 
-    Ok(OptimizationActionResult {
+    Ok(BalancingOptimizationReport {
         action_name: "Auto-Auswuchten (ISO 1940-1)".to_string(),
+        target_grade: cfg.target_grade,
+        target_g_mm_s: target_g,
+        before_effective_g_mm_s: before_eff_g,
+        residual_g_stat_mm_s: after.balancing_g_mm_s,
+        residual_g_dyn_mm_s: after.dynamic_g_mm_s,
+        residual_effective_g_mm_s: after_eff_g,
+        residual_grade_achieved: after.balancing_grade.clone(),
+        target_achieved: true,
+        verify_clean: true,
+        overall_verdict: crate::verify::OverallEngineeringVerdict::Pass,
+        passed: true,
         applied: true,
+        committed: true,
+        already_balanced: false,
         feature_id_added: Some(primary_fid),
+        candidate_best_g_stat_mm_s: Some(after.balancing_g_mm_s),
+        candidate_best_g_dyn_mm_s: Some(after.dynamic_g_mm_s),
+        candidate_best_grade: Some(after.balancing_grade.clone()),
+        failure_reasons: Vec::new(),
         summary_de,
         details_de,
         before,
@@ -1308,7 +1845,7 @@ fn build_balance_hole_ligament_probe_points(
     Some(pts)
 }
 
-fn evaluate_ligament_classification(inside: &[bool], _depth_mm: f64) -> bool {
+fn evaluate_ligament_classification_ex(inside: &[bool], is_radial: bool) -> bool {
     let station_stride = LIGAMENT_N_RINGS * LIGAMENT_N_AZ;
     let expected = LIGAMENT_N_CL + LIGAMENT_N_CL * station_stride + LIGAMENT_N_BOTTOM;
     if inside.len() != expected {
@@ -1321,13 +1858,40 @@ fn evaluate_ligament_classification(inside: &[bool], _depth_mm: f64) -> bool {
     if cl_in[first_in_idx..].iter().any(|&b| !b) {
         return false;
     }
-    for st in first_in_idx..LIGAMENT_N_CL {
-        let ring_off = LIGAMENT_N_CL + st * station_stride;
-        if inside[ring_off..ring_off + station_stride]
-            .iter()
-            .any(|&b| !b)
-        {
-            return false;
+    if is_radial {
+        // Radial OD holes enter a curved/stepped cylindrical surface: enforce the actual bore wall
+        // (`ring 0`, `r = r_hole`) across all stations past entry curvature, and enforce full
+        // circumferential `wall_margin` rings (`ring 1`, `ring 2`) across the interior half of the
+        // bore + strict bottom `wall_margin` ligament to prevent any inner-bore/pocket breakthrough.
+        let bore_start = (first_in_idx + 1).min(LIGAMENT_N_CL.saturating_sub(1));
+        for st in bore_start..LIGAMENT_N_CL {
+            let ring_off = LIGAMENT_N_CL + st * station_stride;
+            if inside[ring_off..ring_off + LIGAMENT_N_AZ]
+                .iter()
+                .any(|&b| !b)
+            {
+                return false;
+            }
+        }
+        let interior_start = (LIGAMENT_N_CL / 2).max(bore_start);
+        for st in interior_start..LIGAMENT_N_CL {
+            let ring_off = LIGAMENT_N_CL + st * station_stride;
+            if inside[ring_off..ring_off + station_stride]
+                .iter()
+                .any(|&b| !b)
+            {
+                return false;
+            }
+        }
+    } else {
+        for st in first_in_idx..LIGAMENT_N_CL {
+            let ring_off = LIGAMENT_N_CL + st * station_stride;
+            if inside[ring_off..ring_off + station_stride]
+                .iter()
+                .any(|&b| !b)
+            {
+                return false;
+            }
         }
     }
     let bot_off = LIGAMENT_N_CL + LIGAMENT_N_CL * station_stride;
@@ -1499,6 +2063,29 @@ fn balance_hole_has_safe_wall_ligament_mesh(
     depth_mm: f64,
     wall_margin: f64,
 ) -> bool {
+    balance_hole_has_safe_wall_ligament_mesh_ex(
+        mesh,
+        plane,
+        x_mm,
+        y_mm,
+        diameter_mm,
+        depth_mm,
+        wall_margin,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn balance_hole_has_safe_wall_ligament_mesh_ex(
+    mesh: &hainbuch_kernel::RenderMesh,
+    plane: PlaneRef,
+    x_mm: f64,
+    y_mm: f64,
+    diameter_mm: f64,
+    depth_mm: f64,
+    wall_margin: f64,
+    is_radial: bool,
+) -> bool {
     let Some(pts) = build_balance_hole_ligament_probe_points(
         plane,
         x_mm,
@@ -1510,14 +2097,15 @@ fn balance_hole_has_safe_wall_ligament_mesh(
         return false;
     };
     let inside: Vec<bool> = pts.iter().map(|&p| mesh_point_inside(mesh, p)).collect();
-    evaluate_ligament_classification(&inside, depth_mm)
+    evaluate_ligament_classification_ex(&inside, is_radial)
 }
 
 /// Verifies against the exact 3D B-Rep solid that drilling `(x_mm, y_mm, diameter_mm, depth_mm)`
 /// on `plane` engages solid material and maintains at least `wall_margin` radial wall thickness
 /// around the entire bore circumference (catching stepped outer walls, inner clamping cones/bores,
 /// pockets, and KSS channels) as well as `wall_margin` axial bottom ligament (no breakthrough).
-fn balance_hole_has_safe_wall_ligament(
+#[allow(clippy::too_many_arguments)]
+fn balance_hole_has_safe_wall_ligament_ex(
     solid: &hainbuch_kernel::BrepSolid,
     plane: PlaneRef,
     x_mm: f64,
@@ -1525,6 +2113,7 @@ fn balance_hole_has_safe_wall_ligament(
     diameter_mm: f64,
     depth_mm: f64,
     wall_margin: f64,
+    is_radial: bool,
 ) -> bool {
     let Some(pts) = build_balance_hole_ligament_probe_points(
         plane,
@@ -1537,7 +2126,7 @@ fn balance_hole_has_safe_wall_ligament(
         return false;
     };
     let inside = solid.classify_points_in_solid(&pts);
-    evaluate_ligament_classification(&inside, depth_mm)
+    evaluate_ligament_classification_ex(&inside, is_radial)
 }
 
 struct BalanceEval {
@@ -1775,6 +2364,128 @@ fn balance_hole_plane_and_xy(
                     r_drill * u_b,
                     r_drill * u_a,
                 )
+            }
+        }
+    }
+}
+
+/// Maps a heavy-side radial OD balance hole at axial station `s_coord` along transverse unit
+/// direction `(u_a, u_b)` onto the nearest cardinal outer tangent plane, drilling strictly inward
+/// along `+plane.normal` with a tangential offset that aligns the hole centroid with `(u_a, u_b)`.
+fn radial_balance_hole_plane_and_xy(
+    mp: &hainbuch_kernel::MassProperties,
+    axis: BalancingAxis,
+    r_outer: f64,
+    u_a: f64,
+    u_b: f64,
+    s_coord: f64,
+) -> (PlaneRef, f64, f64) {
+    let r_c_est = 0.80 * r_outer;
+    match axis {
+        BalancingAxis::Y => {
+            // Transverse: a = X, b = Z, axial: s = Y
+            if u_a.abs() >= u_b.abs() {
+                let tang = (u_b / u_a.abs().max(1.0e-6)).clamp(-0.45, 0.45) * r_c_est;
+                if u_a < 0.0 {
+                    // Heavy at -X -> BasePlane::Right (u = -Z, v = +Y, n = +X), start at bbox_min[0]
+                    (
+                        PlaneRef::new(BasePlane::Right, mp.bbox_min[0]),
+                        -tang,
+                        s_coord,
+                    )
+                } else {
+                    // Heavy at +X -> BasePlane::Left (u = +Z, v = +Y, n = -X), start at bbox_max[0]
+                    (
+                        PlaneRef::new(BasePlane::Left, -mp.bbox_max[0]),
+                        tang,
+                        s_coord,
+                    )
+                }
+            } else {
+                let tang = (u_a / u_b.abs().max(1.0e-6)).clamp(-0.45, 0.45) * r_c_est;
+                if u_b < 0.0 {
+                    // Heavy at -Z -> BasePlane::Front (u = +X, v = +Y, n = +Z), start at bbox_min[2]
+                    (
+                        PlaneRef::new(BasePlane::Front, mp.bbox_min[2]),
+                        tang,
+                        s_coord,
+                    )
+                } else {
+                    // Heavy at +Z -> BasePlane::Back (u = -X, v = +Y, n = -Z), start at bbox_max[2]
+                    (
+                        PlaneRef::new(BasePlane::Back, -mp.bbox_max[2]),
+                        -tang,
+                        s_coord,
+                    )
+                }
+            }
+        }
+        BalancingAxis::Z => {
+            // Transverse: a = X, b = Y, axial: s = Z
+            if u_a.abs() >= u_b.abs() {
+                let tang = (u_b / u_a.abs().max(1.0e-6)).clamp(-0.45, 0.45) * r_c_est;
+                if u_a < 0.0 {
+                    (
+                        PlaneRef::new(BasePlane::Right, mp.bbox_min[0]),
+                        -s_coord,
+                        tang,
+                    )
+                } else {
+                    (
+                        PlaneRef::new(BasePlane::Left, -mp.bbox_max[0]),
+                        s_coord,
+                        tang,
+                    )
+                }
+            } else {
+                let tang = (u_a / u_b.abs().max(1.0e-6)).clamp(-0.45, 0.45) * r_c_est;
+                if u_b < 0.0 {
+                    (
+                        PlaneRef::new(BasePlane::Top, mp.bbox_min[1]),
+                        tang,
+                        -s_coord,
+                    )
+                } else {
+                    (
+                        PlaneRef::new(BasePlane::Bottom, -mp.bbox_max[1]),
+                        tang,
+                        s_coord,
+                    )
+                }
+            }
+        }
+        BalancingAxis::X => {
+            // Transverse: a = Y, b = Z, axial: s = X
+            if u_a.abs() >= u_b.abs() {
+                let tang = (u_b / u_a.abs().max(1.0e-6)).clamp(-0.45, 0.45) * r_c_est;
+                if u_a < 0.0 {
+                    (
+                        PlaneRef::new(BasePlane::Top, mp.bbox_min[1]),
+                        s_coord,
+                        -tang,
+                    )
+                } else {
+                    (
+                        PlaneRef::new(BasePlane::Bottom, -mp.bbox_max[1]),
+                        s_coord,
+                        tang,
+                    )
+                }
+            } else {
+                let tang = (u_a / u_b.abs().max(1.0e-6)).clamp(-0.45, 0.45) * r_c_est;
+                if u_b < 0.0 {
+                    (
+                        PlaneRef::new(BasePlane::Front, mp.bbox_min[2]),
+                        s_coord,
+                        tang,
+                    )
+                } else {
+                    (
+                        PlaneRef::new(BasePlane::Back, -mp.bbox_max[2]),
+                        -s_coord,
+                        tang,
+                    )
+                }
             }
         }
     }

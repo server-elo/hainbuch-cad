@@ -16,9 +16,10 @@ use crate::ui::command_registry::{CommandTarget, PanelToggleTarget};
 use crate::ui::dialogs::{
     draw_async_file_load_overlay_with_progress, draw_dialogs, draw_fallback_file_path_modal,
     draw_second_instance_warning_modal, draw_unsaved_changes_modal, DialogAction,
-    FallbackFileDialogChoice, FallbackFileDialogMode, FallbackFileDialogState,
-    FeatureWorksDialogStatus, FeatureWorksScanIdentity, MassPropsDialogState, MeasurePick,
-    SecondInstanceChoice, UnsavedPromptChoice, UnsavedPromptReason,
+    FallbackExportFormat, FallbackFileDialogChoice, FallbackFileDialogMode,
+    FallbackFileDialogState, FeatureWorksDialogStatus, FeatureWorksScanIdentity,
+    MassPropsDialogState, MeasurePick, SecondInstanceChoice, UnsavedPromptChoice,
+    UnsavedPromptReason,
 };
 use crate::ui::feature_manager::{
     draw_feature_manager_with_status, FeatureManagerState, FeatureTreeAction,
@@ -165,6 +166,7 @@ pub struct HainbuchCadApp {
     show_shortcuts_modal: bool,
     command_palette: CommandPaletteState,
     fallback_file_dialog: FallbackFileDialogState,
+    pending_fallback_export: Option<PendingFallbackExportContext>,
     applied_theme_mode: ThemeMode,
     show_about_modal: bool,
     show_recovery_prompt: bool,
@@ -190,6 +192,22 @@ pub struct HainbuchCadApp {
     ctrl_o_open_triggered_count: usize,
     #[cfg(test)]
     pending_open_dialog_triggered_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingFallbackExportContext {
+    Standard(FallbackExportFormat),
+    StepAp242,
+    ConfigCsv,
+    SheetMetalFlatPattern {
+        specific_fid: Option<FeatureId>,
+        as_svg: bool,
+    },
+    Drawing {
+        format: hainbuch_core::drawing::DrawingExportFormat,
+        policy: hainbuch_core::drawing::DrawingExportPolicy,
+        auto_regen_if_stale: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1018,6 +1036,7 @@ impl HainbuchCadApp {
             show_shortcuts_modal: false,
             command_palette: CommandPaletteState::default(),
             fallback_file_dialog: FallbackFileDialogState::default(),
+            pending_fallback_export: None,
             applied_theme_mode: ThemeMode::Light,
             show_about_modal: false,
             show_recovery_prompt: !is_secondary_instance && autosave::has_recovery_autosave(),
@@ -1166,6 +1185,7 @@ impl HainbuchCadApp {
             show_shortcuts_modal: false,
             command_palette: CommandPaletteState::default(),
             fallback_file_dialog: FallbackFileDialogState::default(),
+            pending_fallback_export: None,
             applied_theme_mode: ThemeMode::Light,
             show_about_modal: false,
             show_recovery_prompt: false,
@@ -1418,6 +1438,7 @@ impl HainbuchCadApp {
         }
 
         if !origin_valid {
+            let _ = self.file_loader.take_solved_assembly(completed.generation);
             crate::document::file_loader::cleanup_payload_result(&completed.result);
             return;
         }
@@ -1582,6 +1603,7 @@ impl HainbuchCadApp {
                 }
             }
             Ok(FileLoadPayload::Assembly { path, assembly }) => {
+                let solved_opt = self.file_loader.take_solved_assembly(completed.generation);
                 self.project_open_notice = None;
                 self.clear_analysis_overlays_keep_temp_dir();
                 self.dimxpert.sync_from_part_doc(&self.ctrl.doc);
@@ -1590,6 +1612,16 @@ impl HainbuchCadApp {
                 let name = assembly.name.clone();
                 let n_comp = assembly.components.len();
                 self.workspaces.assembly.load_assembly(assembly);
+                if let Some(solved) = solved_opt {
+                    if self.workspaces.assembly.fit_camera_on_next_solve {
+                        if let Some((bmin, bmax)) = Self::assembly_output_world_bbox(&solved) {
+                            self.workspaces.assembly.preview_camera.fit_bbox(bmin, bmax);
+                        }
+                        self.workspaces.assembly.fit_camera_on_next_solve = false;
+                    }
+                    self.workspaces.assembly.apply_solved_output(*solved);
+                    self.workspaces.assembly.rebuild_gpu_mesh();
+                }
                 if self.workspaces.drawing.source_mode == DrawingSourceMode::ActiveAssembly {
                     self.workspaces.drawing.drawing_out = None;
                     self.sync_drawing_freshness();
@@ -1778,10 +1810,73 @@ impl HainbuchCadApp {
         }
     }
 
+    fn assembly_output_world_bbox(
+        out: &hainbuch_core::assembly::AssemblyBuildOutput,
+    ) -> Option<([f64; 3], [f64; 3])> {
+        let mut bmin = [f64::INFINITY; 3];
+        let mut bmax = [f64::NEG_INFINITY; 3];
+        let mut any = false;
+        for comp in &out.components {
+            for p in &comp.mesh.positions {
+                for axis in 0..3 {
+                    let v = f64::from(p[axis]);
+                    if v.is_finite() {
+                        bmin[axis] = bmin[axis].min(v);
+                        bmax[axis] = bmax[axis].max(v);
+                        any = true;
+                    }
+                }
+            }
+        }
+        any.then_some((bmin, bmax))
+    }
+
     fn fallback_dialog_initial_path(
         &self,
         mode: FallbackFileDialogMode,
     ) -> Option<std::path::PathBuf> {
+        let active_parent = self
+            .ctrl
+            .current_file
+            .as_deref()
+            .or(self.ctrl.current_project_file.as_deref())
+            .and_then(|p| p.parent())
+            .filter(|p| p.is_dir())
+            .map(std::path::Path::to_path_buf);
+        let cwd = std::env::current_dir().ok();
+        let base_dir = active_parent
+            .or_else(|| {
+                if !mode.is_save()
+                    && cwd
+                        .as_deref()
+                        .is_some_and(|c| c == self.fallback_file_dialog.current_dir.as_path())
+                {
+                    crate::ui::resolve_examples_dir()
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                self.fallback_file_dialog
+                    .current_dir
+                    .is_dir()
+                    .then(|| self.fallback_file_dialog.current_dir.clone())
+            })
+            .or_else(crate::ui::resolve_examples_dir)
+            .or(cwd);
+        if mode.is_save() {
+            let ext = mode.default_extension().unwrap_or("hcad");
+            let file_name = format!("{}.{ext}", self.ctrl.doc.name);
+            Some(match base_dir {
+                Some(dir) => dir.join(file_name),
+                None => std::path::PathBuf::from(file_name),
+            })
+        } else {
+            base_dir
+        }
+    }
+
+    fn fallback_export_initial_path(&self, suggested_name: &str) -> std::path::PathBuf {
         let base_dir = self
             .ctrl
             .current_file
@@ -1796,21 +1891,17 @@ impl HainbuchCadApp {
                     .is_dir()
                     .then(|| self.fallback_file_dialog.current_dir.clone())
             })
+            .or_else(crate::ui::resolve_examples_dir)
             .or_else(|| std::env::current_dir().ok());
-        if mode.is_save() {
-            let ext = mode.default_extension().unwrap_or("hcad");
-            let file_name = format!("{}.{ext}", self.ctrl.doc.name);
-            Some(match base_dir {
-                Some(dir) => dir.join(file_name),
-                None => std::path::PathBuf::from(file_name),
-            })
-        } else {
-            base_dir
+        match base_dir {
+            Some(dir) => dir.join(suggested_name),
+            None => std::path::PathBuf::from(suggested_name),
         }
     }
 
     fn open_fallback_file_dialog(&mut self, mode: FallbackFileDialogMode) {
         let initial = self.fallback_dialog_initial_path(mode);
+        self.pending_fallback_export = None;
         self.fallback_file_dialog.open_for(
             mode,
             initial.as_deref(),
@@ -1821,6 +1912,60 @@ impl HainbuchCadApp {
         self.set_status_warning(
             "Nativer Dateidialog nicht verfügbar — direkter Pfad-Dialog geöffnet",
         );
+    }
+
+    fn open_fallback_export_dialog(
+        &mut self,
+        fmt: FallbackExportFormat,
+        suggested_name: &str,
+        context: PendingFallbackExportContext,
+    ) {
+        let initial = self.fallback_export_initial_path(suggested_name);
+        self.pending_fallback_export = Some(context);
+        self.fallback_file_dialog.open_for_export(
+            fmt,
+            Some(&initial),
+            Some(
+                "Nativer Export-Dialog nicht verfügbar — Exportpfad direkt eingeben oder unten auswählen.",
+            ),
+        );
+        self.set_status_warning(
+            "Nativer Export-Dialog nicht verfügbar — direkter Exportpfad-Dialog geöffnet",
+        );
+    }
+
+    fn pick_export_file_or_open_fallback(
+        &mut self,
+        fmt: FallbackExportFormat,
+        suggested_name: &str,
+        context: PendingFallbackExportContext,
+        native_pick: impl FnOnce() -> Option<std::path::PathBuf>,
+    ) -> Option<std::path::PathBuf> {
+        #[cfg(test)]
+        let force_fallback = self.force_fallback_file_dialog_for_test;
+        #[cfg(not(test))]
+        let force_fallback = false;
+
+        if force_fallback || !Self::has_native_file_dialog_backend() {
+            self.open_fallback_export_dialog(fmt, suggested_name, context);
+            return None;
+        }
+
+        #[cfg(test)]
+        if self.suppress_native_file_dialogs_for_test {
+            return None;
+        }
+
+        let t0 = std::time::Instant::now();
+        if let Some(path) = native_pick() {
+            return Some(path);
+        }
+        if t0.elapsed() < std::time::Duration::from_millis(60) {
+            self.open_fallback_export_dialog(fmt, suggested_name, context);
+        } else {
+            self.set_status_info("Export vom Benutzer abgebrochen");
+        }
+        None
     }
 
     fn pick_file_or_open_fallback(
@@ -1858,17 +2003,142 @@ impl HainbuchCadApp {
             return;
         }
         let mode = self.fallback_file_dialog.mode;
+        let active_export_fmt = self.fallback_file_dialog.active_export_format();
         match draw_fallback_file_path_modal(ctx, &mut self.fallback_file_dialog) {
             FallbackFileDialogChoice::None => {}
             FallbackFileDialogChoice::Cancelled => {
                 if let Some(focused_id) = ctx.memory(|m| m.focused()) {
                     ctx.memory_mut(|m| m.surrender_focus(focused_id));
                 }
-                self.set_status_info("Dateiauswahl abgebrochen");
+                self.fallback_file_dialog.export_format = None;
+                let was_export =
+                    active_export_fmt.is_some() || self.pending_fallback_export.take().is_some();
+                if was_export {
+                    self.set_status_info("Export vom Benutzer abgebrochen");
+                } else {
+                    self.set_status_info("Dateiauswahl abgebrochen");
+                }
             }
             FallbackFileDialogChoice::Confirmed(path) => {
                 if let Some(focused_id) = ctx.memory(|m| m.focused()) {
                     ctx.memory_mut(|m| m.surrender_focus(focused_id));
+                }
+                self.fallback_file_dialog.export_format = None;
+                let export_ctx = self
+                    .pending_fallback_export
+                    .take()
+                    .or_else(|| active_export_fmt.map(PendingFallbackExportContext::Standard));
+                if let Some(exp_ctx) = export_ctx {
+                    match exp_ctx {
+                        PendingFallbackExportContext::StepAp242 => {
+                            let _ = self.export_step_ap242_to_path(&path, false);
+                        }
+                        PendingFallbackExportContext::ConfigCsv => {
+                            let _ = self.export_config_csv_to_path(&path);
+                        }
+                        PendingFallbackExportContext::SheetMetalFlatPattern {
+                            specific_fid,
+                            as_svg,
+                        } => {
+                            self.write_sheet_metal_flat_pattern_to_path(
+                                specific_fid,
+                                as_svg,
+                                &path,
+                            );
+                        }
+                        PendingFallbackExportContext::Drawing {
+                            format,
+                            policy,
+                            auto_regen_if_stale,
+                        } => {
+                            let _ = self.export_drawing_to_path(
+                                format,
+                                policy,
+                                auto_regen_if_stale,
+                                &path,
+                            );
+                        }
+                        PendingFallbackExportContext::Standard(fmt) => match fmt {
+                            FallbackExportFormat::Step => {
+                                let _ = self.export_cad_to_path("step", &path);
+                            }
+                            FallbackExportFormat::Iges => {
+                                let _ = self.export_cad_to_path("iges", &path);
+                            }
+                            FallbackExportFormat::Stl => {
+                                let _ = self.export_cad_to_path("stl", &path);
+                            }
+                            FallbackExportFormat::Brep => {
+                                let _ = self.export_cad_to_path("brep", &path);
+                            }
+                            FallbackExportFormat::Obj => {
+                                let _ = self.export_cad_to_path("obj", &path);
+                            }
+                            FallbackExportFormat::Gltf => {
+                                let _ = self.export_cad_to_path("gltf", &path);
+                            }
+                            FallbackExportFormat::ThreeMf => {
+                                let _ = self.export_3mf_to_path(&path);
+                            }
+                            FallbackExportFormat::Urdf => {
+                                match self.workspaces.assembly.export_urdf_to_path(&path) {
+                                    Ok(rep) => {
+                                        self.set_status_ok(format!(
+                                            "URDF exportiert ({} Links, {} Gelenke): {}",
+                                            rep.link_count,
+                                            rep.joint_count,
+                                            path.display()
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        self.set_status_error(format!(
+                                            "URDF-Export fehlgeschlagen: {err}"
+                                        ));
+                                    }
+                                }
+                            }
+                            FallbackExportFormat::BomCsv => {
+                                match self.workspaces.assembly.export_bom_csv_to_path(&path) {
+                                    Ok(rows) => {
+                                        self.set_status_ok(format!(
+                                            "Stückliste (CSV, {rows} Positionen) exportiert: {}",
+                                            path.display()
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        self.set_status_error(format!(
+                                            "BOM-CSV-Export fehlgeschlagen: {err}"
+                                        ));
+                                    }
+                                }
+                            }
+                            FallbackExportFormat::DrawingSvg => {
+                                let _ = self.export_drawing_to_path(
+                                    hainbuch_core::drawing::DrawingExportFormat::Svg,
+                                    hainbuch_core::drawing::DrawingExportPolicy::CurrentOnly,
+                                    true,
+                                    &path,
+                                );
+                            }
+                            FallbackExportFormat::DrawingPdf => {
+                                let _ = self.export_drawing_to_path(
+                                    hainbuch_core::drawing::DrawingExportFormat::Pdf,
+                                    hainbuch_core::drawing::DrawingExportPolicy::CurrentOnly,
+                                    true,
+                                    &path,
+                                );
+                            }
+                            FallbackExportFormat::DrawingDxf => {
+                                let _ = self.export_drawing_to_path(
+                                    hainbuch_core::drawing::DrawingExportFormat::Dxf,
+                                    hainbuch_core::drawing::DrawingExportPolicy::CurrentOnly,
+                                    true,
+                                    &path,
+                                );
+                            }
+                        },
+                    }
+                    return;
                 }
                 match mode {
                     FallbackFileDialogMode::OpenAny | FallbackFileDialogMode::OpenProject => {
@@ -2985,11 +3255,18 @@ impl HainbuchCadApp {
     }
 
     fn prompt_export_config_csv(&mut self) {
-        if let Some(p) = rfd::FileDialog::new()
-            .set_file_name(format!("{}_konfigurationen.csv", self.ctrl.doc.name))
-            .add_filter("CSV-Tabelle", &["csv"])
-            .save_file()
-        {
+        let suggested = format!("{}_konfigurationen.csv", self.ctrl.doc.name);
+        if let Some(p) = self.pick_export_file_or_open_fallback(
+            FallbackExportFormat::BomCsv,
+            &suggested,
+            PendingFallbackExportContext::ConfigCsv,
+            || {
+                rfd::FileDialog::new()
+                    .set_file_name(suggested.clone())
+                    .add_filter("CSV-Tabelle", &["csv"])
+                    .save_file()
+            },
+        ) {
             let _ = self.export_config_csv_to_path(&p);
         }
     }
@@ -4354,7 +4631,11 @@ impl HainbuchCadApp {
         if outcome.cfg_mutated || outcome.pmi_mutated || outcome.regenerated {
             self.sync_drawing_freshness();
         }
-        match outcome.action {
+        self.handle_drawing_ui_action(outcome.action);
+    }
+
+    pub(crate) fn handle_drawing_ui_action(&mut self, action: DrawingUiAction) {
+        match action {
             DrawingUiAction::None => {}
             DrawingUiAction::TriggerAsyncHlr => {
                 let _ = self.submit_async_drawing_hlr();
@@ -4386,11 +4667,33 @@ impl HainbuchCadApp {
                     } else {
                         self.ctrl.doc.name.as_str()
                     };
-                if let Some(p) = rfd::FileDialog::new()
-                    .set_file_name(format!("{base_name}{suffix}.{}", format.extension()))
-                    .add_filter(format.label(), &[format.extension()])
-                    .save_file()
-                {
+                let fallback_fmt = match format {
+                    hainbuch_core::drawing::DrawingExportFormat::Svg => {
+                        FallbackExportFormat::DrawingSvg
+                    }
+                    hainbuch_core::drawing::DrawingExportFormat::Pdf => {
+                        FallbackExportFormat::DrawingPdf
+                    }
+                    hainbuch_core::drawing::DrawingExportFormat::Dxf => {
+                        FallbackExportFormat::DrawingDxf
+                    }
+                };
+                let suggested = format!("{base_name}{suffix}.{}", format.extension());
+                if let Some(p) = self.pick_export_file_or_open_fallback(
+                    fallback_fmt,
+                    &suggested,
+                    PendingFallbackExportContext::Drawing {
+                        format,
+                        policy,
+                        auto_regen_if_stale,
+                    },
+                    || {
+                        rfd::FileDialog::new()
+                            .set_file_name(suggested.clone())
+                            .add_filter(format.label(), &[format.extension()])
+                            .save_file()
+                    },
+                ) {
                     let _ = self.export_drawing_to_path(format, policy, auto_regen_if_stale, &p);
                 }
             }
@@ -9078,7 +9381,7 @@ impl HainbuchCadApp {
             hainbuch_core::validate_export_format_extension(format, p).map_err(|e| {
                 let msg =
                     format!("Export blockiert (Format-/Endungskonflikt, 0 Bytes geschrieben): {e}");
-                self.status_toast = msg.clone();
+                self.set_status_error(msg.clone());
                 msg
             })?;
         self.export_production_cad_gate(canonical.as_str())?;
@@ -9087,7 +9390,7 @@ impl HainbuchCadApp {
                 "{}-Export blockiert: Kein gueltiger 3D-Koerper vorhanden",
                 canonical.as_str()
             );
-            self.status_toast = msg.clone();
+            self.set_status_error(msg.clone());
             return Err(msg);
         };
         match canonical {
@@ -9102,33 +9405,43 @@ impl HainbuchCadApp {
                         } else {
                             "ohne Werkstoff-Entitaeten (Material UNBEKANNT)".to_string()
                         };
-                        self.status_toast = format!(
+                        self.set_status_ok(format!(
                             "STEP (CAx-IF GVP={}, {mat_txt}) exportiert: {}",
                             rep.caxif_gvp_injected,
                             p.display()
-                        );
+                        ));
                         Ok(canonical)
                     }
                     Err(e) => {
                         let msg = format!("STEP-Export fehlgeschlagen: {e}");
-                        self.status_toast = msg.clone();
+                        self.set_status_error(msg.clone());
                         Err(msg)
                     }
                 }
             }
-            _ => match hainbuch_core::export_part_cad_checked(
+            _ => match hainbuch_core::export_part_cad_checked_with_report(
                 &self.ctrl.doc,
                 solid,
                 format,
                 p,
                 Some(0.08),
             ) {
-                Ok(fmt) => {
-                    self.status_toast = format!(
-                        "{} exportiert: {}",
-                        fmt.as_str().to_uppercase(),
-                        p.display()
-                    );
+                Ok((fmt, loss_report)) => {
+                    if fmt == hainbuch_core::CanonicalExportFormat::Iges
+                        && loss_report.lossy_neutral_format
+                    {
+                        self.set_status_warning(format!(
+                            "IGES exportiert (HINWEIS Verlustformat: {}): {}",
+                            loss_report.summary_de,
+                            p.display()
+                        ));
+                    } else {
+                        self.set_status_ok(format!(
+                            "{} exportiert: {}",
+                            fmt.as_str().to_uppercase(),
+                            p.display()
+                        ));
+                    }
                     Ok(fmt)
                 }
                 Err(e) => {
@@ -9136,7 +9449,7 @@ impl HainbuchCadApp {
                         "{}-Export fehlgeschlagen: {e}",
                         canonical.as_str().to_uppercase()
                     );
-                    self.status_toast = msg.clone();
+                    self.set_status_error(msg.clone());
                     Err(msg)
                 }
             },
@@ -9374,8 +9687,11 @@ impl HainbuchCadApp {
         }
     }
 
-    fn export_sheet_metal_flat_pattern(&mut self, specific_fid: Option<FeatureId>, as_svg: bool) {
-        let part = specific_fid
+    fn resolve_sheet_metal_part_for_export(
+        &self,
+        specific_fid: Option<FeatureId>,
+    ) -> Option<hainbuch_core::sheet_metal::SheetMetalPart> {
+        specific_fid
             .or(self.tree_state.selected_feature)
             .and_then(|fid| self.ctrl.doc.feature(fid))
             .and_then(|f| match &f.kind {
@@ -9392,50 +9708,84 @@ impl HainbuchCadApp {
                         FeatureKind::SheetMetal { part } if !f.suppressed => Some(part.clone()),
                         _ => None,
                     })
-            });
-        let Some(sm_part) = part else {
-            self.status_toast =
-                "Kein aktives Blech-Feature im Bauteil fuer Abwicklung gefunden".into();
+            })
+    }
+
+    fn write_sheet_metal_flat_pattern_to_path(
+        &mut self,
+        specific_fid: Option<FeatureId>,
+        as_svg: bool,
+        path: &std::path::Path,
+    ) {
+        let Some(sm_part) = self.resolve_sheet_metal_part_for_export(specific_fid) else {
+            self.set_status_error("Kein aktives Blech-Feature im Bauteil fuer Abwicklung gefunden");
             return;
         };
         let fp = match hainbuch_core::sheet_metal::compute_flat_pattern(&sm_part) {
             Ok(fp) => fp,
             Err(err) => {
-                self.status_toast = format!("Blech-Abwicklung fehlgeschlagen: {err}");
+                self.set_status_error(format!("Blech-Abwicklung fehlgeschlagen: {err}"));
                 return;
             }
         };
-        let (ext, filter_name, content) = if as_svg {
+        let content = if as_svg {
+            hainbuch_core::sheet_metal::export_flat_pattern_svg(&fp)
+        } else {
+            hainbuch_core::sheet_metal::export_flat_pattern_dxf(&fp)
+        };
+        match std::fs::write(path, content) {
+            Ok(()) => {
+                self.set_status_ok(format!(
+                    "Abwicklung ({:.1} x {:.1} mm) exportiert: {}",
+                    fp.flat_width_mm,
+                    fp.flat_height_mm,
+                    path.display()
+                ));
+            }
+            Err(e) => {
+                self.set_status_error(format!("Abwicklung-Export fehlgeschlagen: {e}"));
+            }
+        }
+    }
+
+    fn export_sheet_metal_flat_pattern(&mut self, specific_fid: Option<FeatureId>, as_svg: bool) {
+        let Some(sm_part) = self.resolve_sheet_metal_part_for_export(specific_fid) else {
+            self.set_status_error("Kein aktives Blech-Feature im Bauteil fuer Abwicklung gefunden");
+            return;
+        };
+        if let Err(err) = hainbuch_core::sheet_metal::compute_flat_pattern(&sm_part) {
+            self.set_status_error(format!("Blech-Abwicklung fehlgeschlagen: {err}"));
+            return;
+        }
+        let (ext, filter_name, fallback_fmt) = if as_svg {
             (
                 "svg",
                 "Blechabwicklung SVG",
-                hainbuch_core::sheet_metal::export_flat_pattern_svg(&fp),
+                FallbackExportFormat::DrawingSvg,
             )
         } else {
             (
                 "dxf",
                 "Laser-DXF Abwicklung",
-                hainbuch_core::sheet_metal::export_flat_pattern_dxf(&fp),
+                FallbackExportFormat::DrawingDxf,
             )
         };
-        if let Some(path) = rfd::FileDialog::new()
-            .set_file_name(format!("{}_abwicklung.{ext}", self.ctrl.doc.name))
-            .add_filter(filter_name, &[ext])
-            .save_file()
-        {
-            match std::fs::write(&path, content) {
-                Ok(()) => {
-                    self.status_toast = format!(
-                        "Abwicklung ({:.1} x {:.1} mm) exportiert: {}",
-                        fp.flat_width_mm,
-                        fp.flat_height_mm,
-                        path.display()
-                    );
-                }
-                Err(e) => {
-                    self.status_toast = format!("Abwicklung-Export fehlgeschlagen: {e}");
-                }
-            }
+        let suggested = format!("{}_abwicklung.{ext}", self.ctrl.doc.name);
+        if let Some(path) = self.pick_export_file_or_open_fallback(
+            fallback_fmt,
+            &suggested,
+            PendingFallbackExportContext::SheetMetalFlatPattern {
+                specific_fid,
+                as_svg,
+            },
+            || {
+                rfd::FileDialog::new()
+                    .set_file_name(suggested.clone())
+                    .add_filter(filter_name, &[ext])
+                    .save_file()
+            },
+        ) {
+            self.write_sheet_metal_flat_pattern_to_path(specific_fid, as_svg, &path);
         }
     }
 
@@ -9693,11 +10043,18 @@ impl HainbuchCadApp {
                 if self.export_production_cad_gate("STEP").is_err() {
                     return;
                 }
-                if let Some(p) = rfd::FileDialog::new()
-                    .set_file_name(format!("{}.step", self.ctrl.doc.name))
-                    .add_filter("STEP AP214", &["step", "stp"])
-                    .save_file()
-                {
+                let suggested = format!("{}.step", self.ctrl.doc.name);
+                if let Some(p) = self.pick_export_file_or_open_fallback(
+                    FallbackExportFormat::Step,
+                    &suggested,
+                    PendingFallbackExportContext::Standard(FallbackExportFormat::Step),
+                    || {
+                        rfd::FileDialog::new()
+                            .set_file_name(suggested.clone())
+                            .add_filter("STEP AP214", &["step", "stp"])
+                            .save_file()
+                    },
+                ) {
                     let _ = self.export_cad_to_path("step", &p);
                 }
             }
@@ -9705,11 +10062,18 @@ impl HainbuchCadApp {
                 if self.export_production_cad_gate("STL").is_err() {
                     return;
                 }
-                if let Some(p) = rfd::FileDialog::new()
-                    .set_file_name(format!("{}.stl", self.ctrl.doc.name))
-                    .add_filter("STL Mesh", &["stl"])
-                    .save_file()
-                {
+                let suggested = format!("{}.stl", self.ctrl.doc.name);
+                if let Some(p) = self.pick_export_file_or_open_fallback(
+                    FallbackExportFormat::Stl,
+                    &suggested,
+                    PendingFallbackExportContext::Standard(FallbackExportFormat::Stl),
+                    || {
+                        rfd::FileDialog::new()
+                            .set_file_name(suggested.clone())
+                            .add_filter("STL Mesh", &["stl"])
+                            .save_file()
+                    },
+                ) {
                     let _ = self.export_cad_to_path("stl", &p);
                 }
             }
@@ -9717,11 +10081,18 @@ impl HainbuchCadApp {
                 if self.export_production_cad_gate("IGES").is_err() {
                     return;
                 }
-                if let Some(p) = rfd::FileDialog::new()
-                    .set_file_name(format!("{}.igs", self.ctrl.doc.name))
-                    .add_filter("IGES CAD", &["igs", "iges"])
-                    .save_file()
-                {
+                let suggested = format!("{}.igs", self.ctrl.doc.name);
+                if let Some(p) = self.pick_export_file_or_open_fallback(
+                    FallbackExportFormat::Iges,
+                    &suggested,
+                    PendingFallbackExportContext::Standard(FallbackExportFormat::Iges),
+                    || {
+                        rfd::FileDialog::new()
+                            .set_file_name(suggested.clone())
+                            .add_filter("IGES CAD", &["igs", "iges"])
+                            .save_file()
+                    },
+                ) {
                     let _ = self.export_cad_to_path("iges", &p);
                 }
             }
@@ -9729,11 +10100,18 @@ impl HainbuchCadApp {
                 if self.export_production_cad_gate("BREP").is_err() {
                     return;
                 }
-                if let Some(p) = rfd::FileDialog::new()
-                    .set_file_name(format!("{}.brep", self.ctrl.doc.name))
-                    .add_filter("OpenCASCADE BREP", &["brep", "brp"])
-                    .save_file()
-                {
+                let suggested = format!("{}.brep", self.ctrl.doc.name);
+                if let Some(p) = self.pick_export_file_or_open_fallback(
+                    FallbackExportFormat::Brep,
+                    &suggested,
+                    PendingFallbackExportContext::Standard(FallbackExportFormat::Brep),
+                    || {
+                        rfd::FileDialog::new()
+                            .set_file_name(suggested.clone())
+                            .add_filter("OpenCASCADE BREP", &["brep", "brp"])
+                            .save_file()
+                    },
+                ) {
                     let _ = self.export_cad_to_path("brep", &p);
                 }
             }
@@ -9741,11 +10119,18 @@ impl HainbuchCadApp {
                 if self.export_production_cad_gate("OBJ").is_err() {
                     return;
                 }
-                if let Some(p) = rfd::FileDialog::new()
-                    .set_file_name(format!("{}.obj", self.ctrl.doc.name))
-                    .add_filter("Wavefront OBJ Mesh", &["obj"])
-                    .save_file()
-                {
+                let suggested = format!("{}.obj", self.ctrl.doc.name);
+                if let Some(p) = self.pick_export_file_or_open_fallback(
+                    FallbackExportFormat::Obj,
+                    &suggested,
+                    PendingFallbackExportContext::Standard(FallbackExportFormat::Obj),
+                    || {
+                        rfd::FileDialog::new()
+                            .set_file_name(suggested.clone())
+                            .add_filter("Wavefront OBJ Mesh", &["obj"])
+                            .save_file()
+                    },
+                ) {
                     let _ = self.export_cad_to_path("obj", &p);
                 }
             }
@@ -9753,11 +10138,18 @@ impl HainbuchCadApp {
                 if self.export_production_cad_gate("glTF").is_err() {
                     return;
                 }
-                if let Some(p) = rfd::FileDialog::new()
-                    .set_file_name(format!("{}.gltf", self.ctrl.doc.name))
-                    .add_filter("glTF 2.0", &["gltf"])
-                    .save_file()
-                {
+                let suggested = format!("{}.gltf", self.ctrl.doc.name);
+                if let Some(p) = self.pick_export_file_or_open_fallback(
+                    FallbackExportFormat::Gltf,
+                    &suggested,
+                    PendingFallbackExportContext::Standard(FallbackExportFormat::Gltf),
+                    || {
+                        rfd::FileDialog::new()
+                            .set_file_name(suggested.clone())
+                            .add_filter("glTF 2.0", &["gltf"])
+                            .save_file()
+                    },
+                ) {
                     let _ = self.export_cad_to_path("gltf", &p);
                 }
             }
@@ -9765,11 +10157,18 @@ impl HainbuchCadApp {
                 if self.export_production_cad_gate("3MF").is_err() {
                     return;
                 }
-                if let Some(p) = rfd::FileDialog::new()
-                    .set_file_name(format!("{}.3mf", self.ctrl.doc.name))
-                    .add_filter("3MF 3D-Druck", &["3mf"])
-                    .save_file()
-                {
+                let suggested = format!("{}.3mf", self.ctrl.doc.name);
+                if let Some(p) = self.pick_export_file_or_open_fallback(
+                    FallbackExportFormat::ThreeMf,
+                    &suggested,
+                    PendingFallbackExportContext::Standard(FallbackExportFormat::ThreeMf),
+                    || {
+                        rfd::FileDialog::new()
+                            .set_file_name(suggested.clone())
+                            .add_filter("3MF 3D-Druck", &["3mf"])
+                            .save_file()
+                    },
+                ) {
                     let _ = self.export_3mf_to_path(&p);
                 }
             }
@@ -9778,13 +10177,24 @@ impl HainbuchCadApp {
                     return;
                 }
                 if self.ctrl.solid.is_some() {
-                    if let Some(p) = rfd::FileDialog::new()
-                        .set_file_name(format!("{}_ap242.step", self.ctrl.doc.name))
-                        .add_filter("STEP AP242 + PMI", &["step", "stp"])
-                        .save_file()
-                    {
+                    let suggested = format!("{}_ap242.step", self.ctrl.doc.name);
+                    if let Some(p) = self.pick_export_file_or_open_fallback(
+                        FallbackExportFormat::Step,
+                        &suggested,
+                        PendingFallbackExportContext::StepAp242,
+                        || {
+                            rfd::FileDialog::new()
+                                .set_file_name(suggested.clone())
+                                .add_filter("STEP AP242 + PMI", &["step", "stp"])
+                                .save_file()
+                        },
+                    ) {
                         let _ = self.export_step_ap242_to_path(&p, false);
                     }
+                } else {
+                    self.set_status_error(
+                        "STEP-AP242-Export blockiert: Kein gültiger 3D-Körper vorhanden",
+                    );
                 }
             }
             RibbonAction::ExportFlatPatternDxf => {
@@ -9984,6 +10394,7 @@ impl HainbuchCadApp {
                 apply_hainbuch_theme_mode(ctx, mode);
                 self.applied_theme_mode = mode;
                 self.status_toast = format!("Designmodus: {}", mode.label_de());
+                ctx.request_repaint();
             }
             RibbonAction::OpenAboutDialog => self.show_about_modal = true,
             RibbonAction::Undo => {
@@ -13797,6 +14208,7 @@ impl HainbuchCadApp {
                 apply_hainbuch_theme_mode(ctx, mode);
                 self.applied_theme_mode = mode;
                 self.status_toast = format!("Designmodus: {}", mode.label_de());
+                ctx.request_repaint();
             }
             CommandTarget::ToggleUnits => {
                 self.panels.unit_system = match self.panels.unit_system {
@@ -13853,6 +14265,17 @@ impl HainbuchCadApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        // Bug #4: Esc MUST cancel active background file loading immediately (even if a
+        // lower-priority modal flag or sidebar widget previously held keyboard focus).
+        if self.file_loader.is_busy()
+            && !self.show_second_instance_warning
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.file_loader.cancel_active();
+            self.set_status_info("Ladevorgang abgebrochen (Esc)");
+            ctx.request_repaint();
+            return;
+        }
         // Global Ctrl+K / Cmd+K opens/toggles Command Palette (unless fallback path modal owns keyboard)
         if !self.fallback_file_dialog.open
             && Self::consume_cmd_or_ctrl_key(ctx, false, egui::Key::K)
@@ -14322,6 +14745,7 @@ impl HainbuchCadApp {
         if self.panels.theme_mode != self.applied_theme_mode {
             apply_hainbuch_theme_mode(ctx, self.panels.theme_mode);
             self.applied_theme_mode = self.panels.theme_mode;
+            ctx.request_repaint();
         }
 
         self.handle_shortcuts(ctx);
@@ -15010,6 +15434,7 @@ impl HainbuchCadApp {
                 Some(&stage_label),
             ) {
                 self.file_loader.cancel_active();
+                ctx.request_repaint();
             }
         } else if has_fallback_file_dialog {
             // Priority 3: Built-in direct file-path modal when native file portal is unavailable
@@ -40072,44 +40497,59 @@ So
             live_check.unwrap_err()
         );
 
-        // 6. Explicit negative check: stale 19C3 / v19.25.7-Kandidat MUST FAIL on ALL 5 surfaces
-        let stale_errs = validate_version_surfaces_against_declared(
-            &VersionSurfaceSnapshot {
-                cli_version_line: "Hainbuch CAD 19.4.0 (Zyklus 19C3 / v19.25.7-Kandidat)",
-                cli_help_text: "Hainbuch CAD 19.4.0 (Zyklus 19C3 / v19.25.7-Kandidat)\n",
-                window_title_clean: "Hainbuch CAD 19.4.0 (19C3) — Neues_Bauteil",
-                window_title_dirty: "Hainbuch CAD 19.4.0 (19C3) — Spannflansch_SSOT *",
-                ribbon_badge_full: "HAINBUCH CAD 19.4.0 (19C3)",
-                ribbon_badge_compact: "HAINBUCH 19C3",
-                about_title: "HAINBUCH CAD v19.4.0 (Zyklus 19C3 / v19.25.7-Kandidat)",
-                about_subtitle:
-                    "Cargo-Basis: 19.4.0 | Entwicklungsstand: Zyklus 19C3 (nicht veröffentlicht)",
-            },
-            &declared,
-        )
-        .expect_err("Deliberately stale 19C3 metadata MUST fail validation on all surfaces");
-        assert_eq!(
-            stale_errs.len(),
-            8,
-            "All 8 surface checks across the 5 surfaces must reject stale 19C3: {stale_errs:?}"
-        );
-        for surface_key in [
-            "CLI --version drift",
-            "CLI --help drift",
-            "Window title (clean) drift",
-            "Window title (dirty) drift",
-            "Ribbon full badge drift",
-            "Ribbon compact badge drift",
-            "About title drift",
-            "About subtitle drift",
+        // 6. Explicit negative check: stale 19C3 AND stale 19C6 MUST FAIL on ALL 8 surfaces
+        for (stale_cycle, stale_candidate) in [
+            ("19C3", "v19.25.7-Kandidat"),
+            ("19C6", "v19.25.11-Kandidat"),
         ] {
-            assert!(
-                stale_errs.iter().any(|e| e.contains(surface_key)),
-                "Missing expected stale-19C3 rejection for '{surface_key}': {stale_errs:?}"
+            let cli_ver = format!("Hainbuch CAD 19.4.0 (Zyklus {stale_cycle} / {stale_candidate})");
+            let cli_help = format!("{cli_ver}\n");
+            let title_clean = format!("Hainbuch CAD 19.4.0 ({stale_cycle}) — Neues_Bauteil");
+            let title_dirty = format!("Hainbuch CAD 19.4.0 ({stale_cycle}) — Spannflansch_SSOT *");
+            let badge_full = format!("HAINBUCH CAD 19.4.0 ({stale_cycle})");
+            let badge_compact = format!("HAINBUCH {stale_cycle}");
+            let about_title =
+                format!("HAINBUCH CAD v19.4.0 (Zyklus {stale_cycle} / {stale_candidate})");
+            let about_subtitle = format!(
+                "Cargo-Basis: 19.4.0 | Entwicklungsstand: Zyklus {stale_cycle} (nicht veröffentlicht)"
             );
+            let stale_errs = validate_version_surfaces_against_declared(
+                &VersionSurfaceSnapshot {
+                    cli_version_line: &cli_ver,
+                    cli_help_text: &cli_help,
+                    window_title_clean: &title_clean,
+                    window_title_dirty: &title_dirty,
+                    ribbon_badge_full: &badge_full,
+                    ribbon_badge_compact: &badge_compact,
+                    about_title: &about_title,
+                    about_subtitle: &about_subtitle,
+                },
+                &declared,
+            )
+            .expect_err("Deliberately stale metadata MUST fail validation on all surfaces");
+            assert_eq!(
+                stale_errs.len(),
+                8,
+                "All 8 surface checks across the 5 surfaces must reject stale {stale_cycle}: {stale_errs:?}"
+            );
+            for surface_key in [
+                "CLI --version drift",
+                "CLI --help drift",
+                "Window title (clean) drift",
+                "Window title (dirty) drift",
+                "Ribbon full badge drift",
+                "Ribbon compact badge drift",
+                "About title drift",
+                "About subtitle drift",
+            ] {
+                assert!(
+                    stale_errs.iter().any(|e| e.contains(surface_key)),
+                    "Missing expected stale-{stale_cycle} rejection for '{surface_key}': {stale_errs:?}"
+                );
+            }
         }
 
-        // 7. Source-level SSOT guard: ui/i18n.rs non-test code has ZERO hardcoded cycle/candidate literals
+        // 7. Source-level SSOT guard: ui/i18n.rs delegates to crate::startup & startup.rs re-exports hainbuch_core::version with ZERO hardcoded literals
         let i18n_src =
             std::fs::read_to_string(repo_root().join("crates/hainbuch-app/src/ui/i18n.rs"))
                 .expect("read ui/i18n.rs");
@@ -40129,9 +40569,24 @@ So
             !i18n_prod.contains("\"v19.25."),
             "ui/i18n.rs non-test code must contain ZERO hardcoded '\"v19.25...' literals"
         );
+        let startup_src =
+            std::fs::read_to_string(repo_root().join("crates/hainbuch-app/src/startup.rs"))
+                .expect("read startup.rs");
+        let startup_prod = startup_src
+            .split("#[cfg(test)]")
+            .next()
+            .expect("startup.rs production section");
+        assert!(
+            startup_prod.contains("pub use hainbuch_core::version::"),
+            "startup.rs must re-export version metadata strictly from hainbuch_core::version"
+        );
+        assert!(
+            !startup_prod.contains("\"19C") && !startup_prod.contains("\"v19.25."),
+            "startup.rs non-test code must contain ZERO hardcoded cycle/candidate literals"
+        );
 
         eprintln!(
-            "[c19c5b-ssot] declared={}/{} | cli_ver=OK | cli_help=OK | title_clean_dirty=OK | toast=OK | ribbon_1024_1280_1480=OK | about=OK | stale_19c3_rejected=8/8 | i18n_ssot=OK",
+            "[c19c5b-ssot] declared={}/{} | cli_ver=OK | cli_help=OK | title_clean_dirty=OK | toast=OK | ribbon_1024_1280_1480=OK | about=OK | stale_19c3_19c6_rejected=16/16 | core_ssot=OK",
             declared.cycle_tag, declared.candidate_version
         );
     }
@@ -40942,6 +41397,613 @@ So
 
         eprintln!(
             "[c19c6-t2] welcome_idle0=OK | modal_priority=OK | progress_blue=OK | fallback_open_save=OK | checkbox_dblclick=OK | dark_chrome_banners=OK"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Cycle 19C7 E2E #1 (Bug #3): Export NEVER silently aborts!
+    /// Triggers `ExportStep`, `ExportStl`, `ExportIges`, and `DrawingUiAction::Export` with
+    /// `force_fallback_file_dialog_for_test = true`, proving the built-in Export Fallback modal
+    /// opens with `"Exportieren"`, writes real non-empty `.step`/`.stl`/`.igs`/`.svg` files,
+    /// surfaces the honest IGES lossy-format warning from `assess_neutral_export_loss`, and
+    /// distinguishes user cancellation (`"Export vom Benutzer abgebrochen"`).
+    #[test]
+    fn c19c7_desktop_export_fallback_step_stl_and_iges_loss_warning() {
+        let tmp = c19c3_unique_temp_dir("c19c7_export_fallback");
+        let ctx = egui::Context::default();
+        let mut t = 0.1_f64;
+
+        let mut app = HainbuchCadApp::new_headless_for_test(PartDocument::sample_hainbuch_flange());
+        app.force_fallback_file_dialog_for_test = true;
+
+        // 1. ExportStep via FallbackFileDialog -> writes real non-empty .step file
+        let step_out = tmp.join("dn110_fallback.step");
+        app.handle_ribbon_action(&ctx, RibbonAction::ExportStep);
+        assert!(
+            app.fallback_file_dialog.open,
+            "ExportStep MUST open FallbackFileDialog when native dialog is unavailable"
+        );
+        assert_eq!(
+            app.fallback_file_dialog.active_export_format(),
+            Some(FallbackExportFormat::Step)
+        );
+        assert!(
+            app.status_toast
+                .contains("Nativer Export-Dialog nicht verfügbar"),
+            "Expected explicit German export fallback toast, got: {}",
+            app.status_toast
+        );
+        app.fallback_file_dialog.path_input = step_out.display().to_string();
+        let out_step_modal = c19c3_run_modal_frames(&ctx, &mut app, 1280.0, 720.0, &mut t);
+        let step_texts = c18_all_texts(&out_step_modal);
+        assert!(
+            step_texts.iter().any(|s| s.contains("STEP exportieren")),
+            "ExportStep fallback modal must show STEP export title: {step_texts:?}"
+        );
+        let export_btn = find_button_rect(&out_step_modal, "Exportieren");
+        t += 0.1;
+        let _ = ctx.run(
+            c19c3_click_raw_input(1280.0, 720.0, t, export_btn.center()),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert!(!app.fallback_file_dialog.open);
+        assert!(
+            step_out.is_file() && std::fs::metadata(&step_out).expect("step meta").len() > 256,
+            "ExportStep via FallbackFileDialog must write real non-empty .step file (toast: {})",
+            app.status_toast
+        );
+        assert_eq!(app.status_toast_level, StatusToastLevel::Success);
+
+        // 2. ExportStl via FallbackFileDialog -> writes real non-empty .stl file
+        let stl_out = tmp.join("dn110_fallback.stl");
+        app.handle_ribbon_action(&ctx, RibbonAction::ExportStl);
+        assert!(app.fallback_file_dialog.open);
+        assert_eq!(
+            app.fallback_file_dialog.active_export_format(),
+            Some(FallbackExportFormat::Stl)
+        );
+        app.fallback_file_dialog.path_input = stl_out.display().to_string();
+        let out_stl_modal = c19c3_run_modal_frames(&ctx, &mut app, 1280.0, 720.0, &mut t);
+        let stl_export_btn = find_button_rect(&out_stl_modal, "Exportieren");
+        t += 0.1;
+        let _ = ctx.run(
+            c19c3_click_raw_input(1280.0, 720.0, t, stl_export_btn.center()),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert!(!app.fallback_file_dialog.open);
+        assert!(
+            stl_out.is_file() && std::fs::metadata(&stl_out).expect("stl meta").len() > 256,
+            "ExportStl via FallbackFileDialog must write real non-empty .stl file (toast: {})",
+            app.status_toast
+        );
+        assert_eq!(app.status_toast_level, StatusToastLevel::Success);
+
+        // 3. ExportIges via FallbackFileDialog -> writes real .igs AND surfaces honest IGES loss warning!
+        let igs_out = tmp.join("dn110_fallback.igs");
+        app.handle_ribbon_action(&ctx, RibbonAction::ExportIges);
+        assert!(app.fallback_file_dialog.open);
+        assert_eq!(
+            app.fallback_file_dialog.active_export_format(),
+            Some(FallbackExportFormat::Iges)
+        );
+        app.fallback_file_dialog.path_input = igs_out.display().to_string();
+        let out_igs_modal = c19c3_run_modal_frames(&ctx, &mut app, 1280.0, 720.0, &mut t);
+        let igs_export_btn = find_button_rect(&out_igs_modal, "Exportieren");
+        t += 0.1;
+        let _ = ctx.run(
+            c19c3_click_raw_input(1280.0, 720.0, t, igs_export_btn.center()),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert!(!app.fallback_file_dialog.open);
+        assert!(
+            igs_out.is_file() && std::fs::metadata(&igs_out).expect("igs meta").len() > 256,
+            "ExportIges via FallbackFileDialog must write real non-empty .igs file"
+        );
+        assert_eq!(
+            app.status_toast_level,
+            StatusToastLevel::Warning,
+            "ExportIges must surface Warning toast level for lossy neutral format (toast: {})",
+            app.status_toast
+        );
+        assert!(
+            app.status_toast.contains("IGES") && app.status_toast.contains("Verlust"),
+            "ExportIges toast must explain honest IGES loss warning, got: {}",
+            app.status_toast
+        );
+
+        // 4. Explicit user cancel in Export Fallback modal reports distinct German cancel message
+        app.handle_ribbon_action(&ctx, RibbonAction::ExportBrep);
+        assert!(app.fallback_file_dialog.open);
+        assert_eq!(
+            app.fallback_file_dialog.active_export_format(),
+            Some(FallbackExportFormat::Brep)
+        );
+        let out_cancel_modal = c19c3_run_modal_frames(&ctx, &mut app, 1280.0, 720.0, &mut t);
+        let cancel_btn = find_button_rect(&out_cancel_modal, "Abbrechen");
+        t += 0.1;
+        let _ = ctx.run(
+            c19c3_click_raw_input(1280.0, 720.0, t, cancel_btn.center()),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert!(!app.fallback_file_dialog.open);
+        assert!(
+            app.status_toast.contains("Export vom Benutzer abgebrochen"),
+            "User cancel of export fallback dialog must be distinct, got: {}",
+            app.status_toast
+        );
+
+        // 5. Drawing SVG export also routes cleanly through Export Fallback modal
+        let svg_out = tmp.join("dn110_drawing_fallback.svg");
+        app.handle_drawing_ui_action(crate::workspaces::drawing::DrawingUiAction::Export {
+            format: hainbuch_core::drawing::DrawingExportFormat::Svg,
+            policy: hainbuch_core::drawing::DrawingExportPolicy::CurrentOnly,
+            auto_regen_if_stale: true,
+        });
+        assert!(app.fallback_file_dialog.open);
+        assert_eq!(
+            app.fallback_file_dialog.active_export_format(),
+            Some(FallbackExportFormat::DrawingSvg)
+        );
+        app.fallback_file_dialog.path_input = svg_out.display().to_string();
+        let out_svg_modal = c19c3_run_modal_frames(&ctx, &mut app, 1280.0, 720.0, &mut t);
+        let svg_export_btn = find_button_rect(&out_svg_modal, "Exportieren");
+        t += 0.1;
+        let _ = ctx.run(
+            c19c3_click_raw_input(1280.0, 720.0, t, svg_export_btn.center()),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert!(!app.fallback_file_dialog.open);
+        assert!(
+            svg_out.is_file() && std::fs::metadata(&svg_out).expect("svg meta").len() > 256,
+            "Drawing SVG export via FallbackFileDialog must write real .svg file (toast: {})",
+            app.status_toast
+        );
+
+        app.force_fallback_file_dialog_for_test = false;
+        eprintln!(
+            "[c19c7-t1] export_fallback_step=OK | stl=OK | iges_loss_warning=OK | cancel_distinct=OK | drawing_svg=OK"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Cycle 19C7 E2E #2 (Bug #4): Non-blocking async `.hcasm` assembly open with blue `%`
+    /// progress bar, immediate `Esc` cancellation while busy, pre-solved `AssemblyBuildOutput`
+    /// installation (`0` UI-thread OCCT locks during `apply_file_load_completed` & Assembly
+    /// frames!), and `0` OCCT locks on idle frames.
+    #[test]
+    fn c19c7_desktop_async_assembly_open_pre_solved_no_ui_freeze_and_esc_cancel() {
+        let examples = c19c3_examples_dir();
+        let hcasm = examples.join("hainbuch_toplus_mini_65_ap140_10000747.hcasm");
+        assert!(hcasm.is_file(), "missing .hcasm example: {hcasm:?}");
+
+        let ctx = egui::Context::default();
+        let mut t = 0.1_f64;
+
+        // 1. Async open starts non-blocking (< 50 ms) with blue '%' progress bar & Esc cancels immediately!
+        let mut app_esc =
+            HainbuchCadApp::new_headless_for_test(HainbuchCadApp::default_startup_document());
+        let submit_t0 = std::time::Instant::now();
+        app_esc.start_async_file_open(hcasm.clone());
+        let submit_ms = submit_t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            submit_ms < 50.0,
+            "start_async_file_open(.hcasm) must return immediately without UI freeze, took {submit_ms:.2} ms"
+        );
+        assert!(app_esc.file_loader.is_busy());
+
+        // Frame 1 + 2 while busy (egui::Window sizes on frame 1 and paints on frame 2):
+        // must render non-blocking overlay with calm CAD_BLUE '%' progress bar & 'Abbrechen'
+        let frame1_t0 = std::time::Instant::now();
+        t += 0.05;
+        let _ = ctx.run(c19c3_raw_input(1280.0, 720.0, t), |ctx| {
+            app_esc.update_egui_frame(ctx);
+        });
+        let frame1_ms = frame1_t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            frame1_ms < 250.0,
+            "Frame 1 during async .hcasm load must stay responsive, took {frame1_ms:.2} ms"
+        );
+        t += 0.05;
+        let out_f2 = ctx.run(c19c3_raw_input(1280.0, 720.0, t), |ctx| {
+            app_esc.update_egui_frame(ctx);
+        });
+        if app_esc.file_loader.is_busy() {
+            let f2_texts = c18_all_texts(&out_f2);
+            assert!(
+                f2_texts.iter().any(|s| s.contains('%')),
+                "Async .hcasm progress overlay must render explicit '%' progress: {f2_texts:?}"
+            );
+            assert!(
+                f2_texts.iter().any(|s| s.contains("Abbrechen")),
+                "Async .hcasm progress overlay must render 'Abbrechen' button: {f2_texts:?}"
+            );
+        }
+
+        // Press Escape while busy -> must cancel immediately!
+        if !app_esc.file_loader.is_busy() {
+            // Restart so Escape deterministically hits an active in-flight load
+            app_esc.start_async_file_open(hcasm.clone());
+        }
+        assert!(app_esc.file_loader.is_busy());
+        t += 0.05;
+        let _ = ctx.run(
+            c19c3_key_raw_input(1280.0, 720.0, t, egui::Key::Escape, egui::Modifiers::NONE),
+            |ctx| {
+                app_esc.update_egui_frame(ctx);
+            },
+        );
+        let esc_triggered = !app_esc.file_loader.is_busy()
+            || app_esc
+                .file_loader
+                .progress()
+                .is_some_and(|p| p.cancel_requested);
+        assert!(
+            esc_triggered,
+            "Pressing Escape while async .hcasm load is busy MUST immediately cancel loading!"
+        );
+        c19c3_poll_loader_until_idle(
+            &ctx,
+            &mut app_esc,
+            &mut t,
+            std::time::Duration::from_secs(30),
+        );
+        assert_ne!(
+            app_esc.center_mode,
+            CenterMode::Assembly,
+            "Cancelled .hcasm load must NEVER switch to Assembly workspace"
+        );
+
+        // 2. Full async .hcasm open -> pre-solved AssemblyBuildOutput installed with 0 UI-thread OCCT locks!
+        let mut app =
+            HainbuchCadApp::new_headless_for_test(HainbuchCadApp::default_startup_document());
+        app.start_async_file_open(hcasm);
+
+        // Poll worker completion directly (without running ui_assembly yet) to isolate apply_file_load_completed
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut completed_ui_occt_locks = 0u64;
+        let mut got_completion = false;
+        while app.file_loader.is_busy() && std::time::Instant::now() < deadline {
+            let occt_before = hainbuch_kernel::occt_thread_mutex_profile().acquisitions;
+            if app.poll_file_loader_once() {
+                completed_ui_occt_locks =
+                    hainbuch_kernel::occt_thread_mutex_profile().acquisitions - occt_before;
+                got_completion = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            got_completion,
+            "Async .hcasm load must complete within 60 s"
+        );
+        assert_eq!(
+            completed_ui_occt_locks, 0,
+            "apply_file_load_completed for pre-solved .hcasm MUST acquire 0 UI-thread OCCT locks!"
+        );
+        assert_eq!(app.center_mode, CenterMode::Assembly);
+        assert!(
+            app.workspaces.assembly.has_solved_output(),
+            "Pre-solved AssemblyBuildOutput MUST already be installed before Assembly UI renders!"
+        );
+
+        // First rendered Assembly UI frame + idle frames MUST also acquire 0 UI-thread OCCT locks!
+        let occt_before_asm_ui = hainbuch_kernel::occt_thread_mutex_profile().acquisitions;
+        for _ in 0..3 {
+            t += 0.2;
+            let _ = ctx.run(c19c3_raw_input(1280.0, 720.0, t), |ctx| {
+                app.update_egui_frame(ctx);
+            });
+        }
+        let asm_ui_occt_locks =
+            hainbuch_kernel::occt_thread_mutex_profile().acquisitions - occt_before_asm_ui;
+        assert_eq!(
+            asm_ui_occt_locks, 0,
+            "Rendering pre-solved Assembly workspace & idle frames MUST acquire 0 UI-thread OCCT locks!"
+        );
+
+        eprintln!(
+            "[c19c7-t2] submit={submit_ms:.2}ms | f1={frame1_ms:.2}ms | esc_cancel=OK | apply_ui_occt=0 | asm_idle_occt=0"
+        );
+    }
+
+    /// Cycle 19C7 E2E #3 (Bug #13-3D + 19C6 PASS Invariants):
+    /// Toggles `Light -> Dark -> HighContrast -> Light`, verifies bright studio 3D lighting,
+    /// immediate repaint on theme switch, and readable Dark Theme chrome/GD&T contrast, AND
+    /// preserves ALL 19C6 PASS invariants (`Ctrl+O/S/Z/Y/B/K`, Undo-after-open, Feature-Checkbox +
+    /// Redo children, Welcome card, Second-instance warning, non-overlapping modals).
+    #[test]
+    fn c19c7_desktop_dark_theme_3d_lighting_and_19c6_pass_invariants_preserved() {
+        let examples = c19c3_examples_dir();
+        let dn110_hcad = examples.join("spannflansch_dn110.hcad");
+        assert!(
+            dn110_hcad.is_file(),
+            "missing DN110 example: {dn110_hcad:?}"
+        );
+        let tmp = c19c3_unique_temp_dir("c19c7_theme_and_19c6_invariants");
+
+        let ctx = egui::Context::default();
+        let mut t = 0.1_f64;
+
+        // 1. Empty-Start Welcome Card invariant (idle_occt == 0, !has_requested_repaint)
+        let mut app =
+            HainbuchCadApp::new_headless_for_test(HainbuchCadApp::default_startup_document());
+        for _ in 0..3 {
+            t += 1.0;
+            let _ = ctx.run(c19c3_raw_input(1280.0, 720.0, t), |ctx| {
+                app.update_egui_frame(ctx);
+            });
+        }
+        let occt_idle_0 = hainbuch_kernel::occt_thread_mutex_profile().acquisitions;
+        t += 1.0;
+        let out_welcome = ctx.run(c19c3_raw_input(1280.0, 720.0, t), |ctx| {
+            app.update_egui_frame(ctx);
+        });
+        assert_eq!(
+            hainbuch_kernel::occt_thread_mutex_profile().acquisitions - occt_idle_0,
+            0
+        );
+        assert!(!ctx.has_requested_repaint());
+        assert!(c18_all_texts(&out_welcome)
+            .iter()
+            .any(|s| s == "Schnellstart — Leeres Bauteil"));
+
+        // 2. Non-overlapping Priority 1 SecondInstance vs Priority 5 Crash-Recovery
+        app.is_secondary_instance = true;
+        app.show_second_instance_warning = true;
+        app.second_instance_existing_pid = Some(4321);
+        app.show_recovery_prompt = true;
+        let out_p1 = c19c3_run_modal_frames(&ctx, &mut app, 1280.0, 720.0, &mut t);
+        let p1_texts = c18_all_texts(&out_p1);
+        assert!(p1_texts
+            .iter()
+            .any(|s| s.contains("Zweite Instanz erkannt")));
+        assert!(!p1_texts.iter().any(|s| s.contains("Crash-Recovery")));
+        app.show_second_instance_warning = false;
+        app.show_recovery_prompt = false;
+        app.is_secondary_instance = false;
+
+        // 3. Standalone open + Undo-after-open NEVER wipes opened document
+        app.open_part_or_project_path(&dn110_hcad);
+        let feat_count = app.ctrl.doc.features.len();
+        let orig_vol = app.ctrl.mass_props.volume_mm3;
+        assert!(app.ctrl.undo_labels.is_empty());
+        t += 0.1;
+        let _ = ctx.run(
+            c19c3_key_raw_input(1280.0, 720.0, t, egui::Key::Z, egui::Modifiers::CTRL),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert_eq!(app.ctrl.doc.features.len(), feat_count);
+        assert!((app.ctrl.mass_props.volume_mm3 - orig_vol).abs() < 1e-3);
+
+        // 4. Theme cycling Light -> Dark -> HighContrast -> Light: bright 3D studio lighting + immediate repaint!
+        for mode in [
+            ThemeMode::Dark,
+            ThemeMode::HighContrast,
+            ThemeMode::Light,
+            ThemeMode::Dark,
+        ] {
+            t += 0.2;
+            let _ = ctx.run(c19c3_raw_input(1280.0, 720.0, t), |ctx| {
+                app.handle_ribbon_action(ctx, RibbonAction::SetThemeMode(mode));
+                assert!(
+                    ctx.has_requested_repaint(),
+                    "SetThemeMode({mode:?}) must immediately request viewport/chrome repaint"
+                );
+                app.update_egui_frame(ctx);
+            });
+            assert_eq!(crate::ui::theme::active_theme_mode(), mode);
+            let lighting = crate::viewport::renderer::studio_lighting_for_theme(mode);
+            assert!(
+                lighting.studio_boost >= 1.0,
+                "Studio 3D lighting boost must remain >= 1.0 in {mode:?}"
+            );
+            if mode != ThemeMode::Light {
+                assert!(
+                    lighting.studio_boost > 1.15 && lighting.edge_lift > 0.30,
+                    "Dark/HighContrast 3D lighting must lift metallic steel & edges in {mode:?}: {lighting:?}"
+                );
+            }
+        }
+
+        // Verify Dark theme chrome + GD&T panel contrast >= 4.5:1 (zero CAD_NAVY black-on-dark)
+        app.panels.select_left_tab(LeftManagerTab::DimXpertManager);
+        t += 0.2;
+        let _ = ctx.run(c19c3_raw_input(1280.0, 720.0, t), |ctx| {
+            app.update_egui_frame(ctx);
+        });
+        t += 0.2;
+        let out_dark_gdt = ctx.run(c19c3_raw_input(1280.0, 720.0, t), |ctx| {
+            app.update_egui_frame(ctx);
+        });
+        let dark_tk = crate::ui::theme::ThemeTokens::for_mode(ThemeMode::Dark);
+        assert!(
+            crate::ui::theme::wcag_contrast_ratio(dark_tk.text_primary, dark_tk.surface_bg) >= 4.5
+        );
+        for cs in &out_dark_gdt.shapes {
+            if let egui::Shape::Text(ts) = &cs.shape {
+                if ts.pos.x <= 265.0 && !ts.galley.text().trim().is_empty() {
+                    assert_ne!(
+                        ts.fallback_color,
+                        CAD_NAVY,
+                        "Dark theme GD&T panel must NOT render CAD_NAVY black-on-dark text: '{}'",
+                        ts.galley.text()
+                    );
+                }
+            }
+        }
+
+        // Return cleanly to Light mode
+        t += 0.1;
+        let _ = ctx.run(c19c3_raw_input(1280.0, 720.0, t), |ctx| {
+            app.handle_ribbon_action(ctx, RibbonAction::SetThemeMode(ThemeMode::Light));
+            app.update_egui_frame(ctx);
+        });
+        assert_eq!(crate::ui::theme::active_theme_mode(), ThemeMode::Light);
+
+        // 5. Real Feature-Checkbox click suppression + cascade children + Undo/Redo + Ctrl+O/S/B/K preserved!
+        app.panels.unified_left_tabs = true;
+        app.panels.select_left_tab(LeftManagerTab::FeatureManager);
+        let target_feat = app
+            .ctrl
+            .doc
+            .features
+            .iter()
+            .rev()
+            .find(|f| {
+                matches!(
+                    f.kind,
+                    FeatureKind::Fillet { .. } | FeatureKind::ExtrudeBoss { .. }
+                ) && !f.suppressed
+            })
+            .expect("active non-sketch feature")
+            .clone();
+        t += 0.2;
+        let _ = ctx.run(c19c3_raw_input(1480.0, 920.0, t), |ctx| {
+            app.update_egui_frame(ctx);
+        });
+        t += 0.2;
+        let out_tree = ctx.run(c19c3_raw_input(1480.0, 920.0, t), |ctx| {
+            app.update_egui_frame(ctx);
+        });
+        let tree_texts = collect_painted_texts(&out_tree);
+        let feat_rect = tree_texts
+            .iter()
+            .find(|(txt, _)| txt == &target_feat.name)
+            .unwrap_or_else(|| {
+                panic!(
+                    "Feature '{}' not painted in FeatureManager: {tree_texts:?}",
+                    target_feat.name
+                )
+            })
+            .1;
+        let checkbox_pos = Pos2::new(feat_rect.left() - 34.0, feat_rect.center().y);
+        t += 0.2;
+        let _ = ctx.run(
+            c19c3_click_raw_input(1480.0, 920.0, t, checkbox_pos),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert!(
+            app.ctrl
+                .doc
+                .feature(target_feat.id)
+                .expect("feat")
+                .suppressed,
+            "Feature-Checkbox click must suppress '{}'",
+            target_feat.name
+        );
+        // Ctrl+Z restores feature & exact volume!
+        t += 0.1;
+        let _ = ctx.run(
+            c19c3_key_raw_input(1480.0, 920.0, t, egui::Key::Z, egui::Modifiers::CTRL),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert!(
+            !app.ctrl
+                .doc
+                .feature(target_feat.id)
+                .expect("feat")
+                .suppressed
+        );
+        assert!(
+            (app.ctrl.mass_props.volume_mm3 - orig_vol).abs() < 1e-2,
+            "Ctrl+Z must restore feature & exact volume"
+        );
+        // Ctrl+Y redoes suppression cleanly
+        t += 0.1;
+        let _ = ctx.run(
+            c19c3_key_raw_input(1480.0, 920.0, t, egui::Key::Y, egui::Modifiers::CTRL),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert!(
+            app.ctrl
+                .doc
+                .feature(target_feat.id)
+                .expect("feat")
+                .suppressed
+        );
+        // Undo back to clean state
+        t += 0.1;
+        let _ = ctx.run(
+            c19c3_key_raw_input(1480.0, 920.0, t, egui::Key::Z, egui::Modifiers::CTRL),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+
+        // Ctrl+K toggles Command Palette, Ctrl+B rebuilds, Ctrl+S saves, Ctrl+O triggers open
+        t += 0.1;
+        let _ = ctx.run(
+            c19c3_key_raw_input(1280.0, 720.0, t, egui::Key::K, egui::Modifiers::CTRL),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert!(app.command_palette.open, "Ctrl+K must open Command Palette");
+        t += 0.1;
+        let _ = ctx.run(
+            c19c3_key_raw_input(1280.0, 720.0, t, egui::Key::K, egui::Modifiers::CTRL),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert!(
+            !app.command_palette.open,
+            "Second Ctrl+K must close Command Palette"
+        );
+
+        let save_target = tmp.join("c19c7_ctrl_s.hcad");
+        app.save_hcad_to_path(&save_target).expect("save target");
+        app.ctrl.dirty = true;
+        t += 0.1;
+        let _ = ctx.run(
+            c19c3_key_raw_input(1280.0, 720.0, t, egui::Key::S, egui::Modifiers::CTRL),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert!(!app.ctrl.dirty, "Ctrl+S must save cleanly");
+
+        let rev_before_b = app.ctrl.mesh_revision;
+        t += 0.1;
+        let _ = ctx.run(
+            c19c3_key_raw_input(1280.0, 720.0, t, egui::Key::B, egui::Modifiers::CTRL),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert_ne!(app.ctrl.mesh_revision, rev_before_b, "Ctrl+B must rebuild");
+
+        let open_before = app.ctrl_o_open_triggered_count;
+        t += 0.1;
+        let _ = ctx.run(
+            c19c3_key_raw_input(1280.0, 720.0, t, egui::Key::O, egui::Modifiers::CTRL),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert_eq!(app.ctrl_o_open_triggered_count, open_before + 1);
+
+        crate::ui::theme::set_active_theme_mode(ThemeMode::Light);
+        eprintln!(
+            "[c19c7-t3] theme_3d_lighting_repaint=OK | dark_gdt_contrast=OK | welcome_idle0=OK | modal_priority=OK | undo_after_open=OK | cascade_undo_redo=OK | ctrl_o_s_z_y_b_k=OK"
         );
         let _ = std::fs::remove_dir_all(&tmp);
     }

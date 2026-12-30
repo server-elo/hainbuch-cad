@@ -434,7 +434,7 @@ const SPEC_INSPECT: CommandSpec = CommandSpec {
 
 const SPEC_TOPOLOGY: CommandSpec = CommandSpec {
     name: "topology",
-    usage: "hainbuch-cli topology <file.hcad|.hcproj> [--faces|--edges] [--planar] [--cylindrical] [--circular]",
+    usage: "hainbuch-cli topology <file.hcad|.hcproj> [--faces|--edges] [--planar] [--cylindrical] [--circular] [--limit N]",
     min_positionals: 1,
     max_positionals: 1,
     flags: &[
@@ -443,6 +443,7 @@ const SPEC_TOPOLOGY: CommandSpec = CommandSpec {
         FlagSpec::bool("--planar"),
         FlagSpec::bool("--cylindrical"),
         FlagSpec::bool("--circular"),
+        FlagSpec::num("--limit"),
     ],
 };
 
@@ -1391,6 +1392,10 @@ fn is_cli_fem_modal_verified(res: &ToolResult) -> bool {
             return false;
         }
     }
+    let has_combined_verdict = res
+        .payload
+        .get("combined_verdict")
+        .is_some_and(Value::is_object);
     if let Some(cv) = res
         .payload
         .get("combined_verdict")
@@ -1416,30 +1421,42 @@ fn is_cli_fem_modal_verified(res: &ToolResult) -> bool {
         .get("campbell_diagram")
         .filter(|v| v.is_object())
     {
-        let cb_pass = cb
-            .get("overall_verdict")
-            .and_then(Value::as_str)
-            .and_then(OverallEngineeringVerdict::from_wire_str)
-            .is_some_and(OverallEngineeringVerdict::is_pass);
-        let cb_status_pass = cb
-            .get("status")
-            .and_then(Value::as_str)
-            .is_some_and(|s| s.eq_ignore_ascii_case("pass"));
         let cb_pv_ok = cb
             .get("physical_validity")
             .and_then(|pv| pv.get("verdict"))
             .and_then(Value::as_str)
             .is_none_or(|v| v == "VALID_WITHIN_PHYSICAL_ENVELOPE");
-        if !cb_pass
-            || !cb_status_pass
-            || !cb_pv_ok
-            || cb.get("passed").and_then(Value::as_bool) != Some(true)
-            || cb
-                .get("operational_release_allowed")
-                .and_then(Value::as_bool)
-                != Some(true)
-        {
+        if !cb_pv_ok {
             return false;
+        }
+        if has_combined_verdict {
+            if cb
+                .get("within_reduced_1d_operating_envelope")
+                .and_then(Value::as_bool)
+                == Some(false)
+            {
+                return false;
+            }
+        } else {
+            let cb_pass = cb
+                .get("overall_verdict")
+                .and_then(Value::as_str)
+                .and_then(OverallEngineeringVerdict::from_wire_str)
+                .is_some_and(OverallEngineeringVerdict::is_pass);
+            let cb_status_pass = cb
+                .get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case("pass"));
+            if !cb_pass
+                || !cb_status_pass
+                || cb.get("passed").and_then(Value::as_bool) != Some(true)
+                || cb
+                    .get("operational_release_allowed")
+                    .and_then(Value::as_bool)
+                    != Some(true)
+            {
+                return false;
+            }
         }
     }
     if let Some(conv) = res.payload.get("convergence").filter(|v| v.is_object()) {
@@ -2562,6 +2579,32 @@ fn run_optimize_parsed(parsed: &ParsedArgs, ws_root: Option<PathBuf>) -> ToolRes
         }
     }
 
+    if action == "tune_parameters" && !param_map.is_empty() {
+        let valid_params: Vec<String> =
+            sess.doc.parameters.iter().map(|p| p.name.clone()).collect();
+        let unknown: Vec<String> = param_map
+            .keys()
+            .filter(|k| !sess.doc.parameters.iter().any(|p| p.name == **k))
+            .cloned()
+            .collect();
+        if !unknown.is_empty() {
+            return ToolResult::err(
+                format!(
+                    "Unknown parameter(s) {:?} for 'optimize tune' (valid parameters: {:?})",
+                    unknown, valid_params
+                ),
+                json!({
+                    "command": "optimize",
+                    "action": "tune_parameters",
+                    "unknown_parameters": unknown,
+                    "valid_parameters": valid_params,
+                    "committed": false,
+                    "applied": false,
+                }),
+            );
+        }
+    }
+
     let mut opt_args = json!({
         "action": action,
         "dry_run": dry_run,
@@ -2647,7 +2690,18 @@ fn run_optimize_parsed(parsed: &ParsedArgs, ws_root: Option<PathBuf>) -> ToolRes
             .get("committed")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        if !dry_run && committed {
+        let res_ok = res
+            .payload
+            .get("ok")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let balance_verified_ok = if action == "auto_balance" {
+            res.payload.get("target_achieved").and_then(Value::as_bool) == Some(true)
+                && res.payload.get("verify_clean").and_then(Value::as_bool) == Some(true)
+        } else {
+            true
+        };
+        if !dry_run && committed && res_ok && balance_verified_ok {
             let save_res = sess.call_tool("cad_save", &json!({ "path": out_p }));
             if save_res.is_error {
                 return save_res;
@@ -2727,6 +2781,20 @@ fn print_optimize_human(payload: &Value) {
     println!(
         "=== Hainbuch CAD Optimizer: {name} (applied={applied}, committed={committed}, dry_run={dry_run}) ==="
     );
+    if let Some(verdict) = payload.get("overall_verdict").and_then(|v| v.as_str()) {
+        let achieved = payload
+            .get("target_achieved")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        println!("Verdict : {verdict} (target_achieved={achieved})");
+    }
+    if let Some(reasons) = payload.get("failure_reasons").and_then(|v| v.as_array()) {
+        for r in reasons {
+            if let Some(line) = r.as_str() {
+                println!("  ! {line}");
+            }
+        }
+    }
     if let (Some(pid), Some(fp)) = (
         payload.get("plan_id").and_then(|v| v.as_str()),
         payload
@@ -2855,6 +2923,12 @@ fn print_tolerance_scan_human(payload: &Value) {
         println!(
             "Summary        : overconstraint={overconstrained} | safe cost saving potential={savings:.0}%"
         );
+        if let Some(warn) = scan_obj
+            .get("exploratory_template_warning")
+            .and_then(|v| v.as_str())
+        {
+            println!("WARNING        : {warn}");
+        }
         println!();
         for item in items {
             let tl = match item
@@ -3284,7 +3358,7 @@ fn print_usage() {
          COMMANDS:\n  \
            new <out.hcad|.hcproj> [--template empty|sample_flange] [--name NAME] [--material 42CrMo4|6061|...]\n  \
            inspect <file.hcad|.hcproj|.hcasm|.step|.iges|.stl|.brep> [--material MAT] [--balancing-rpm RPM] [--axis X|Y|Z] [--balancing-grade G2.5] [--gdt]\n  \
-           topology <file.hcad|.hcproj> [--faces|--edges] [--planar] [--cylindrical] [--circular]\n  \
+           topology <file.hcad|.hcproj> [--faces|--edges] [--planar] [--cylindrical] [--circular] [--limit N]\n  \
            render <file.hcad|.hcproj> <out.png> [--preset quad|iso|front|top|right|section_z|section_x] [--width 960] [--height 720] [--annotate-ids] [--no-ssaa]\n  \
            export <file.hcad|.hcproj|.hcasm|.step|.iges|.stl|.brep> <out.step|.iges|.stl|.3mf|.brep|.obj|.gltf> [--format FMT] [--ap242] [--material MAT] [--deflection MM]\n  \
            assembly <file.hcasm> [--set-material COMP_ID=MAT]... [--export-step OUT.step] [--export-stl OUT.stl] [--export-bom-csv OUT.csv] [--export-bom-json OUT.json] [--export-mass-report OUT.json] [--export-urdf OUT.urdf] [--save OUT.hcasm] [--lightweight] [--run-nbody-contact] [--contact-mode bonded|frictionless|frictional] [--friction-mu 0.2] [--grid-res 5] [--fixed-body 0] [--loaded-body 1] [--fx 0] [--fy -10000] [--fz 0] [--pretension 0]\n  \
@@ -3302,7 +3376,7 @@ fn print_usage() {
            heal <file.hcad|.hcproj|.step> [--out <out.hcad|.hcproj>]\n  \
            direct-edit <file.hcad|.hcproj> <delete_face|move_face|split_face|deep_heal> [--face ID] [--faces ID1,ID2] [--offset MM] [--plane right] [--plane-offset MM] [--angle DEG] [--name NAME] [--out <out.hcad|.hcproj>]\n  \
            batch <steps.json> [--continue-on-error]  (JSON array of {{\"tool\": \"cad_...\", \"args\": {{...}}}})",
-        env!("CARGO_PKG_VERSION")
+        hainbuch_core::version::display_version_long()
     );
 }
 
@@ -3364,7 +3438,10 @@ fn main() -> ExitCode {
                 json!({ "extra_args": &args[1..] }),
             ));
         }
-        println!("hainbuch-cli {}", env!("CARGO_PKG_VERSION"));
+        println!(
+            "hainbuch-cli {}",
+            hainbuch_core::version::display_version_long()
+        );
         return ExitCode::SUCCESS;
     }
 
@@ -3380,6 +3457,31 @@ fn main() -> ExitCode {
             let Some(out_path) = parsed.positionals.first().map(String::as_str) else {
                 return print_result(&ToolResult::err(SPEC_NEW.usage, json!({})));
             };
+            let out_ext = std::path::Path::new(out_path)
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !matches!(out_ext.as_str(), "hcad" | "hcproj") {
+                return print_result(&ToolResult::err(
+                    format!(
+                        "Unsupported file extension '{}' for 'hainbuch-cli new' target '{}' (only '.hcad' or '.hcproj' are allowed)",
+                        if out_ext.is_empty() {
+                            "<none>".to_string()
+                        } else {
+                            format!(".{out_ext}")
+                        },
+                        out_path
+                    ),
+                    json!({
+                        "command": "new",
+                        "path": out_path,
+                        "extension": out_ext,
+                        "valid_extensions": ["hcad", "hcproj"],
+                        "file_written": false,
+                    }),
+                ));
+            }
             let template = parsed.val("--template").unwrap_or("empty");
             if let Err(e) = validate_template(template) {
                 return print_result(&e);
@@ -3499,16 +3601,21 @@ fn main() -> ExitCode {
             } else {
                 "both"
             };
+            let limit_opt = match parsed.u64_positive("--limit") {
+                Ok(v) => v,
+                Err(e) => return print_result(&e),
+            };
+            let mut topo_args = json!({
+                "kind": kind,
+                "planar_only": parsed.has("--planar"),
+                "cylindrical_only": parsed.has("--cylindrical"),
+                "circular_only": parsed.has("--circular"),
+            });
+            if let Some(lim) = limit_opt {
+                topo_args["limit"] = json!(lim);
+            }
             match open_session(path, ws_root) {
-                Ok(mut s) => print_result(&s.call_tool(
-                    "cad_inspect_topology",
-                    &json!({
-                        "kind": kind,
-                        "planar_only": parsed.has("--planar"),
-                        "cylindrical_only": parsed.has("--cylindrical"),
-                        "circular_only": parsed.has("--circular"),
-                    }),
-                )),
+                Ok(mut s) => print_result(&s.call_tool("cad_inspect_topology", &topo_args)),
                 Err(e) => print_result(&e),
             }
         }
@@ -4221,6 +4328,26 @@ fn main() -> ExitCode {
                 v_args["pmi_verification_scope"] = json!(scope);
             }
             if let Some(kid) = parsed.val("--hmac-key-id") {
+                if kid.trim().is_empty() {
+                    return print_result(&ToolResult::err(
+                        "Flag '--hmac-key-id' cannot be empty",
+                        json!({
+                            "command": "verify",
+                            "overall_verdict": OverallEngineeringVerdict::Fail,
+                        }),
+                    ));
+                }
+                if parsed.val("--hmac-secret-env").is_none() {
+                    return print_result(&ToolResult::err(
+                        "Flag '--hmac-key-id' requires '--hmac-secret-env <ENV_VAR>' referencing a non-empty (>= 16 byte) signing secret",
+                        json!({
+                            "command": "verify",
+                            "hmac_key_id": kid,
+                            "hmac_secret_env": Value::Null,
+                            "overall_verdict": OverallEngineeringVerdict::Fail,
+                        }),
+                    ));
+                }
                 v_args["hmac_key_id"] = json!(kid);
             }
             if let Some(senv) = parsed.val("--hmac-secret-env") {
@@ -4784,7 +4911,7 @@ mod tests {
             "unconfirmed apply-tolerances must NOT overwrite --out sentinel"
         );
 
-        let opt_tune = run_optimize_command(
+        let opt_tune_unknown = run_optimize_command(
             &svec(&[
                 "optimize",
                 "flange.hcad",
@@ -4793,6 +4920,28 @@ mod tests {
                 "Ti6Al4V",
                 "--param",
                 "kss_pressure=60",
+                "--out",
+                "flange_never_unknown.hcad",
+                "--json",
+            ]),
+            Some(ws.clone()),
+        );
+        assert!(
+            opt_tune_unknown.is_error,
+            "CLI optimize tune must reject unknown parameter 'kss_pressure': {}",
+            opt_tune_unknown.payload
+        );
+        assert!(!ws.join("flange_never_unknown.hcad").exists());
+
+        let opt_tune = run_optimize_command(
+            &svec(&[
+                "optimize",
+                "flange.hcad",
+                "tune",
+                "--material",
+                "Ti6Al4V",
+                "--param",
+                "Flansch_H=20",
                 "--out",
                 "flange_ti.hcad",
                 "--json",
@@ -5105,26 +5254,55 @@ mod tests {
         assert_eq!(pass_fem.payload["transport_ok"], true);
         assert_eq!(pass_fem.payload["verified"], true);
 
-        // 4. Verified PASS Campbell-only:
-        let (pass_cb, code_pass_cb) = finalize_cli_fem_modal_result(ToolResult::ok(json!({
-            "ok": true,
+        // 4. Standalone unvalidated reduced-1D Campbell-only -> NOT_VERIFIED, ok=false, FAILURE!
+        let (unv_cb, code_unv_cb) = finalize_cli_fem_modal_result(ToolResult::ok(json!({
+            "ok": false,
             "mode": "campbell_rotordynamics",
-            "passed": true,
-            "overall_verdict": "PASS",
-            "operational_release_allowed": true,
+            "passed": false,
+            "overall_verdict": "NOT_VERIFIED",
+            "within_reduced_1d_operating_envelope": true,
+            "operational_release_allowed": false,
             "physical_validity": { "verdict": "VALID_WITHIN_PHYSICAL_ENVELOPE" },
             "campbell_diagram": {
-                "status": "Pass",
-                "passed": true,
-                "overall_verdict": "PASS",
-                "operational_release_allowed": true,
+                "status": "NotVerified",
+                "passed": false,
+                "overall_verdict": "NOT_VERIFIED",
+                "within_reduced_1d_operating_envelope": true,
+                "operational_release_allowed": false,
                 "physical_validity": { "verdict": "VALID_WITHIN_PHYSICAL_ENVELOPE" }
             }
         })));
-        assert_eq!(code_pass_cb, ExitCode::SUCCESS);
-        assert_eq!(pass_cb.payload["ok"], true);
-        assert_eq!(pass_cb.payload["transport_ok"], true);
-        assert_eq!(pass_cb.payload["verified"], true);
+        assert_eq!(code_unv_cb, ExitCode::FAILURE);
+        assert_eq!(unv_cb.payload["ok"], false);
+        assert_eq!(unv_cb.payload["transport_ok"], true);
+        assert_eq!(unv_cb.payload["verified"], false);
+        assert_eq!(unv_cb.payload["within_reduced_1d_operating_envelope"], true);
+
+        // 4b. Combined converged 3D Modal + 1D Campbell (`combined_verdict=PASS`, `operational_release_allowed=true`):
+        let (pass_comb, code_pass_comb) = finalize_cli_fem_modal_result(ToolResult::ok(json!({
+            "ok": true,
+            "status": "Valid",
+            "overall_verdict": "PASS",
+            "release_bindable": true,
+            "operational_release_allowed": true,
+            "combined_verdict": {
+                "overall_verdict": "PASS",
+                "overall_passed": true,
+                "operational_release_allowed": true
+            },
+            "campbell_diagram": {
+                "status": "NotVerified",
+                "passed": false,
+                "overall_verdict": "NOT_VERIFIED",
+                "within_reduced_1d_operating_envelope": true,
+                "operational_release_allowed": false,
+                "physical_validity": { "verdict": "VALID_WITHIN_PHYSICAL_ENVELOPE" }
+            }
+        })));
+        assert_eq!(code_pass_comb, ExitCode::SUCCESS);
+        assert_eq!(pass_comb.payload["ok"], true);
+        assert_eq!(pass_comb.payload["transport_ok"], true);
+        assert_eq!(pass_comb.payload["verified"], true);
 
         // 5. Transport error -> `ok=false`, `transport_ok=false`, `verified=false`, FAILURE
         let (err_res, code_err) =

@@ -228,19 +228,30 @@ pub fn draw_unsaved_changes_modal(
     let mut choice = UnsavedPromptChoice::None;
     let action_label = reason.action_label_de();
     let (save_lbl, discard_lbl) = if reason.is_close() {
-        ("Speichern & Beenden", "Ohne Speichern beenden")
+        (
+            t("Speichern & Beenden", "Save & Quit"),
+            t("Ohne Speichern beenden", "Quit Without Saving"),
+        )
     } else {
-        ("Speichern & fortfahren", "Änderungen verwerfen")
+        (
+            t("Speichern & fortfahren", "Save & Continue"),
+            t("Änderungen verwerfen", "Discard Changes"),
+        )
     };
 
-    egui::Window::new("Ungespeicherte Änderungen")
+    egui::Window::new(t("Ungespeicherte Änderungen", "Unsaved Changes"))
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
-            ui.label(format!(
-                "Das Bauteil '{doc_name}' enthält ungespeicherte Änderungen. Möchten Sie vor dem {action_label} speichern?"
-            ));
+            let prompt_msg = if crate::ui::i18n::active_language() == crate::ui::UiLanguage::En {
+                format!("The part '{doc_name}' has unsaved changes. Save before continuing?")
+            } else {
+                format!(
+                    "Das Bauteil '{doc_name}' enthält ungespeicherte Änderungen. Möchten Sie vor dem {action_label} speichern?"
+                )
+            };
+            ui.label(prompt_msg);
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui
@@ -255,7 +266,7 @@ pub fn draw_unsaved_changes_modal(
                 {
                     choice = UnsavedPromptChoice::DiscardAndContinue;
                 }
-                if ui.button("Abbrechen").clicked() {
+                if ui.button(t("Abbrechen", "Cancel")).clicked() {
                     choice = UnsavedPromptChoice::Cancel;
                 }
             });
@@ -448,7 +459,7 @@ pub fn draw_async_file_load_overlay(
         None => phase_de.to_string(),
     };
 
-    egui::Window::new("Lade Datei...")
+    egui::Window::new(t("Lade Datei...", "Loading File..."))
         .collapsible(false)
         .resizable(false)
         .default_width(400.0)
@@ -474,9 +485,10 @@ pub fn draw_async_file_load_overlay(
             ui.add(bar);
             ui.add_space(4.0);
             ui.label(
-                RichText::new(
+                RichText::new(t(
                     "Hinweis: Große STEP-/STL-Dateien können im OCCT-Kernel einige Sekunden dauern.",
-                )
+                    "Note: Large STEP/STL files or assemblies may take a few seconds in the OCCT kernel.",
+                ))
                 .small()
                 .color(tk.text_muted),
             );
@@ -484,13 +496,20 @@ pub fn draw_async_file_load_overlay(
 
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(format!("Verstrichene Zeit: {safe_elapsed:.1} s"))
-                        .small()
-                        .color(tk.text_muted),
+                    RichText::new(format!(
+                        "{}: {safe_elapsed:.1} s",
+                        t("Verstrichene Zeit", "Elapsed time")
+                    ))
+                    .small()
+                    .color(tk.text_muted),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .button(RichText::new("Abbrechen").strong().color(tk.accent_primary))
+                        .button(
+                            RichText::new(t("Abbrechen", "Cancel"))
+                                .strong()
+                                .color(tk.accent_primary),
+                        )
                         .clicked()
                     {
                         cancelled = true;
@@ -500,6 +519,153 @@ pub fn draw_async_file_load_overlay(
         });
 
     cancelled
+}
+
+/// Dedicated export formats supported by the built-in fallback file-path dialog when native
+/// system file portals are unavailable or declined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum FallbackExportFormat {
+    Step,
+    Iges,
+    Stl,
+    Brep,
+    Obj,
+    Gltf,
+    ThreeMf,
+    Urdf,
+    BomCsv,
+    DrawingSvg,
+    DrawingPdf,
+    DrawingDxf,
+}
+
+#[allow(dead_code)]
+impl FallbackExportFormat {
+    pub const ALL: [Self; 12] = [
+        Self::Step,
+        Self::Iges,
+        Self::Stl,
+        Self::Brep,
+        Self::Obj,
+        Self::Gltf,
+        Self::ThreeMf,
+        Self::Urdf,
+        Self::BomCsv,
+        Self::DrawingSvg,
+        Self::DrawingPdf,
+        Self::DrawingDxf,
+    ];
+
+    pub const fn window_title_de(self) -> &'static str {
+        match self {
+            Self::Step => "STEP exportieren (Direktpfad)",
+            Self::Iges => "IGES exportieren (Direktpfad)",
+            Self::Stl => "STL exportieren (Direktpfad)",
+            Self::Brep => "BREP exportieren (Direktpfad)",
+            Self::Obj => "OBJ exportieren (Direktpfad)",
+            Self::Gltf => "glTF exportieren (Direktpfad)",
+            Self::ThreeMf => "3MF exportieren (Direktpfad)",
+            Self::Urdf => "URDF exportieren (Direktpfad)",
+            Self::BomCsv => "Stückliste (CSV) exportieren (Direktpfad)",
+            Self::DrawingSvg => "Zeichnung (SVG) exportieren (Direktpfad)",
+            Self::DrawingPdf => "Zeichnung (PDF) exportieren (Direktpfad)",
+            Self::DrawingDxf => "Zeichnung (DXF) exportieren (Direktpfad)",
+        }
+    }
+
+    pub const fn window_title_en(self) -> &'static str {
+        match self {
+            Self::Step => "Export STEP (Direct Path)",
+            Self::Iges => "Export IGES (Direct Path)",
+            Self::Stl => "Export STL (Direct Path)",
+            Self::Brep => "Export BREP (Direct Path)",
+            Self::Obj => "Export OBJ (Direct Path)",
+            Self::Gltf => "Export glTF (Direct Path)",
+            Self::ThreeMf => "Export 3MF (Direct Path)",
+            Self::Urdf => "Export URDF (Direct Path)",
+            Self::BomCsv => "Export BOM CSV (Direct Path)",
+            Self::DrawingSvg => "Export Drawing SVG (Direct Path)",
+            Self::DrawingPdf => "Export Drawing PDF (Direct Path)",
+            Self::DrawingDxf => "Export Drawing DXF (Direct Path)",
+        }
+    }
+
+    pub const fn confirm_label_de(self) -> &'static str {
+        "Exportieren"
+    }
+
+    pub const fn confirm_label_en(self) -> &'static str {
+        "Export"
+    }
+
+    pub const fn default_extension(self) -> &'static str {
+        match self {
+            Self::Step => "step",
+            Self::Iges => "igs",
+            Self::Stl => "stl",
+            Self::Brep => "brep",
+            Self::Obj => "obj",
+            Self::Gltf => "gltf",
+            Self::ThreeMf => "3mf",
+            Self::Urdf => "urdf",
+            Self::BomCsv => "csv",
+            Self::DrawingSvg => "svg",
+            Self::DrawingPdf => "pdf",
+            Self::DrawingDxf => "dxf",
+        }
+    }
+
+    pub fn matches_extension(self, ext_lower: &str) -> bool {
+        match self {
+            Self::Step => matches!(ext_lower, "step" | "stp"),
+            Self::Iges => matches!(ext_lower, "iges" | "igs"),
+            Self::Stl => ext_lower == "stl",
+            Self::Brep => matches!(ext_lower, "brep" | "brp"),
+            Self::Obj => ext_lower == "obj",
+            Self::Gltf => matches!(ext_lower, "gltf" | "glb"),
+            Self::ThreeMf => ext_lower == "3mf",
+            Self::Urdf => ext_lower == "urdf",
+            Self::BomCsv => ext_lower == "csv",
+            Self::DrawingSvg => ext_lower == "svg",
+            Self::DrawingPdf => ext_lower == "pdf",
+            Self::DrawingDxf => ext_lower == "dxf",
+        }
+    }
+
+    pub const fn filter_hint_de(self) -> &'static str {
+        match self {
+            Self::Step => "Exportformat: STEP (.step, .stp)",
+            Self::Iges => "Exportformat: IGES (.igs, .iges)",
+            Self::Stl => "Exportformat: STL Mesh (.stl)",
+            Self::Brep => "Exportformat: OpenCASCADE BREP (.brep)",
+            Self::Obj => "Exportformat: Wavefront OBJ (.obj)",
+            Self::Gltf => "Exportformat: glTF 2.0 (.gltf, .glb)",
+            Self::ThreeMf => "Exportformat: 3MF 3D-Druck (.3mf)",
+            Self::Urdf => "Exportformat: Robotik URDF (.urdf)",
+            Self::BomCsv => "Exportformat: Stückliste CSV (.csv)",
+            Self::DrawingSvg => "Exportformat: 2D-Zeichnung SVG (.svg)",
+            Self::DrawingPdf => "Exportformat: 2D-Zeichnung PDF (.pdf)",
+            Self::DrawingDxf => "Exportformat: 2D-Zeichnung DXF (.dxf)",
+        }
+    }
+
+    pub const fn filter_hint_en(self) -> &'static str {
+        match self {
+            Self::Step => "Export format: STEP (.step, .stp)",
+            Self::Iges => "Export format: IGES (.igs, .iges)",
+            Self::Stl => "Export format: STL Mesh (.stl)",
+            Self::Brep => "Export format: OpenCASCADE BREP (.brep)",
+            Self::Obj => "Export format: Wavefront OBJ (.obj)",
+            Self::Gltf => "Export format: glTF 2.0 (.gltf, .glb)",
+            Self::ThreeMf => "Export format: 3MF 3D Print (.3mf)",
+            Self::Urdf => "Export format: Robotics URDF (.urdf)",
+            Self::BomCsv => "Export format: Bill of Materials CSV (.csv)",
+            Self::DrawingSvg => "Export format: 2D Drawing SVG (.svg)",
+            Self::DrawingPdf => "Export format: 2D Drawing PDF (.pdf)",
+            Self::DrawingDxf => "Export format: 2D Drawing DXF (.dxf)",
+        }
+    }
 }
 
 /// Operation mode for the built-in fallback file-path dialog when no native OS file portal is
@@ -529,11 +695,27 @@ impl FallbackFileDialogMode {
         }
     }
 
+    pub const fn window_title_en(self) -> &'static str {
+        if self.is_save() {
+            "Save File (Direct Path)"
+        } else {
+            "Open File (Direct Path)"
+        }
+    }
+
     pub const fn confirm_label_de(self) -> &'static str {
         if self.is_save() {
             "Speichern"
         } else {
             "Öffnen"
+        }
+    }
+
+    pub const fn confirm_label_en(self) -> &'static str {
+        if self.is_save() {
+            "Save"
+        } else {
+            "Open"
         }
     }
 
@@ -583,14 +765,28 @@ impl FallbackFileDialogMode {
             Self::SaveHcad => "Bauteildateien: .hcad",
         }
     }
+
+    pub const fn filter_hint_en(self) -> &'static str {
+        match self {
+            Self::OpenAny => {
+                "Supported files: .hcad, .hcproj, .hcasm, .hcdrw, .step, .stp, .iges, .brep, .stl"
+            }
+            Self::OpenProject | Self::SaveProject => "Project packages: .hcproj",
+            Self::ImportCad => "CAD import formats: .step, .stp, .iges, .brep, .stl",
+            Self::SaveHcad => "Part files: .hcad",
+        }
+    }
 }
 
-/// Persistent UI state for the built-in German fallback file-path dialog.
+/// Persistent UI state for the built-in German/English fallback file-path dialog.
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct FallbackFileDialogState {
     pub open: bool,
     pub mode: FallbackFileDialogMode,
+    /// Optional dedicated export format (set via [`Self::open_for_export`]) overriding title,
+    /// default extension, file filter, and `"Exportieren"` / `"Export"` button label.
+    pub export_format: Option<FallbackExportFormat>,
     pub path_input: String,
     pub current_dir: PathBuf,
     pub notice_de: String,
@@ -602,6 +798,7 @@ impl Default for FallbackFileDialogState {
         Self {
             open: false,
             mode: FallbackFileDialogMode::OpenAny,
+            export_format: None,
             path_input: String::new(),
             current_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             notice_de: "Nativer System-Dateidialog nicht verfügbar — Pfad direkt eingeben oder unten auswählen.".to_string(),
@@ -621,6 +818,7 @@ impl FallbackFileDialogState {
     ) {
         self.open = true;
         self.mode = mode;
+        self.export_format = None;
         self.error_de = None;
         if let Some(msg) = notice_de {
             self.notice_de = msg.to_string();
@@ -644,6 +842,62 @@ impl FallbackFileDialogState {
             self.current_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         }
     }
+
+    /// Opens the fallback modal specifically configured for exporting in `format` (`STEP`, `STL`,
+    /// `IGES`, `BREP`, `OBJ`, `glTF`, `3MF`, `URDF`, `BOM CSV`, `SVG`, `PDF`, `DXF`).
+    pub fn open_for_export(
+        &mut self,
+        format: FallbackExportFormat,
+        initial_path: Option<&Path>,
+        notice_de: Option<&str>,
+    ) {
+        self.open_for(FallbackFileDialogMode::SaveHcad, initial_path, notice_de);
+        self.export_format = Some(format);
+    }
+
+    /// Returns the active [`FallbackExportFormat`] when opened via [`Self::open_for_export`].
+    pub const fn active_export_format(&self) -> Option<FallbackExportFormat> {
+        self.export_format
+    }
+
+    pub const fn is_save_like(&self) -> bool {
+        self.export_format.is_some() || self.mode.is_save()
+    }
+
+    pub const fn effective_default_extension(&self) -> Option<&'static str> {
+        match self.export_format {
+            Some(fmt) => Some(fmt.default_extension()),
+            None => self.mode.default_extension(),
+        }
+    }
+
+    pub fn effective_matches_extension(&self, ext_lower: &str) -> bool {
+        match self.export_format {
+            Some(fmt) => fmt.matches_extension(ext_lower),
+            None => self.mode.matches_extension(ext_lower),
+        }
+    }
+
+    pub fn effective_window_title(&self) -> &'static str {
+        match self.export_format {
+            Some(fmt) => t(fmt.window_title_de(), fmt.window_title_en()),
+            None => t(self.mode.window_title_de(), self.mode.window_title_en()),
+        }
+    }
+
+    pub fn effective_confirm_label(&self) -> &'static str {
+        match self.export_format {
+            Some(fmt) => t(fmt.confirm_label_de(), fmt.confirm_label_en()),
+            None => t(self.mode.confirm_label_de(), self.mode.confirm_label_en()),
+        }
+    }
+
+    pub fn effective_filter_hint(&self) -> &'static str {
+        match self.export_format {
+            Some(fmt) => t(fmt.filter_hint_de(), fmt.filter_hint_en()),
+            None => t(self.mode.filter_hint_de(), self.mode.filter_hint_en()),
+        }
+    }
 }
 
 /// Outcome returned by [`draw_fallback_file_path_modal`].
@@ -656,25 +910,86 @@ pub enum FallbackFileDialogChoice {
     Cancelled,
 }
 
-fn resolve_examples_dir(current_dir: &Path) -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    candidates.push(current_dir.join("examples"));
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("examples"));
-        if let Some(p) = cwd.parent() {
-            candidates.push(p.join("examples"));
-        }
+fn is_cad_examples_dir(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
     }
-    if let Ok(exe) = std::env::current_exe() {
-        let mut cur = exe.parent();
-        for _ in 0..4 {
-            if let Some(dir) = cur {
-                candidates.push(dir.join("examples"));
-                cur = dir.parent();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+            let ext_lower = ext.to_ascii_lowercase();
+            if matches!(
+                ext_lower.as_str(),
+                "hcad" | "hcpart" | "hcasm" | "hcproj" | "hcdrw" | "step" | "stp" | "stl"
+            ) {
+                return true;
             }
         }
     }
-    candidates.into_iter().find(|p| p.is_dir())
+    false
+}
+
+/// Resolves the Hainbuch CAD `examples/` directory independently of working directory (`cwd`),
+/// skipping empty Cargo build output folders (`target/*/examples`) by verifying CAD example files:
+/// 1. Relative to `exe_path` (`exe_dir/examples`, macOS `.app/Contents/Resources/examples`,
+///    and up to 6 ancestor directories covering `target/release`, `target/release/build/...`, `/usr/bin`)
+/// 2. Standard Linux/macOS install directories (`/usr/share/hainbuch-cad/examples`,
+///    `/usr/local/share/hainbuch-cad/examples`, `/opt/hainbuch-cad/examples`)
+/// 3. Compile-time workspace dev fallback (`CARGO_MANIFEST_DIR/../../examples`)
+/// 4. Explicit `cwd` fallback (`cwd/examples`, `cwd/../examples`) ONLY as last resort.
+pub fn resolve_examples_dir_from(exe_path: Option<&Path>, cwd: Option<&Path>) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if let Some(exe) = exe_path {
+        if let Some(exe_dir) = exe.parent() {
+            candidates.push(exe_dir.join("examples"));
+            // macOS app bundle: Foo.app/Contents/MacOS/hainbuch-cad -> Foo.app/Contents/Resources/examples
+            if let Some(contents_dir) = exe_dir.parent() {
+                candidates.push(contents_dir.join("Resources").join("examples"));
+            }
+            let mut cur = exe_dir.parent();
+            for _ in 0..6 {
+                if let Some(dir) = cur {
+                    candidates.push(dir.join("examples"));
+                    cur = dir.parent();
+                }
+            }
+        }
+    }
+
+    for sys_dir in [
+        "/usr/share/hainbuch-cad/examples",
+        "/usr/local/share/hainbuch-cad/examples",
+        "/opt/hainbuch-cad/examples",
+    ] {
+        candidates.push(PathBuf::from(sys_dir));
+    }
+
+    if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
+        candidates.push(Path::new(manifest_dir).join("../../examples"));
+    }
+
+    if let Some(dir) = cwd {
+        candidates.push(dir.join("examples"));
+        if let Some(parent) = dir.parent() {
+            candidates.push(parent.join("examples"));
+        }
+    }
+
+    candidates.into_iter().find(|p| is_cad_examples_dir(p))
+}
+
+/// Shared CWD-independent resolver for the Hainbuch CAD `examples/` directory.
+pub fn resolve_examples_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    let cwd = std::env::current_dir().ok();
+    resolve_examples_dir_from(exe.as_deref(), cwd.as_deref())
 }
 
 fn resolve_home_dir() -> Option<PathBuf> {
@@ -685,15 +1000,18 @@ fn resolve_home_dir() -> Option<PathBuf> {
 }
 
 fn validate_fallback_file_path(
-    mode: FallbackFileDialogMode,
+    is_save: bool,
+    default_ext: Option<&str>,
     current_dir: &Path,
     raw_input: &str,
 ) -> Result<Result<PathBuf, PathBuf>, String> {
     let trimmed = raw_input.trim();
     if trimmed.is_empty() {
-        return Err(
-            "Bitte einen Dateipfad eingeben oder unten aus der Liste auswählen.".to_string(),
-        );
+        return Err(t(
+            "Bitte einen Dateipfad eingeben oder unten aus der Liste auswählen.",
+            "Please enter a file path or select one from the list below.",
+        )
+        .to_string());
     }
     let raw_path = PathBuf::from(trimmed);
     let mut resolved = if raw_path.is_absolute() {
@@ -702,38 +1020,51 @@ fn validate_fallback_file_path(
         current_dir.join(raw_path)
     };
 
-    if !mode.is_save() {
+    if !is_save {
         if resolved.is_dir() {
             // Signal directory navigation cleanly instead of failing.
             return Ok(Err(resolved));
         }
         if !resolved.exists() {
-            return Err(format!("Datei nicht gefunden: {}", resolved.display()));
+            return Err(format!(
+                "{}: {}",
+                t("Datei nicht gefunden", "File not found"),
+                resolved.display()
+            ));
         }
         return Ok(Ok(resolved));
     }
 
     if resolved.is_dir() {
-        return Err(
-            "Der angegebene Pfad ist ein Ordner — bitte einen Dateinamen anhängen.".to_string(),
-        );
+        return Err(t(
+            "Der angegebene Pfad ist ein Ordner — bitte einen Dateinamen anhängen.",
+            "The specified path is a directory — please append a file name.",
+        )
+        .to_string());
     }
     if resolved.extension().is_none() {
-        if let Some(ext) = mode.default_extension() {
+        if let Some(ext) = default_ext {
             resolved.set_extension(ext);
         }
     }
     if let Some(parent) = resolved.parent() {
         if !parent.as_os_str().is_empty() && !parent.is_dir() {
-            return Err(format!("Zielordner existiert nicht: {}", parent.display()));
+            return Err(format!(
+                "{}: {}",
+                t(
+                    "Zielordner existiert nicht",
+                    "Target directory does not exist"
+                ),
+                parent.display()
+            ));
         }
     }
     Ok(Ok(resolved))
 }
 
-/// Renders the built-in German fallback file-path modal (`"Datei öffnen (Direktpfad)"` /
-/// `"Datei speichern (Direktpfad)"`) for environments where native system file portals are
-/// unavailable or declined.
+/// Renders the built-in German/English fallback file-path modal (`"Datei öffnen (Direktpfad)"` /
+/// `"Datei speichern (Direktpfad)"` / `"STEP exportieren (Direktpfad)"` etc.) for environments
+/// where native system file portals are unavailable or declined.
 #[allow(dead_code)]
 pub fn draw_fallback_file_path_modal(
     ctx: &egui::Context,
@@ -765,7 +1096,7 @@ pub fn draw_fallback_file_path_modal(
                     .and_then(|e| e.to_str())
                     .map(|e| e.to_ascii_lowercase())
                     .unwrap_or_default();
-                if state.mode.matches_extension(&ext) {
+                if state.effective_matches_extension(&ext) {
                     entries.push((false, name, path));
                 }
             }
@@ -776,7 +1107,11 @@ pub fn draw_fallback_file_path_modal(
             .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
     });
 
-    egui::Window::new(state.mode.window_title_de())
+    let win_title = state.effective_window_title();
+    let confirm_lbl = state.effective_confirm_label();
+    let filter_hint = state.effective_filter_hint();
+
+    egui::Window::new(win_title)
         .collapsible(false)
         .resizable(true)
         .default_width(560.0)
@@ -784,7 +1119,10 @@ pub fn draw_fallback_file_path_modal(
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
             let notice = if state.notice_de.trim().is_empty() {
-                "Nativer System-Dateidialog nicht verfügbar — Pfad direkt eingeben oder unten auswählen."
+                t(
+                    "Nativer System-Dateidialog nicht verfügbar — Pfad direkt eingeben oder unten auswählen.",
+                    "Native system file dialog unavailable — enter a path directly or pick below.",
+                )
             } else {
                 state.notice_de.as_str()
             };
@@ -800,18 +1138,23 @@ pub fn draw_fallback_file_path_modal(
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new("Schnellzugriff:")
+                    RichText::new(t("Schnellzugriff:", "Quick access:"))
                         .small()
                         .strong()
                         .color(tk.text_secondary),
                 );
-                if ui.small_button("Beispiele").clicked() {
-                    if let Some(ex_dir) = resolve_examples_dir(&state.current_dir) {
+                if ui.small_button(t("Beispiele", "Examples")).clicked() {
+                    if let Some(ex_dir) = resolve_examples_dir() {
                         state.current_dir = ex_dir;
                         state.error_de = None;
                     } else {
-                        state.error_de =
-                            Some("Ordner 'examples' wurde nicht gefunden.".to_string());
+                        state.error_de = Some(
+                            t(
+                                "Ordner 'examples' wurde nicht gefunden.",
+                                "Directory 'examples' could not be found.",
+                            )
+                            .to_string(),
+                        );
                     }
                 }
                 if ui.small_button("Home").clicked() {
@@ -819,13 +1162,21 @@ pub fn draw_fallback_file_path_modal(
                         state.current_dir = home;
                         state.error_de = None;
                     } else {
-                        state.error_de =
-                            Some("Benutzer-Home-Verzeichnis konnte nicht ermittelt werden.".to_string());
+                        state.error_de = Some(
+                            t(
+                                "Benutzer-Home-Verzeichnis konnte nicht ermittelt werden.",
+                                "Could not determine user home directory.",
+                            )
+                            .to_string(),
+                        );
                     }
                 }
                 let has_parent = state.current_dir.parent().is_some();
                 if ui
-                    .add_enabled(has_parent, egui::Button::new("Übergeordneter Ordner").small())
+                    .add_enabled(
+                        has_parent,
+                        egui::Button::new(t("Übergeordneter Ordner", "Parent Folder")).small(),
+                    )
                     .clicked()
                 {
                     if let Some(parent) = state.current_dir.parent().map(|p| p.to_path_buf()) {
@@ -839,7 +1190,7 @@ pub fn draw_fallback_file_path_modal(
             let cur_dir_str = state.current_dir.display().to_string();
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Ordner:")
+                    RichText::new(t("Ordner:", "Folder:"))
                         .small()
                         .strong()
                         .color(tk.text_secondary),
@@ -851,7 +1202,7 @@ pub fn draw_fallback_file_path_modal(
                 .on_hover_text(&cur_dir_str);
             });
             ui.label(
-                RichText::new(state.mode.filter_hint_de())
+                RichText::new(filter_hint)
                     .small()
                     .color(tk.text_muted),
             );
@@ -871,9 +1222,10 @@ pub fn draw_fallback_file_path_modal(
                         .show(ui, |ui| {
                             if entries.is_empty() {
                                 ui.label(
-                                    RichText::new(
+                                    RichText::new(t(
                                         "(Keine Unterordner oder passenden CAD-Dateien in diesem Verzeichnis)",
-                                    )
+                                        "(No subdirectories or matching CAD files in this folder)",
+                                    ))
                                     .small()
                                     .color(tk.text_muted),
                                 );
@@ -887,7 +1239,11 @@ pub fn draw_fallback_file_path_modal(
                                         .color(tk.accent_info);
                                     if ui
                                         .selectable_label(false, lbl)
-                                        .on_hover_text(format!("Ordner öffnen: {}", path.display()))
+                                        .on_hover_text(format!(
+                                            "{}: {}",
+                                            t("Ordner öffnen", "Open folder"),
+                                            path.display()
+                                        ))
                                         .clicked()
                                     {
                                         navigate_dir = Some(path.clone());
@@ -899,9 +1255,13 @@ pub fn draw_fallback_file_path_modal(
                                     let resp = ui
                                         .selectable_label(is_selected, lbl)
                                         .on_hover_text(format!(
-                                            "{}\nKlick: Pfad übernehmen | Doppelklick: {}",
+                                            "{}\n{}: {}",
                                             path.display(),
-                                            state.mode.confirm_label_de()
+                                            t(
+                                                "Klick: Pfad übernehmen | Doppelklick",
+                                                "Click: select path | Double-click",
+                                            ),
+                                            confirm_lbl
                                         ));
                                     if resp.double_clicked() {
                                         state.path_input = path_str;
@@ -924,15 +1284,17 @@ pub fn draw_fallback_file_path_modal(
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Pfad:")
+                    RichText::new(t("Pfad:", "Path:"))
                         .small()
                         .strong()
                         .color(tk.text_primary),
                 );
                 let edit_resp = ui.add_sized(
                     [(ui.available_width() - 4.0).max(160.0), 22.0],
-                    egui::TextEdit::singleline(&mut state.path_input)
-                        .hint_text("Dateipfad eingeben (z.B. examples/spannflansch_dn110.hcad)"),
+                    egui::TextEdit::singleline(&mut state.path_input).hint_text(t(
+                        "Dateipfad eingeben (z.B. examples/spannflansch_dn110.hcad)",
+                        "Enter file path (e.g. examples/spannflansch_dn110.hcad)",
+                    )),
                 );
                 if edit_resp.changed() {
                     state.error_de = None;
@@ -957,12 +1319,12 @@ pub fn draw_fallback_file_path_modal(
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Abbrechen").clicked() {
+                    if ui.button(t("Abbrechen", "Cancel")).clicked() {
                         cancel_requested = true;
                     }
                     if ui
                         .button(
-                            RichText::new(state.mode.confirm_label_de())
+                            RichText::new(confirm_lbl)
                                 .strong()
                                 .color(tk.accent_success),
                         )
@@ -979,7 +1341,12 @@ pub fn draw_fallback_file_path_modal(
         state.error_de = None;
         choice = FallbackFileDialogChoice::Cancelled;
     } else if submit_requested {
-        match validate_fallback_file_path(state.mode, &state.current_dir, &state.path_input) {
+        match validate_fallback_file_path(
+            state.is_save_like(),
+            state.effective_default_extension(),
+            &state.current_dir,
+            &state.path_input,
+        ) {
             Ok(Ok(path)) => {
                 state.open = false;
                 state.error_de = None;
@@ -3039,6 +3406,92 @@ mod tests {
             got,
             FallbackFileDialogChoice::Confirmed(tmp.join("neu_teil.hcad"))
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn c19c7_bug3_fallback_file_dialog_supports_export_modes_titles_and_extensions() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hainbuch_bug3_export_dialog_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+        crate::ui::i18n::set_active_language(crate::ui::UiLanguage::De);
+        let ctx = egui::Context::default();
+        let mut st = FallbackFileDialogState::default();
+
+        // Verify ALL 12 export formats have German export titles, 'Exportieren' button,
+        // proper extension filtering, and automatic default extension appending!
+        for fmt in FallbackExportFormat::ALL {
+            assert_eq!(fmt.confirm_label_de(), "Exportieren");
+            assert!(
+                fmt.window_title_de().contains("exportieren"),
+                "Export title must be German export label: {}",
+                fmt.window_title_de()
+            );
+            assert!(fmt.matches_extension(fmt.default_extension()));
+
+            st.open_for_export(fmt, Some(&tmp), None);
+            assert_eq!(st.active_export_format(), Some(fmt));
+            st.path_input = "ausgabe_datei".to_string();
+            let _ = ctx.run(dialog_screen(), |ctx| {
+                let _ = draw_fallback_file_path_modal(ctx, &mut st);
+            });
+            let out = ctx.run(dialog_screen(), |ctx| {
+                let _ = draw_fallback_file_path_modal(ctx, &mut st);
+            });
+            let texts = collect_dialog_texts(&out);
+            assert!(
+                texts.iter().any(|(t, _)| t == fmt.window_title_de()),
+                "Missing export window title '{}' in {texts:?}",
+                fmt.window_title_de()
+            );
+            let export_btn = texts
+                .iter()
+                .find(|(t, _)| t == "Exportieren")
+                .unwrap_or_else(|| panic!("Missing 'Exportieren' button for {fmt:?}: {texts:?}"))
+                .1;
+            let mut got = FallbackFileDialogChoice::None;
+            let _ = ctx.run(dialog_click_at(export_btn.center()), |ctx| {
+                got = draw_fallback_file_path_modal(ctx, &mut st);
+            });
+            assert_eq!(
+                got,
+                FallbackFileDialogChoice::Confirmed(
+                    tmp.join(format!("ausgabe_datei.{}", fmt.default_extension()))
+                ),
+                "Export format {fmt:?} must auto-append .{}",
+                fmt.default_extension()
+            );
+        }
+
+        // Also verify resolve_examples_dir_from works from /tmp with synthetic target/release exe path
+        // (skipping Cargo's empty target/release/examples build dir!) AND macOS .app bundle layout!
+        let fake_repo = tmp.join("repo_root");
+        let fake_examples = fake_repo.join("examples");
+        let fake_cargo_examples = fake_repo.join("target/release/examples");
+        let fake_exe = fake_repo.join("target/release/hainbuch-cad");
+        std::fs::create_dir_all(&fake_examples).expect("create fake examples");
+        std::fs::create_dir_all(&fake_cargo_examples).expect("create decoy cargo examples dir");
+        std::fs::write(fake_examples.join("demo.hcad"), "{}").expect("write demo.hcad");
+        std::fs::create_dir_all(fake_exe.parent().unwrap()).expect("create fake target/release");
+        let resolved = resolve_examples_dir_from(Some(&fake_exe), Some(Path::new("/tmp")))
+            .expect("must resolve examples from exe path even when cwd is /tmp");
+        assert_eq!(resolved, fake_examples);
+
+        let fake_bundle = tmp.join("Hainbuch.app/Contents");
+        let fake_bundle_examples = fake_bundle.join("Resources/examples");
+        let fake_bundle_exe = fake_bundle.join("MacOS/hainbuch-cad");
+        std::fs::create_dir_all(&fake_bundle_examples).expect("create bundle examples");
+        std::fs::write(fake_bundle_examples.join("bundle.hcad"), "{}").expect("write bundle.hcad");
+        std::fs::create_dir_all(fake_bundle_exe.parent().unwrap()).expect("create bundle MacOS");
+        let resolved_bundle =
+            resolve_examples_dir_from(Some(&fake_bundle_exe), Some(Path::new("/tmp")))
+                .expect("must resolve macOS .app/Contents/Resources/examples");
+        assert_eq!(resolved_bundle, fake_bundle_examples);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

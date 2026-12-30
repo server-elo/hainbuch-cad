@@ -1215,128 +1215,136 @@ pub fn draw_property_manager_contents(
         egui::ScrollArea::vertical()
             .id_salt("existing_prop_scroll")
             .show(ui, |ui| {
-                let mut refs_changed = false;
-                let solid_ref = ctrl.solid.as_ref();
-                if let Some(node) = ctrl.doc.feature_mut(fid) {
-                    ui.horizontal(|ui| {
-                        ui.label("Name:");
-                        if ui.text_edit_singleline(&mut node.name).changed() {
-                            mutated = true;
-                        }
-                    });
-                    ui.add_space(4.0);
-                    let prev_refs = node.kind.explicit_topo_ref_ids();
-                    if draw_feature_kind_editor(
-                        ui,
-                        &mut node.kind,
-                        Some(fid),
-                        &sketches,
-                        &sketches_3d,
-                        &ref_planes,
-                        &surface_catalog,
-                        solid_ref,
-                        &mesh_arc,
-                        &selection.selected_edges,
-                        &selection.selected_faces,
-                        last_heal.as_ref(),
-                        None,
-                        false,
-                        None,
-                        None,
-                        None,
-                    ) {
-                        mutated = true;
-                        if node.kind.explicit_topo_ref_ids() != prev_refs {
-                            refs_changed = true;
-                        }
-                    }
-                    if matches!(node.kind, FeatureKind::SheetMetal { .. }) {
+                ui.push_id(("existing_feat_edit", fid), |ui| {
+                    let mut refs_changed = false;
+                    let solid_ref = ctrl.solid.as_ref();
+                    if let Some(node) = ctrl.doc.feature_mut(fid) {
+                        ui.horizontal(|ui| {
+                            ui.label("Name:");
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut node.name)
+                                        .id(ui.make_persistent_id(("feat_name_edit", fid))),
+                                )
+                                .changed()
+                            {
+                                mutated = true;
+                            }
+                        });
                         ui.add_space(4.0);
-                        if draw_icon_button(
+                        let prev_refs = node.kind.explicit_topo_ref_ids();
+                        if draw_feature_kind_editor(
                             ui,
-                            CadIcon::FlatPattern,
-                            "Abwicklung DXF exportieren...",
+                            &mut node.kind,
+                            Some(fid),
+                            &sketches,
+                            &sketches_3d,
+                            &ref_planes,
+                            &surface_catalog,
+                            solid_ref,
+                            &mesh_arc,
+                            &selection.selected_edges,
+                            &selection.selected_faces,
+                            last_heal.as_ref(),
+                            None,
                             false,
-                            true,
-                            true,
-                        )
-                        .on_hover_text("DIN 6935 Blechabwicklung als Laser-DXF exportieren")
-                        .clicked()
-                        {
-                            action = PropertyAction::ExportSheetMetalDxf(fid);
+                            None,
+                            None,
+                            None,
+                        ) {
+                            mutated = true;
+                            if node.kind.explicit_topo_ref_ids() != prev_refs {
+                                refs_changed = true;
+                            }
+                        }
+                        if matches!(node.kind, FeatureKind::SheetMetal { .. }) {
+                            ui.add_space(4.0);
+                            if draw_icon_button(
+                                ui,
+                                CadIcon::FlatPattern,
+                                "Abwicklung DXF exportieren...",
+                                false,
+                                true,
+                                true,
+                            )
+                            .on_hover_text("DIN 6935 Blechabwicklung als Laser-DXF exportieren")
+                            .clicked()
+                            {
+                                action = PropertyAction::ExportSheetMetalDxf(fid);
+                            }
                         }
                     }
-                }
-                if refs_changed {
-                    // Map picked 3D viewport IDs onto the pre-`fid` upstream solid and re-bind TNP keys
-                    // so edited features retain full OCCT `BRepTools_History` TNP resilience!
-                    rebind_feature_topo_refs_pre_fid(&mut ctrl.doc, fid, &mesh_arc);
-                }
+                    if refs_changed {
+                        // Map picked 3D viewport IDs onto the pre-`fid` upstream solid and re-bind TNP keys
+                        // so edited features retain full OCCT `BRepTools_History` TNP resilience!
+                        rebind_feature_topo_refs_pre_fid(&mut ctrl.doc, fid, &mesh_arc);
+                    }
 
-                // Dependency & Feature-History Impact Preview panel (DAG parents, children & transitive downstream)
-                ui.separator();
-                let parents = ctrl.dag.parents_of(fid);
-                let children = ctrl.dag.children_of(fid);
-                let mut downstream: Vec<FeatureId> = ctrl
-                    .dag
-                    .affected_downstream(&[fid])
-                    .into_iter()
-                    .filter(|&id| id != fid)
-                    .collect();
-                downstream.sort_unstable();
-                let tk_dag = active_theme_tokens();
-                ui.label(
-                    RichText::new("Abhaengigkeiten & Auswirkung (DAG)")
-                        .strong()
-                        .small(),
-                );
-                ui.label(
-                    RichText::new(format!("Eltern ({}): {:?}", parents.len(), parents))
-                        .small()
-                        .color(tk_dag.accent_warning),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "Direkte Kinder ({}): {:?}",
-                        children.len(),
-                        children
-                    ))
-                    .small()
-                    .color(tk_dag.accent_info),
-                );
-                if downstream.is_empty() {
-                    ui.label(
-                        RichText::new("Auswirkung: Blatt-Feature (0 nachgelagerte Features)")
-                            .small()
-                            .color(tk_dag.accent_success),
-                    );
-                } else {
-                    let names: Vec<String> = downstream
-                        .iter()
-                        .take(5)
-                        .map(|&dfid| {
-                            ctrl.doc
-                                .feature(dfid)
-                                .map(|f| format!("#{dfid} {}", f.name))
-                                .unwrap_or_else(|| format!("#{dfid}"))
-                        })
+                    // Dependency & Feature-History Impact Preview panel (DAG parents, children & transitive downstream)
+                    ui.separator();
+                    let parents = ctrl.dag.parents_of(fid);
+                    let children = ctrl.dag.children_of(fid);
+                    let mut downstream: Vec<FeatureId> = ctrl
+                        .dag
+                        .affected_downstream(&[fid])
+                        .into_iter()
+                        .filter(|&id| id != fid)
                         .collect();
-                    let extra = downstream.len().saturating_sub(names.len());
-                    let suffix = if extra > 0 {
-                        format!(" (+{extra} weitere)")
-                    } else {
-                        String::new()
-                    };
+                    downstream.sort_unstable();
+                    let tk_dag = active_theme_tokens();
+                    ui.label(
+                        RichText::new("Abhaengigkeiten & Auswirkung (DAG)")
+                            .strong()
+                            .small(),
+                    );
+                    ui.label(
+                        RichText::new(format!("Eltern ({}): {:?}", parents.len(), parents))
+                            .small()
+                            .color(tk_dag.accent_warning),
+                    );
                     ui.label(
                         RichText::new(format!(
-                            "Auswirkung ({} betroffen): {}{suffix}",
-                            downstream.len(),
-                            names.join(", ")
+                            "Direkte Kinder ({}): {:?}",
+                            children.len(),
+                            children
                         ))
                         .small()
-                        .color(tk_dag.accent_primary),
+                        .color(tk_dag.accent_info),
                     );
-                }
+                    if downstream.is_empty() {
+                        ui.label(
+                            RichText::new("Auswirkung: Blatt-Feature (0 nachgelagerte Features)")
+                                .small()
+                                .color(tk_dag.accent_success),
+                        );
+                    } else {
+                        let names: Vec<String> = downstream
+                            .iter()
+                            .take(5)
+                            .map(|&dfid| {
+                                ctrl.doc
+                                    .feature(dfid)
+                                    .map(|f| format!("#{dfid} {}", f.name))
+                                    .unwrap_or_else(|| format!("#{dfid}"))
+                            })
+                            .collect();
+                        let extra = downstream.len().saturating_sub(names.len());
+                        let suffix = if extra > 0 {
+                            format!(" (+{extra} weitere)")
+                        } else {
+                            String::new()
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "Auswirkung ({} betroffen): {}{suffix}",
+                                downstream.len(),
+                                names.join(", ")
+                            ))
+                            .small()
+                            .color(tk_dag.accent_primary),
+                        );
+                    }
+                });
             });
 
         if mutated {
@@ -7980,5 +7988,350 @@ mod tests {
         let post_out = doc.rebuild(0.2);
         assert!(!post_out.has_errors(), "{:?}", post_out.diagnostics);
         let _ = std::fs::remove_file(&step_path);
+    }
+
+    #[test]
+    fn c19c7_bug1_feature_parameter_click_type_60_enter_and_invalid_shows_error() {
+        use egui::{Pos2, Rect, Vec2};
+
+        fn collect_texts_and_rects(out: &egui::FullOutput) -> Vec<(String, Rect)> {
+            fn walk(shape: &egui::Shape, acc: &mut Vec<(String, Rect)>) {
+                match shape {
+                    egui::Shape::Text(ts) => {
+                        let rect = Rect::from_min_size(ts.pos, ts.galley.size());
+                        acc.push((ts.galley.text().to_string(), rect));
+                    }
+                    egui::Shape::Vec(list) => {
+                        for s in list {
+                            walk(s, acc);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut acc = Vec::new();
+            for clipped in &out.shapes {
+                walk(&clipped.shape, &mut acc);
+            }
+            acc
+        }
+
+        fn base_input(time_s: f64) -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 900.0))),
+                time: Some(time_s),
+                ..Default::default()
+            }
+        }
+
+        let mut doc = PartDocument::sample_hainbuch_flange();
+        let boss_fid = doc
+            .features
+            .iter_mut()
+            .find_map(|f| match &mut f.kind {
+                FeatureKind::ExtrudeBoss { depth_mm, .. } => {
+                    *depth_mm = 55.0;
+                    Some(f.id)
+                }
+                _ => None,
+            })
+            .expect("ExtrudeBoss feature");
+        let orig_name = doc.feature(boss_fid).expect("boss").name.clone();
+
+        let mut ctrl = DocumentController::new(doc);
+        let mut pending: Option<PendingFeatureCmd> = None;
+        let selection = SelectionEngine::default();
+        let mut section = SectionViewManager::default();
+        let ctx = egui::Context::default();
+
+        // Layout frames
+        let mut out = Default::default();
+        for f in 0..2 {
+            out = ctx.run(base_input(f as f64 * 0.05), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = draw_property_manager_contents(
+                        ui,
+                        &mut ctrl,
+                        &mut pending,
+                        Some(boss_fid),
+                        &selection,
+                        &mut section,
+                    );
+                });
+            });
+        }
+        let texts = collect_texts_and_rects(&out);
+        let depth_rect = texts
+            .iter()
+            .find(|(t, _)| t.contains("55.00"))
+            .unwrap_or_else(|| panic!("Expected '55.00' depth widget in {texts:?}"))
+            .1;
+
+        // Click depth field to begin typing
+        let mut click_raw = base_input(0.20);
+        let cpos = depth_rect.center();
+        click_raw.events.push(egui::Event::PointerMoved(cpos));
+        click_raw.events.push(egui::Event::PointerButton {
+            pos: cpos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        click_raw.events.push(egui::Event::PointerButton {
+            pos: cpos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(click_raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = draw_property_manager_contents(
+                    ui,
+                    &mut ctrl,
+                    &mut pending,
+                    Some(boss_fid),
+                    &selection,
+                    &mut section,
+                );
+            });
+        });
+
+        // Type '6' then '0' across separate frames — must NOT trigger premature tx-dirty shift or jump to Name!
+        for (i, ch) in ["6", "0"].iter().enumerate() {
+            let mut type_raw = base_input(0.30 + i as f64 * 0.05);
+            type_raw.events.push(egui::Event::Text((*ch).to_string()));
+            let _ = ctx.run(type_raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = draw_property_manager_contents(
+                        ui,
+                        &mut ctrl,
+                        &mut pending,
+                        Some(boss_fid),
+                        &selection,
+                        &mut section,
+                    );
+                });
+            });
+            assert_eq!(
+                ctrl.doc.feature(boss_fid).expect("boss").name,
+                orig_name,
+                "Typing '{ch}' in Tiefe must NEVER jump focus into Name field!"
+            );
+            assert!(
+                !ctrl.has_modified_transaction(),
+                "Typing '{ch}' before Enter must NOT prematurely mark transaction dirty and shift widgets!"
+            );
+        }
+
+        // Press Enter -> commits 60.0 mm immediately!
+        let mut enter_raw = base_input(0.45);
+        enter_raw.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(enter_raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = draw_property_manager_contents(
+                    ui,
+                    &mut ctrl,
+                    &mut pending,
+                    Some(boss_fid),
+                    &selection,
+                    &mut section,
+                );
+            });
+        });
+        let committed_depth = match ctrl.doc.feature(boss_fid).expect("boss").kind {
+            FeatureKind::ExtrudeBoss { depth_mm, .. } => depth_mm,
+            _ => panic!("expected ExtrudeBoss"),
+        };
+        assert!(
+            (committed_depth - 60.0).abs() < 1e-6,
+            "Pressing Enter after typing '60' must commit 60.0 mm, got {committed_depth}"
+        );
+
+        // Now click depth field again, type invalid "abc", press Enter -> keeps 60.0 AND displays visible red error!
+        let out_after = ctx.run(base_input(0.55), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = draw_property_manager_contents(
+                    ui,
+                    &mut ctrl,
+                    &mut pending,
+                    Some(boss_fid),
+                    &selection,
+                    &mut section,
+                );
+            });
+        });
+        let texts_after = collect_texts_and_rects(&out_after);
+        let depth_rect2 = texts_after
+            .iter()
+            .find(|(t, _)| t.contains("60.00"))
+            .unwrap_or_else(|| panic!("Expected '60.00' depth widget in {texts_after:?}"))
+            .1;
+        let mut click2 = base_input(0.60);
+        let cpos2 = depth_rect2.center();
+        click2.events.push(egui::Event::PointerMoved(cpos2));
+        click2.events.push(egui::Event::PointerButton {
+            pos: cpos2,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        click2.events.push(egui::Event::PointerButton {
+            pos: cpos2,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(click2, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = draw_property_manager_contents(
+                    ui,
+                    &mut ctrl,
+                    &mut pending,
+                    Some(boss_fid),
+                    &selection,
+                    &mut section,
+                );
+            });
+        });
+        let mut bad_raw = base_input(0.65);
+        bad_raw.events.push(egui::Event::Text("abc".to_string()));
+        bad_raw.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let out_bad = ctx.run(bad_raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = draw_property_manager_contents(
+                    ui,
+                    &mut ctrl,
+                    &mut pending,
+                    Some(boss_fid),
+                    &selection,
+                    &mut section,
+                );
+            });
+        });
+        let bad_texts = collect_texts_and_rects(&out_bad);
+        assert!(
+            bad_texts.iter().any(|(t, _)| {
+                let l = t.to_lowercase();
+                l.contains("ungültig")
+                    || l.contains("ungueltig")
+                    || l.contains("fehler")
+                    || l.contains("konnte nicht gelesen")
+            }),
+            "Typing invalid 'abc' + Enter must display a clear validation error instead of silently discarding! Rendered: {bad_texts:?}"
+        );
+        let depth_after_abc = match ctrl.doc.feature(boss_fid).expect("boss").kind {
+            FeatureKind::ExtrudeBoss { depth_mm, .. } => depth_mm,
+            _ => panic!("expected ExtrudeBoss"),
+        };
+        assert!(
+            (depth_after_abc - 60.0).abs() < 1e-6,
+            "Invalid 'abc' must preserve prior committed depth 60.0 mm, got {depth_after_abc}"
+        );
+
+        // Press Escape to cancel invalid 'abc' cleanly back to '60.00', then test negative "-5"!
+        let mut esc_raw = base_input(0.70);
+        esc_raw.events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let out_esc = ctx.run(esc_raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = draw_property_manager_contents(
+                    ui,
+                    &mut ctrl,
+                    &mut pending,
+                    Some(boss_fid),
+                    &selection,
+                    &mut section,
+                );
+            });
+        });
+        let esc_texts = collect_texts_and_rects(&out_esc);
+
+        // Also test negative "-5" for positive depth -> must NOT silently clamp to 0.5, must keep 60.0 & show error!
+        let depth_rect3 = esc_texts
+            .iter()
+            .find(|(t, _)| t.contains("60.00"))
+            .expect("60.00 depth widget after Escape")
+            .1;
+        let mut click3 = base_input(0.75);
+        let cpos3 = depth_rect3.center();
+        click3.events.push(egui::Event::PointerMoved(cpos3));
+        click3.events.push(egui::Event::PointerButton {
+            pos: cpos3,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        click3.events.push(egui::Event::PointerButton {
+            pos: cpos3,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(click3, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = draw_property_manager_contents(
+                    ui,
+                    &mut ctrl,
+                    &mut pending,
+                    Some(boss_fid),
+                    &selection,
+                    &mut section,
+                );
+            });
+        });
+        let mut neg_raw = base_input(0.80);
+        neg_raw.events.push(egui::Event::Text("-5".to_string()));
+        neg_raw.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let out_neg = ctx.run(neg_raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = draw_property_manager_contents(
+                    ui,
+                    &mut ctrl,
+                    &mut pending,
+                    Some(boss_fid),
+                    &selection,
+                    &mut section,
+                );
+            });
+        });
+        let neg_texts = collect_texts_and_rects(&out_neg);
+        assert!(
+            neg_texts.iter().any(|(t, _)| {
+                let l = t.to_lowercase();
+                l.contains("ungültig") || l.contains("> 0") || l.contains("minimum")
+            }),
+            "Typing negative '-5' for positive depth must show explicit error! Got: {neg_texts:?}"
+        );
+        let depth_after_neg = match ctrl.doc.feature(boss_fid).expect("boss").kind {
+            FeatureKind::ExtrudeBoss { depth_mm, .. } => depth_mm,
+            _ => panic!("expected ExtrudeBoss"),
+        };
+        assert!(
+            (depth_after_neg - 60.0).abs() < 1e-6,
+            "Negative '-5' must NEVER silently clamp to 0.5 mm; expected 60.0 mm, got {depth_after_neg}"
+        );
     }
 }

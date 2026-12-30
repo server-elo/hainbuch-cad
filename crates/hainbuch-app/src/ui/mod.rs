@@ -21,6 +21,7 @@ pub use crate::startup::{
 pub use dialogs::{
     draw_async_file_load_overlay, draw_async_file_load_overlay_with_progress,
     draw_fallback_file_path_modal, draw_second_instance_warning_modal, draw_unsaved_changes_modal,
+    resolve_examples_dir, resolve_examples_dir_from, FallbackExportFormat,
     FallbackFileDialogChoice, FallbackFileDialogMode, FallbackFileDialogState,
     SecondInstanceChoice, UnsavedChangesChoice, UnsavedPromptChoice, UnsavedPromptReason,
 };

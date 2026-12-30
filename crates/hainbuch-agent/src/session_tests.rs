@@ -2336,11 +2336,49 @@ fn mcp_cad_openfoam_cfd_analyzes_exports_case_and_enforces_sandbox() {
 
 #[test]
 fn mcp_cad_optimize_part_auto_balances_and_supports_dry_run_and_undo() {
-    let mut sess = AgentSession::new_sample_flange();
+    let mut rotor_sess = AgentSession::new_empty("Balanceable_Rotor_Test");
+    rotor_sess.doc.material = MaterialKind::AlloySteel42CrMo4;
+    let mut sk = Sketch2D::new();
+    sk.add_circle(0.0, 0.0, 60.0, false);
+    let sk_id = rotor_sess.doc.push_feature(
+        "Skizze_Rotor",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk,
+        },
+    );
+    rotor_sess.doc.push_feature(
+        "Rotor_Zylinder",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk_id,
+            depth_mm: 80.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    rotor_sess.doc.push_feature(
+        "Asymmetrische_Bohrung",
+        FeatureKind::HoleWizard {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            x_mm: 40.0,
+            y_mm: 0.0,
+            diameter_mm: 14.0,
+            depth_mm: 35.0,
+            through_all: false,
+            counterbore_dia_mm: 0.0,
+            counterbore_depth_mm: 0.0,
+            thread_designation: None,
+            countersink_dia_mm: 0.0,
+            countersink_angle_deg: 90.0,
+            modeled_thread_3d: false,
+        },
+    );
+    rotor_sess.rebuild();
     assert!(AgentSession::is_known_tool("cad_optimize_part"));
 
-    // 1. Capture baseline snapshot of sample_hainbuch_flange (asymmetric keyway causes unbalance)
-    let snap = sess.call_tool(
+    // 1. Capture baseline snapshot of unbalanced test rotor (starts well above G2.5 at 6000 rpm)
+    let snap = rotor_sess.call_tool(
         "cad_optimize_part",
         &json!({
             "action": "snapshot",
@@ -2353,21 +2391,22 @@ fn mcp_cad_optimize_part_auto_balances_and_supports_dry_run_and_undo() {
     let initial_g = snap.payload["balancing_g_mm_s"].as_f64().unwrap_or(0.0);
     assert!(
         initial_g > 2.5,
-        "sample_hainbuch_flange should start unbalanced (> 2.5 mm/s) at 6000 rpm, got G={initial_g}"
+        "unbalanced test rotor should start unbalanced (> 2.5 mm/s) at 6000 rpm, got G={initial_g}"
     );
 
-    let feat_count_before = sess.doc.features.len();
-    assert!(!sess.history.can_undo());
+    let feat_count_before = rotor_sess.doc.features.len();
+    assert!(!rotor_sess.history.can_undo());
 
     // 2. dry_run: true evaluates balancing hole without mutating doc or undo history
-    let dry = sess.call_tool(
+    let dry = rotor_sess.call_tool(
         "cad_optimize_part",
         &json!({
             "action": "auto_balance",
             "dry_run": true,
             "rpm": 6000.0,
             "axis": "Y",
-            "target_grade": "G2_5"
+            "target_grade": "G2_5",
+            "max_hole_depth_mm": 45.0
         }),
     );
     assert!(
@@ -2375,6 +2414,9 @@ fn mcp_cad_optimize_part_auto_balances_and_supports_dry_run_and_undo() {
         "auto_balance dry_run failed: {}",
         dry.payload
     );
+    assert_eq!(dry.payload["ok"], true, "{}", dry.payload);
+    assert_eq!(dry.payload["target_achieved"], true, "{}", dry.payload);
+    assert_eq!(dry.payload["overall_verdict"], "PASS", "{}", dry.payload);
     assert_eq!(dry.payload["dry_run"], true);
     assert_eq!(dry.payload["committed"], false);
     assert_eq!(dry.payload["applied"], true);
@@ -2382,32 +2424,44 @@ fn mcp_cad_optimize_part_auto_balances_and_supports_dry_run_and_undo() {
         dry.payload["after"]["balancing_g_mm_s"]
             .as_f64()
             .unwrap_or(999.0)
-            < 2.5,
-        "dry_run preview must achieve G < 2.5 mm/s: {}",
+            <= 2.5,
+        "dry_run preview must achieve G_stat <= 2.5 mm/s: {}",
+        dry.payload
+    );
+    assert!(
+        dry.payload["after"]["dynamic_g_mm_s"]
+            .as_f64()
+            .unwrap_or(999.0)
+            <= 2.5,
+        "dry_run preview must achieve G_dyn <= 2.5 mm/s: {}",
         dry.payload
     );
     assert_eq!(
-        sess.doc.features.len(),
+        rotor_sess.doc.features.len(),
         feat_count_before,
         "dry_run must leave document feature tree untouched"
     );
     assert!(
-        !sess.history.can_undo(),
+        !rotor_sess.history.can_undo(),
         "dry_run must not push onto Undo history"
     );
 
-    // 3. Live auto_balance commits balancing hole and drops G below 2.5 mm/s
-    let live = sess.call_tool(
+    // 3. Live auto_balance commits balancing hole(s) and drops BOTH G_stat & G_dyn <= 2.5 mm/s
+    let live = rotor_sess.call_tool(
         "cad_optimize_part",
         &json!({
             "action": "auto_balance",
             "dry_run": false,
             "rpm": 6000.0,
             "axis": "Y",
-            "target_grade": "G2_5"
+            "target_grade": "G2_5",
+            "max_hole_depth_mm": 45.0
         }),
     );
     assert!(!live.is_error, "live auto_balance failed: {}", live.payload);
+    assert_eq!(live.payload["ok"], true, "{}", live.payload);
+    assert_eq!(live.payload["target_achieved"], true, "{}", live.payload);
+    assert_eq!(live.payload["overall_verdict"], "PASS", "{}", live.payload);
     assert_eq!(live.payload["dry_run"], false);
     assert_eq!(live.payload["committed"], true);
     assert_eq!(live.payload["applied"], true);
@@ -2416,27 +2470,27 @@ fn mcp_cad_optimize_part_auto_balances_and_supports_dry_run_and_undo() {
         .as_f64()
         .unwrap_or(999.0);
     assert!(
-        after_g < 2.5,
-        "live auto_balance must drop G below 2.5 mm/s, got {after_g} ({})",
+        after_g <= 2.5,
+        "live auto_balance must drop G_stat <= 2.5 mm/s, got {after_g} ({})",
         live.payload["summary_de"]
     );
     assert!(
-        (feat_count_before + 1..=feat_count_before + 2).contains(&sess.doc.features.len()),
+        (feat_count_before + 1..=feat_count_before + 2).contains(&rotor_sess.doc.features.len()),
         "auto_balance must add 1 (single-plane) or 2 (ISO 21940-11 2-plane) balance holes, got {} -> {}",
         feat_count_before,
-        sess.doc.features.len()
+        rotor_sess.doc.features.len()
     );
-    assert!(sess.history.can_undo());
+    assert!(rotor_sess.history.can_undo());
 
     // 4. Undo cleanly reverts the balancing hole
-    let undo = sess.call_tool("cad_undo_redo", &json!({ "action": "undo" }));
+    let undo = rotor_sess.call_tool("cad_undo_redo", &json!({ "action": "undo" }));
     assert!(!undo.is_error, "undo failed: {}", undo.payload);
     assert_eq!(
-        sess.doc.features.len(),
+        rotor_sess.doc.features.len(),
         feat_count_before,
         "undo must cleanly remove the balancing hole feature"
     );
-    let snap_after_undo = sess.call_tool(
+    let snap_after_undo = rotor_sess.call_tool(
         "cad_optimize_part",
         &json!({ "action": "snapshot", "rpm": 6000.0, "axis": "Y", "target_grade": "G2_5" }),
     );
@@ -2449,6 +2503,26 @@ fn mcp_cad_optimize_part_auto_balances_and_supports_dry_run_and_undo() {
             < 1e-3,
         "balance G after undo must match initial G"
     );
+
+    // 4b. Unbalanceable sample_hainbuch_flange (G_dyn > 100) MUST fail closed with ok=false, committed=false
+    let mut sess = AgentSession::new_sample_flange();
+    let flange_feats = sess.doc.features.len();
+    let unbal = sess.call_tool(
+        "cad_optimize_part",
+        &json!({
+            "action": "auto_balance",
+            "dry_run": false,
+            "rpm": 6000.0,
+            "axis": "Y",
+            "target_grade": "G2_5"
+        }),
+    );
+    assert!(!unbal.is_error, "{}", unbal.payload);
+    assert_eq!(unbal.payload["ok"], false, "{}", unbal.payload);
+    assert_eq!(unbal.payload["target_achieved"], false);
+    assert_eq!(unbal.payload["overall_verdict"], "FAIL");
+    assert_eq!(unbal.payload["committed"], false);
+    assert_eq!(sess.doc.features.len(), flange_feats);
 
     // 5. Verify apply_tolerances (read-only unconfirmed + confirmed bound apply), add_kss_channels, and tune_parameters actions
     let tol_unconfirmed = sess.call_tool(

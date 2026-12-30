@@ -680,14 +680,26 @@ fn draw_file_explorer_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskP
     ui.horizontal(|ui| {
         if ui
             .small_button("..")
-            .on_hover_text("Eine Ordnerebene nach oben")
+            .on_hover_text(t("Eine Ordnerebene nach oben", "Up one folder"))
             .clicked()
         {
             state.navigate_up();
         }
         if ui
-            .small_button("Aktual.")
-            .on_hover_text("Verzeichnis neu einlesen")
+            .small_button(t("Beispiele", "Examples"))
+            .on_hover_text(t(
+                "Hainbuch-Beispieldateien (examples/) unabhängig vom Arbeitsverzeichnis öffnen",
+                "Open Hainbuch example files (examples/) regardless of working directory",
+            ))
+            .clicked()
+        {
+            if let Some(ex_dir) = crate::ui::dialogs::resolve_examples_dir() {
+                state.navigate_to(ex_dir);
+            }
+        }
+        if ui
+            .small_button(t("Aktual.", "Refresh"))
+            .on_hover_text(t("Verzeichnis neu einlesen", "Reload folder"))
             .clicked()
         {
             state.refresh_dir();
@@ -1175,5 +1187,81 @@ mod tests {
                 assert_eq!(act, TaskPaneAction::None);
             });
         }
+    }
+
+    #[test]
+    fn c19c7_bug17_task_pane_examples_button_resolves_examples_dir_from_tmp_cwd() {
+        use egui::{Pos2, Rect};
+
+        fn collect_texts(out: &egui::FullOutput) -> Vec<(String, Rect)> {
+            fn walk(shape: &egui::Shape, acc: &mut Vec<(String, Rect)>) {
+                match shape {
+                    egui::Shape::Text(ts) => {
+                        let rect = Rect::from_min_size(ts.pos, ts.galley.size());
+                        acc.push((ts.galley.text().to_string(), rect));
+                    }
+                    egui::Shape::Vec(list) => {
+                        for s in list {
+                            walk(s, acc);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut acc = Vec::new();
+            for clipped in &out.shapes {
+                walk(&clipped.shape, &mut acc);
+            }
+            acc
+        }
+
+        let ctx = egui::Context::default();
+        let mut panels = PanelVisibility {
+            show_task_pane: true,
+            active_task_tab: TaskPaneTab::FileExplorer,
+            ..Default::default()
+        };
+        let mut state = TaskPaneState {
+            current_dir: std::env::temp_dir(),
+            ..Default::default()
+        };
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 700.0))),
+            ..Default::default()
+        };
+        let out = ctx.run(raw.clone(), |ctx| {
+            let _ = draw_task_pane(ctx, &mut panels, &mut state);
+        });
+        let texts = collect_texts(&out);
+        let btn_rect = texts
+            .iter()
+            .find(|(t, _)| t == "Beispiele")
+            .unwrap_or_else(|| {
+                panic!("TaskPane FileExplorer must expose a 'Beispiele' quick-jump button, got: {texts:?}")
+            })
+            .1;
+        let mut click = raw;
+        let pos = btn_rect.center();
+        click.events.push(egui::Event::PointerMoved(pos));
+        click.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        click.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(click, |ctx| {
+            let _ = draw_task_pane(ctx, &mut panels, &mut state);
+        });
+        assert!(
+            state.current_dir.join("spannflansch_dn110.hcad").is_file(),
+            "Clicking 'Beispiele' in TaskPane from /tmp must navigate to real examples/ dir, got: {:?}",
+            state.current_dir
+        );
     }
 }

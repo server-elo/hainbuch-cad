@@ -139,9 +139,11 @@ pub struct DrawingWorkspaceState {
 
 impl Default for DrawingWorkspaceState {
     fn default() -> Self {
+        let drawing_cfg = DrawingDocument::default();
+        let drw_date_iso = drawing_cfg.date_iso.clone();
         Self {
             source_mode: DrawingSourceMode::ActivePart,
-            drawing_cfg: DrawingDocument::default(),
+            drawing_cfg,
             drawing_out: None,
             auto_update_3d: true,
             last_mesh_revision: 0,
@@ -166,7 +168,7 @@ impl Default for DrawingWorkspaceState {
             new_weld_all_around: false,
             new_weld_field: false,
             drw_approver: String::new(),
-            drw_date_iso: "2026-12-15".into(),
+            drw_date_iso,
             drw_note: "Erstfreigabe".into(),
             drw_checklist: DrawingApprovalChecklist::default(),
             last_freshness: None,
@@ -269,7 +271,7 @@ pub fn compute_sheet_fit_size(
 ) -> (f32, Vec2) {
     let sw = (sheet_w_mm as f32).max(10.0);
     let sh = (sheet_h_mm as f32).max(10.0);
-    let margin = 16.0_f32;
+    let margin = 8.0_f32;
     let usable_w = (avail.x - margin).max(32.0);
     let usable_h = (avail.y - margin).max(32.0);
     let base_scale = (usable_w / sw).min(usable_h / sh).clamp(0.05, 50.0);
@@ -281,6 +283,54 @@ pub fn compute_sheet_fit_size(
     let px_per_mm = base_scale * zoom;
     let size = Vec2::new((sw * px_per_mm).max(24.0), (sh * px_per_mm).max(24.0));
     (px_per_mm, size)
+}
+
+/// Truncates `text` cleanly with `"..."` so its painted galley fits strictly within `max_width_px`.
+fn fit_sheet_text_px(
+    painter: &egui::Painter,
+    text: &str,
+    font: &FontId,
+    color: Color32,
+    max_width_px: f32,
+) -> String {
+    let limit = max_width_px.max(12.0);
+    if painter
+        .layout_no_wrap(text.to_string(), font.clone(), color)
+        .size()
+        .x
+        <= limit
+    {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= 4 {
+        return text.to_string();
+    }
+    let mut lo = 1usize;
+    let mut hi = chars.len();
+    let mut best = String::new();
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        let mut cand: String = chars.iter().take(mid).collect();
+        cand.push_str("...");
+        let w = painter
+            .layout_no_wrap(cand.clone(), font.clone(), color)
+            .size()
+            .x;
+        if w <= limit {
+            best = cand;
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if best.is_empty() {
+        chars.into_iter().take(1).collect()
+    } else {
+        best
+    }
 }
 
 /// Synchronously regenerates `state.drawing_out` against the authoritative live `PartDocument`,
@@ -2625,6 +2675,27 @@ pub fn ui_drawing(
                                         }
 
                                         // Render Physical White ISO Paper Sheet + ISO Border (ALWAYS white paper + dark technical ink!)
+                                        let layout_bounds =
+                                            hainbuch_core::drawing::compute_drawing_layout_bounds(
+                                                drw,
+                                            );
+                                        let px_per_mm = ((rect.width() / sw as f32)
+                                            .min(rect.height() / sh as f32))
+                                        .max(0.5);
+                                        let sheet_font =
+                                            |mm_h: f32, min_px: f32, max_px: f32| -> FontId {
+                                                FontId::proportional(
+                                                    (mm_h * px_per_mm).clamp(min_px, max_px),
+                                                )
+                                            };
+                                        let sheet_rect_to_px =
+                                            |sr: hainbuch_core::drawing::SheetRect| -> Rect {
+                                                Rect::from_min_max(
+                                                    mm_to_px(sr.x_min, sr.y_min),
+                                                    mm_to_px(sr.x_max, sr.y_max),
+                                                )
+                                            };
+
                                         painter.rect_filled(rect, 2.0_f32, Color32::WHITE);
                                         painter.rect_stroke(
                                             rect,
@@ -2632,10 +2703,7 @@ pub fn ui_drawing(
                                             Stroke::new(1.4_f32, Color32::from_rgb(30, 35, 45)),
                                             egui::StrokeKind::Inside,
                                         );
-                                        let inner = Rect::from_min_max(
-                                            mm_to_px(18.0, 8.0),
-                                            mm_to_px(sw - 8.0, sh - 8.0),
-                                        );
+                                        let inner = sheet_rect_to_px(layout_bounds.border);
                                         painter.rect_stroke(
                                             inner,
                                             0.0_f32,
@@ -2800,15 +2868,20 @@ pub fn ui_drawing(
                                                 );
                                             }
 
-                                            let lbl_pos =
-                                                mm_to_px(v.center_mm[0], v.center_mm[1] + 28.0);
+                                            // Place view title ABOVE the view (matching ISO SVG/PDF layout in `view_occupied_rect`)
+                                            // so labels NEVER collide with the bottom GD&T table or Title Block!
+                                            let view_h_mm =
+                                                (v.hlr.max_y - v.hlr.min_y).max(0.0) * v.scale;
+                                            let lbl_y_mm = (v.center_mm[1] - view_h_mm * 0.5 - 3.5)
+                                                .max(layout_bounds.border.y_min + 3.0);
+                                            let lbl_pos = mm_to_px(v.center_mm[0], lbl_y_mm);
                                             let clean_v_lbl =
                                                 v.label.replace(['\u{2013}', '\u{2014}'], "-");
                                             painter.text(
                                                 lbl_pos,
                                                 egui::Align2::CENTER_CENTER,
                                                 &clean_v_lbl,
-                                                FontId::proportional(10.0),
+                                                sheet_font(3.0, 7.5, 10.0),
                                                 Color32::from_rgb(60, 68, 80),
                                             );
                                         }
@@ -2861,12 +2934,43 @@ pub fn ui_drawing(
                                             );
                                         }
 
-                                        // Render reference auto-dimensions neatly below their target views
-                                        for (di, ad) in drw.dimensions.iter().enumerate() {
+                                        // Render reference auto-dimensions strictly inside each view's safe non-overlapping zone
+                                        // (NEVER colliding with GD&T table, BOM table, or Title Block!)
+                                        let mut per_view_dim_idx: std::collections::BTreeMap<
+                                            &str,
+                                            usize,
+                                        > = std::collections::BTreeMap::new();
+                                        let dim_font = sheet_font(2.6, 7.0, 8.8);
+                                        for ad in &drw.dimensions {
                                             if let Some(v) =
                                                 drw.views.iter().find(|v| v.name == ad.view_name)
                                             {
-                                                let y_off = 34.0 + (di % 3) as f64 * 4.8;
+                                                let row_i = {
+                                                    let e = per_view_dim_idx
+                                                        .entry(v.name.as_str())
+                                                        .or_insert(0);
+                                                    let cur = *e;
+                                                    *e += 1;
+                                                    cur
+                                                };
+                                                let view_w_mm =
+                                                    (v.hlr.max_x - v.hlr.min_x).max(0.0) * v.scale;
+                                                let view_h_mm =
+                                                    (v.hlr.max_y - v.hlr.min_y).max(0.0) * v.scale;
+                                                let safe_bottom_mm =
+                                                    if v.center_mm[0] < layout_bounds.title_block.x_min {
+                                                        layout_bounds
+                                                            .gdt_table
+                                                            .map(|g| g.y_min - 3.0)
+                                                            .unwrap_or(layout_bounds.border.y_max - 3.5)
+                                                    } else {
+                                                        layout_bounds
+                                                            .bom_table
+                                                            .map(|b| b.y_min - 3.0)
+                                                            .unwrap_or(
+                                                                layout_bounds.title_block.y_min - 3.0,
+                                                            )
+                                                    };
                                                 let ref_txt = if ad.is_reference {
                                                     format!(
                                                         "{} = {:.1} mm (REF)",
@@ -2875,16 +2979,36 @@ pub fn ui_drawing(
                                                 } else {
                                                     format!("{} = {:.1} mm", ad.label, ad.value_mm)
                                                 };
-                                                painter.text(
-                                                    mm_to_px(
-                                                        v.center_mm[0],
-                                                        v.center_mm[1] + y_off,
-                                                    ),
-                                                    egui::Align2::CENTER_CENTER,
-                                                    ref_txt,
-                                                    FontId::proportional(8.8),
-                                                    CAD_MUTED,
-                                                );
+                                                let y_cand = v.center_mm[1]
+                                                    + view_h_mm * 0.5
+                                                    + 4.0
+                                                    + (row_i as f64) * 4.2;
+                                                if y_cand <= safe_bottom_mm {
+                                                    painter.text(
+                                                        mm_to_px(v.center_mm[0], y_cand),
+                                                        egui::Align2::CENTER_CENTER,
+                                                        ref_txt,
+                                                        dim_font.clone(),
+                                                        CAD_MUTED,
+                                                    );
+                                                } else {
+                                                    // Place neatly beside the view's right edge so bottom GD&T/Title Block stays 100% clear
+                                                    let rx = (v.center_mm[0]
+                                                        + view_w_mm * 0.5
+                                                        + 3.0)
+                                                        .min(layout_bounds.border.x_max - 26.0);
+                                                    let ry = (v.center_mm[1]
+                                                        - view_h_mm * 0.25
+                                                        + (row_i as f64) * 4.2)
+                                                        .min(safe_bottom_mm);
+                                                    painter.text(
+                                                        mm_to_px(rx, ry),
+                                                        egui::Align2::LEFT_CENTER,
+                                                        ref_txt,
+                                                        dim_font.clone(),
+                                                        CAD_MUTED,
+                                                    );
+                                                }
                                             }
                                         }
 
@@ -3090,74 +3214,144 @@ pub fn ui_drawing(
                                             );
                                         }
 
-                                        // Render GD&T ISO Feature-Control Frames
-                                        if !state.drawing_cfg.gdt_callouts.is_empty() {
-                                            let start_x = 22.0_f64;
-                                            let base_y = sh - 14.0;
-                                            for (gi, gdt) in
-                                                state.drawing_cfg.gdt_callouts.iter().enumerate()
-                                            {
-                                                let row_y = base_y - (gi as f64) * 9.0;
-                                                let box_h = 7.0_f64;
-                                                let c1 = Rect::from_min_max(
-                                                    mm_to_px(start_x, row_y - box_h),
-                                                    mm_to_px(start_x + 16.0, row_y),
-                                                );
-                                                let c2 = Rect::from_min_max(
-                                                    mm_to_px(start_x + 16.0, row_y - box_h),
-                                                    mm_to_px(start_x + 36.0, row_y),
-                                                );
-                                                let c3 = Rect::from_min_max(
-                                                    mm_to_px(start_x + 36.0, row_y - box_h),
-                                                    mm_to_px(start_x + 48.0, row_y),
-                                                );
+                                        // Render GD&T ISO Feature-Control Table strictly inside `layout_bounds.gdt_table`
+                                        // (guaranteed >= 3 mm left of Title Block and strictly below views -> ZERO overlap!)
+                                        if let Some(gdt_sr) = layout_bounds.gdt_table {
+                                            if !state.drawing_cfg.gdt_callouts.is_empty() {
+                                                let gdt_rect = sheet_rect_to_px(gdt_sr);
+                                                let gdt_painter = painter.with_clip_rect(gdt_rect);
                                                 let stroke = Stroke::new(1.0_f32, CAD_NAVY);
-                                                for r in [c1, c2, c3] {
-                                                    painter.rect_filled(r, 0.0_f32, Color32::WHITE);
-                                                    painter.rect_stroke(
-                                                        r,
-                                                        0.0_f32,
-                                                        stroke,
-                                                        egui::StrokeKind::Inside,
+                                                gdt_painter.rect_filled(
+                                                    gdt_rect,
+                                                    0.0_f32,
+                                                    Color32::WHITE,
+                                                );
+                                                gdt_painter.rect_stroke(
+                                                    gdt_rect,
+                                                    0.0_f32,
+                                                    stroke,
+                                                    egui::StrokeKind::Inside,
+                                                );
+
+                                                let n_rows = state.drawing_cfg.gdt_callouts.len();
+                                                let hdr_h_mm = 4.4_f64.min(gdt_sr.height() * 0.35);
+                                                let hdr_y_px =
+                                                    mm_to_px(gdt_sr.x_min, gdt_sr.y_min + hdr_h_mm)
+                                                        .y;
+                                                gdt_painter.line_segment(
+                                                    [
+                                                        Pos2::new(gdt_rect.left(), hdr_y_px),
+                                                        Pos2::new(gdt_rect.right(), hdr_y_px),
+                                                    ],
+                                                    stroke,
+                                                );
+                                                let hdr_font = sheet_font(2.5, 6.8, 8.5);
+                                                let hdr_txt = fit_sheet_text_px(
+                                                    &gdt_painter,
+                                                    "GD&T (ISO GPS) | TOL | BEZUG | HINWEIS",
+                                                    &hdr_font,
+                                                    HAINBUCH_RED,
+                                                    gdt_rect.width() - 6.0,
+                                                );
+                                                gdt_painter.text(
+                                                    Pos2::new(
+                                                        gdt_rect.left() + 3.0,
+                                                        0.5 * (gdt_rect.top() + hdr_y_px),
+                                                    ),
+                                                    egui::Align2::LEFT_CENTER,
+                                                    hdr_txt,
+                                                    hdr_font,
+                                                    HAINBUCH_RED,
+                                                );
+
+                                                let body_h_px =
+                                                    (gdt_rect.bottom() - hdr_y_px).max(1.0);
+                                                let row_h_px = body_h_px / (n_rows as f32).max(1.0);
+                                                let col_sym_x =
+                                                    gdt_rect.left() + gdt_rect.width() * 0.19;
+                                                let col_tol_x =
+                                                    gdt_rect.left() + gdt_rect.width() * 0.40;
+                                                let col_dat_x =
+                                                    gdt_rect.left() + gdt_rect.width() * 0.52;
+                                                for cx in [col_sym_x, col_tol_x, col_dat_x] {
+                                                    gdt_painter.line_segment(
+                                                        [
+                                                            Pos2::new(cx, hdr_y_px),
+                                                            Pos2::new(cx, gdt_rect.bottom()),
+                                                        ],
+                                                        Stroke::new(0.75_f32, CAD_NAVY),
                                                     );
                                                 }
-                                                painter.text(
-                                                    c1.center(),
-                                                    egui::Align2::CENTER_CENTER,
-                                                    gdt.symbol.ascii_code(),
-                                                    FontId::proportional(8.5),
-                                                    CAD_NAVY,
-                                                );
-                                                painter.text(
-                                                    c2.center(),
-                                                    egui::Align2::CENTER_CENTER,
-                                                    format!("{:.3}", gdt.tolerance_mm),
-                                                    FontId::proportional(8.5),
-                                                    CAD_NAVY,
-                                                );
-                                                let d_txt = if gdt.datum.trim().is_empty() {
-                                                    "-"
-                                                } else {
-                                                    gdt.datum.trim()
-                                                };
-                                                painter.text(
-                                                    c3.center(),
-                                                    egui::Align2::CENTER_CENTER,
-                                                    d_txt,
-                                                    FontId::proportional(8.5),
-                                                    CAD_NAVY,
-                                                );
-                                                if !gdt.note.trim().is_empty() {
-                                                    painter.text(
-                                                        mm_to_px(
-                                                            start_x + 51.0,
-                                                            row_y - box_h * 0.5,
+                                                let cell_font = sheet_font(2.5, 6.8, 8.5);
+                                                for (gi, gdt) in
+                                                    state.drawing_cfg.gdt_callouts.iter().enumerate()
+                                                {
+                                                    let ry0 = hdr_y_px + (gi as f32) * row_h_px;
+                                                    let ry1 = ry0 + row_h_px;
+                                                    let cy = 0.5 * (ry0 + ry1);
+                                                    if gi > 0 {
+                                                        gdt_painter.line_segment(
+                                                            [
+                                                                Pos2::new(gdt_rect.left(), ry0),
+                                                                Pos2::new(gdt_rect.right(), ry0),
+                                                            ],
+                                                            Stroke::new(0.65_f32, CAD_NAVY),
+                                                        );
+                                                    }
+                                                    gdt_painter.text(
+                                                        Pos2::new(
+                                                            0.5 * (gdt_rect.left() + col_sym_x),
+                                                            cy,
                                                         ),
-                                                        egui::Align2::LEFT_CENTER,
-                                                        gdt.note.trim(),
-                                                        FontId::proportional(8.5),
-                                                        CAD_MUTED,
+                                                        egui::Align2::CENTER_CENTER,
+                                                        gdt.symbol.ascii_code(),
+                                                        cell_font.clone(),
+                                                        CAD_NAVY,
                                                     );
+                                                    gdt_painter.text(
+                                                        Pos2::new(
+                                                            0.5 * (col_sym_x + col_tol_x),
+                                                            cy,
+                                                        ),
+                                                        egui::Align2::CENTER_CENTER,
+                                                        format!("{:.3}", gdt.tolerance_mm),
+                                                        cell_font.clone(),
+                                                        CAD_NAVY,
+                                                    );
+                                                    let d_txt = if gdt.datum.trim().is_empty() {
+                                                        "-"
+                                                    } else {
+                                                        gdt.datum.trim()
+                                                    };
+                                                    gdt_painter.text(
+                                                        Pos2::new(
+                                                            0.5 * (col_tol_x + col_dat_x),
+                                                            cy,
+                                                        ),
+                                                        egui::Align2::CENTER_CENTER,
+                                                        d_txt,
+                                                        cell_font.clone(),
+                                                        CAD_NAVY,
+                                                    );
+                                                    if !gdt.note.trim().is_empty() {
+                                                        let note_w =
+                                                            (gdt_rect.right() - col_dat_x - 5.0)
+                                                                .max(12.0);
+                                                        let note_fit = fit_sheet_text_px(
+                                                            &gdt_painter,
+                                                            gdt.note.trim(),
+                                                            &cell_font,
+                                                            CAD_MUTED,
+                                                            note_w,
+                                                        );
+                                                        gdt_painter.text(
+                                                            Pos2::new(col_dat_x + 3.0, cy),
+                                                            egui::Align2::LEFT_CENTER,
+                                                            note_fit,
+                                                            cell_font.clone(),
+                                                            CAD_MUTED,
+                                                        );
+                                                    }
                                                 }
                                             }
                                         }
@@ -3206,48 +3400,90 @@ pub fn ui_drawing(
                                                 }
                                             }
 
-                                            let bom_row_h = 6.0_f64;
-                                            let table_h = (bom_count as f64 + 1.0) * bom_row_h;
-                                            let table_top = (sh - 38.0 - table_h).max(12.0);
-                                            let table_rect = Rect::from_min_max(
-                                                mm_to_px(sw - 130.0, table_top),
-                                                mm_to_px(sw - 8.0, sh - 38.0),
+                                            let table_rect = layout_bounds
+                                                .bom_table
+                                                .map(sheet_rect_to_px)
+                                                .unwrap_or_else(|| {
+                                                    let bom_row_h = 6.0_f64;
+                                                    let table_h =
+                                                        (bom_count as f64 + 1.0) * bom_row_h;
+                                                    let table_top =
+                                                        (layout_bounds.title_block.y_min - table_h - 1.5)
+                                                            .max(layout_bounds.border.y_min + 12.0);
+                                                    Rect::from_min_max(
+                                                        mm_to_px(
+                                                            layout_bounds.title_block.x_min,
+                                                            table_top,
+                                                        ),
+                                                        mm_to_px(
+                                                            layout_bounds.title_block.x_max,
+                                                            layout_bounds.title_block.y_min - 1.5,
+                                                        ),
+                                                    )
+                                                });
+                                            let bom_painter = painter.with_clip_rect(table_rect);
+                                            bom_painter.rect_filled(
+                                                table_rect,
+                                                0.0_f32,
+                                                Color32::WHITE,
                                             );
-                                            painter.rect_filled(table_rect, 0.0_f32, Color32::WHITE);
-                                            painter.rect_stroke(
+                                            bom_painter.rect_stroke(
                                                 table_rect,
                                                 0.0_f32,
                                                 Stroke::new(1.0_f32, CAD_NAVY),
                                                 egui::StrokeKind::Inside,
                                             );
-                                            painter.text(
-                                                mm_to_px(sw - 128.0, table_top + 3.0),
-                                                egui::Align2::LEFT_CENTER,
+                                            let bom_row_px = table_rect.height()
+                                                / (bom_count as f32 + 1.0).max(1.0);
+                                            let bom_hdr_font = sheet_font(2.3, 6.5, 7.8);
+                                            let bom_hdr = fit_sheet_text_px(
+                                                &bom_painter,
                                                 "POS | STUECKLISTE (BOM) | MENGE | WERKSTOFF | MASSE",
-                                                FontId::proportional(7.8),
+                                                &bom_hdr_font,
+                                                HAINBUCH_RED,
+                                                table_rect.width() - 8.0,
+                                            );
+                                            bom_painter.text(
+                                                Pos2::new(
+                                                    table_rect.left() + 4.0,
+                                                    table_rect.top() + bom_row_px * 0.5,
+                                                ),
+                                                egui::Align2::LEFT_CENTER,
+                                                bom_hdr,
+                                                bom_hdr_font,
                                                 HAINBUCH_RED,
                                             );
+                                            let bom_cell_font = sheet_font(2.2, 6.5, 7.5);
                                             for (bi, item) in
                                                 drw.config.bom_items.iter().enumerate()
                                             {
-                                                let ry = table_top + (bi as f64 + 1.5) * bom_row_h;
+                                                let ry = table_rect.top()
+                                                    + (bi as f32 + 1.5) * bom_row_px;
                                                 let row_col = if item.is_mass_verified() {
                                                     CAD_NAVY
                                                 } else {
                                                     HAINBUCH_RED
                                                 };
-                                                painter.text(
-                                                    mm_to_px(sw - 128.0, ry),
+                                                let raw_row = format!(
+                                                    "{:>2} | {} | {}x | {} | {}",
+                                                    item.item_no,
+                                                    item.name,
+                                                    item.quantity,
+                                                    item.material,
+                                                    item.total_mass_display(),
+                                                );
+                                                let fit_row = fit_sheet_text_px(
+                                                    &bom_painter,
+                                                    &raw_row,
+                                                    &bom_cell_font,
+                                                    row_col,
+                                                    table_rect.width() - 8.0,
+                                                );
+                                                bom_painter.text(
+                                                    Pos2::new(table_rect.left() + 4.0, ry),
                                                     egui::Align2::LEFT_CENTER,
-                                                    format!(
-                                                        "{:>2}  | {} | {}x | {} | {}",
-                                                        item.item_no,
-                                                        item.name,
-                                                        item.quantity,
-                                                        item.material,
-                                                        item.total_mass_display(),
-                                                    ),
-                                                    FontId::proportional(7.5),
+                                                    fit_row,
+                                                    bom_cell_font.clone(),
                                                     row_col,
                                                 );
                                             }
@@ -3305,33 +3541,82 @@ pub fn ui_drawing(
                                             );
                                         }
 
-                                        // Title block
-                                        let tb = Rect::from_min_max(
-                                            mm_to_px(sw - 130.0, sh - 36.0),
-                                            mm_to_px(sw - 8.0, sh - 8.0),
-                                        );
-                                        painter.rect_filled(tb, 0.0_f32, Color32::WHITE);
-                                        painter.rect_stroke(
+                                        // Title block strictly inside `layout_bounds.title_block` (3-row ISO grid,
+                                        // fitted & clipped so text NEVER overflows right or bottom sheet edges!)
+                                        let tb = sheet_rect_to_px(layout_bounds.title_block);
+                                        let tb_painter = painter.with_clip_rect(tb);
+                                        let tb_border =
+                                            Stroke::new(1.2_f32, Color32::from_rgb(20, 24, 32));
+                                        let tb_div =
+                                            Stroke::new(0.75_f32, Color32::from_rgb(75, 85, 102));
+                                        tb_painter.rect_filled(tb, 0.0_f32, Color32::WHITE);
+                                        tb_painter.rect_stroke(
                                             tb,
                                             0.0_f32,
-                                            Stroke::new(1.2_f32, Color32::from_rgb(20, 24, 32)),
+                                            tb_border,
                                             egui::StrokeKind::Inside,
                                         );
-                                        painter.text(
-                                            tb.min + Vec2::new(6.0, 6.0),
-                                            egui::Align2::LEFT_TOP,
-                                            format!(
-                                                "HAINBUCH | {} | {} | Rev. {} | M {} | {} | {}",
-                                                drw.config.title,
+                                        let row1_y = tb.top() + tb.height() * 0.34;
+                                        let row2_y = tb.top() + tb.height() * 0.67;
+                                        tb_painter.line_segment(
+                                            [
+                                                Pos2::new(tb.left(), row1_y),
+                                                Pos2::new(tb.right(), row1_y),
+                                            ],
+                                            tb_div,
+                                        );
+                                        tb_painter.line_segment(
+                                            [
+                                                Pos2::new(tb.left(), row2_y),
+                                                Pos2::new(tb.right(), row2_y),
+                                            ],
+                                            tb_div,
+                                        );
+
+                                        let tb_max_w = (tb.width() - 10.0).max(20.0);
+                                        let tb_font_title = sheet_font(2.9, 7.5, 9.8);
+                                        let tb_font_meta = sheet_font(2.5, 7.0, 8.8);
+                                        let line1 = fit_sheet_text_px(
+                                            &tb_painter,
+                                            &format!("HAINBUCH | {}", drw.config.title),
+                                            &tb_font_title,
+                                            HAINBUCH_RED,
+                                            tb_max_w,
+                                        );
+                                        tb_painter.text(
+                                            Pos2::new(
+                                                tb.left() + 5.0,
+                                                0.5 * (tb.top() + row1_y),
+                                            ),
+                                            egui::Align2::LEFT_CENTER,
+                                            line1,
+                                            tb_font_title,
+                                            HAINBUCH_RED,
+                                        );
+
+                                        let line2 = fit_sheet_text_px(
+                                            &tb_painter,
+                                            &format!(
+                                                "{} | Rev. {} | M {} | {} | {} | {}",
                                                 drw.config.part_number,
                                                 drw.config.revision,
                                                 drw.scale_label,
                                                 drw.config.general_tolerance,
-                                                drw.config.surface_finish
+                                                drw.config.surface_finish,
+                                                drw.config.date_iso,
                                             ),
-                                            FontId::proportional(10.0),
-                                            HAINBUCH_RED,
+                                            &tb_font_meta,
+                                            CAD_NAVY,
+                                            tb_max_w,
                                         );
+                                        tb_painter.text(
+                                            Pos2::new(tb.left() + 5.0, 0.5 * (row1_y + row2_y)),
+                                            egui::Align2::LEFT_CENTER,
+                                            line2,
+                                            tb_font_meta.clone(),
+                                            CAD_NAVY,
+                                        );
+
                                         let (tb_mat_txt, tb_mass_txt, tb_mass_col) =
                                             if sheet_is_stale
                                                 && !live_identity.is_material_verified()
@@ -3355,13 +3640,23 @@ pub fn ui_drawing(
                                                     },
                                                 )
                                             };
-                                        painter.text(
-                                            tb.min + Vec2::new(6.0, 20.0),
-                                            egui::Align2::LEFT_TOP,
-                                            format!(
+                                        let line3 = fit_sheet_text_px(
+                                            &tb_painter,
+                                            &format!(
                                                 "Werkstoff: {tb_mat_txt} | Masse: {tb_mass_txt}"
                                             ),
-                                            FontId::proportional(9.0),
+                                            &tb_font_meta,
+                                            tb_mass_col,
+                                            tb_max_w,
+                                        );
+                                        tb_painter.text(
+                                            Pos2::new(
+                                                tb.left() + 5.0,
+                                                0.5 * (row2_y + tb.bottom()),
+                                            ),
+                                            egui::Align2::LEFT_CENTER,
+                                            line3,
+                                            tb_font_meta,
                                             tb_mass_col,
                                         );
                                     };
@@ -4126,6 +4421,185 @@ mod tests {
                 state.sheet_zoom = 1.0;
                 let (scale_p, sz_p) = compute_sheet_fit_size(vp.size(), 210.0, 297.0, 1.0);
                 assert!(scale_p > 0.1 && sz_p.x <= vp.width() && sz_p.y <= vp.height());
+            }
+        }
+    }
+
+    #[test]
+    fn c19c7_bug15_drawing_today_date_layout_gdt_no_overlap_and_title_block_unclipped() {
+        fn collect_texts_and_rects(out: &egui::FullOutput) -> Vec<(String, Rect)> {
+            fn walk(shape: &egui::Shape, acc: &mut Vec<(String, Rect)>) {
+                match shape {
+                    egui::Shape::Text(ts) => {
+                        let rect = ts.galley.rect.translate(ts.pos.to_vec2());
+                        acc.push((ts.galley.text().to_string(), rect));
+                    }
+                    egui::Shape::Vec(list) => {
+                        for s in list {
+                            walk(s, acc);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut acc = Vec::new();
+            for clipped in &out.shapes {
+                walk(&clipped.shape, &mut acc);
+            }
+            acc
+        }
+
+        let mut state = DrawingWorkspaceState::default();
+        assert_ne!(
+            state.drw_date_iso, "2026-12-15",
+            "drw_date_iso must NEVER be hardcoded '2026-12-15', must use today's current date!"
+        );
+        assert_eq!(
+            state.drw_date_iso.len(),
+            10,
+            "drw_date_iso must be YYYY-MM-DD, got {}",
+            state.drw_date_iso
+        );
+
+        let flange_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/spannflansch_dn110.hcad");
+        let doc = if flange_path.is_file() {
+            let raw = std::fs::read_to_string(&flange_path).expect("read dn110");
+            serde_json::from_str::<PartDocument>(&raw).expect("parse dn110")
+        } else {
+            PartDocument::sample_hainbuch_flange()
+        };
+        let out_part = doc.rebuild(0.35);
+        assert!(out_part.solid.is_some());
+
+        // Add 3 GD&T callouts to verify zero overlap with views or title block
+        state.drawing_cfg.gdt_callouts = vec![
+            GdtCallout {
+                symbol: GdtSymbol::Flatness,
+                tolerance_mm: 0.010,
+                datum: String::new(),
+                note: "Planflaeche A".into(),
+                ..Default::default()
+            },
+            GdtCallout {
+                symbol: GdtSymbol::Perpendicularity,
+                tolerance_mm: 0.020,
+                datum: "A".into(),
+                note: "Spannnabe".into(),
+                ..Default::default()
+            },
+            GdtCallout {
+                symbol: GdtSymbol::Runout,
+                tolerance_mm: 0.015,
+                datum: "A".into(),
+                note: "Aussendurchmesser".into(),
+                ..Default::default()
+            },
+        ];
+
+        let ctx = egui::Context::default();
+        let mut toast = String::new();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0))),
+            ..Default::default()
+        };
+        let mut frame_out = Default::default();
+        for _ in 0..2 {
+            frame_out = ctx.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = ui_drawing(
+                        &mut state,
+                        ui,
+                        &doc,
+                        out_part.solid.as_ref(),
+                        false,
+                        &out_part.mesh,
+                        1,
+                        &out_part.mass_props,
+                        out_part.mass_grams,
+                        None,
+                        None,
+                        None,
+                        false,
+                        None,
+                        &mut toast,
+                    );
+                });
+            });
+        }
+
+        let sheet = state.last_rendered_sheet_rect.expect("sheet rect");
+        let texts = collect_texts_and_rects(&frame_out);
+        let sheet_texts: Vec<&(String, Rect)> = texts
+            .iter()
+            .filter(|(_, r)| {
+                r.left() >= sheet.left() - 2.0
+                    && r.left() <= sheet.right()
+                    && r.top() >= sheet.top() - 2.0
+                    && r.top() <= sheet.bottom()
+            })
+            .collect();
+
+        // 1. Title block texts (containing HAINBUCH or Werkstoff) must exist on sheet AND NOT clip past right/bottom edge!
+        let mut saw_tb_header = false;
+        let mut saw_tb_material = false;
+        for (txt, rect) in &sheet_texts {
+            if txt.contains("HAINBUCH") {
+                saw_tb_header = true;
+                assert!(
+                    rect.right() <= sheet.right() - 2.0 && rect.bottom() <= sheet.bottom() - 2.0,
+                    "Title block text '{txt}' clipped past right/bottom sheet edge: rect={rect:?}, sheet={sheet:?}"
+                );
+            }
+            if txt.contains("Werkstoff:") {
+                saw_tb_material = true;
+                assert!(
+                    rect.right() <= sheet.right() - 2.0 && rect.bottom() <= sheet.bottom() - 2.0,
+                    "Title block text '{txt}' clipped past right/bottom sheet edge: rect={rect:?}, sheet={sheet:?}"
+                );
+            }
+        }
+        assert!(
+            saw_tb_header && saw_tb_material,
+            "Expected both HAINBUCH header and Werkstoff line in title block on sheet, got: {sheet_texts:?}"
+        );
+
+        // 2. GD&T callout texts must NOT overlap view labels/auto-dimensions or title block!
+        let gdt_texts: Vec<&(String, Rect)> = sheet_texts
+            .iter()
+            .copied()
+            .filter(|(t, _)| {
+                matches!(
+                    t.as_str(),
+                    "FLAT" | "PERP" | "RUNOUT" | "Planflaeche A" | "Spannnabe"
+                )
+            })
+            .collect();
+        assert!(
+            !gdt_texts.is_empty(),
+            "Expected GD&T frames painted on sheet"
+        );
+        let view_ref_texts: Vec<&(String, Rect)> = sheet_texts
+            .iter()
+            .copied()
+            .filter(|(t, _)| {
+                t.contains("DRAUFSICHT")
+                    || t.contains("VORDERANSICHT")
+                    || t.contains("SCHNITT")
+                    || t.contains("(REF)")
+                    || t.contains("HAINBUCH")
+                    || t.contains("Werkstoff:")
+            })
+            .collect();
+        for (gt, gr) in &gdt_texts {
+            for (vt, vr) in &view_ref_texts {
+                let inter = gr.intersect(*vr);
+                let ow = (inter.max.x - inter.min.x).max(0.0);
+                let oh = (inter.max.y - inter.min.y).max(0.0);
+                assert!(
+                    ow <= 0.5 || oh <= 0.5,
+                    "GD&T text '{gt}' ({gr:?}) overlaps view/title-block text '{vt}' ({vr:?})"
+                );
             }
         }
     }

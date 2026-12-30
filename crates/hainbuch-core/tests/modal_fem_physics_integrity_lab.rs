@@ -174,7 +174,9 @@ fn task1_campbell_physical_validity_provenance_and_combined_modal_fail_closed() 
         );
     }
 
-    // 4. Legitimate DN110 operating speed 8,000 rpm stays PASS with explicit provenance
+    // 4. Legitimate DN110 operating speed 8,000 rpm stays within the reduced 1D operating envelope
+    //    with explicit provenance, yet standalone `campbell_only` without 3D/physical validation
+    //    MUST NOT grant `operational_release_allowed = true` (Cycle 19C7 BUG #20-CORE).
     let cb_8k = compute_campbell_diagram(
         mp,
         &inertia,
@@ -187,8 +189,12 @@ fn task1_campbell_physical_validity_provenance_and_combined_modal_fail_closed() 
     );
     assert_eq!(cb_8k.status, CampbellStatus::Pass);
     assert!(cb_8k.passed);
-    assert!(cb_8k.operational_release_allowed);
-    assert_eq!(cb_8k.overall_verdict, OverallEngineeringVerdict::Pass);
+    assert!(cb_8k.within_reduced_1d_operating_envelope);
+    assert!(!cb_8k.operational_release_allowed);
+    assert_eq!(
+        cb_8k.overall_verdict,
+        OverallEngineeringVerdict::NotVerified
+    );
     assert_eq!(
         cb_8k.physical_validity.verdict,
         CampbellPhysicalValidityVerdict::ValidWithinPhysicalEnvelope

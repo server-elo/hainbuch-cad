@@ -1079,8 +1079,22 @@ pub enum ThreadDetectionSource {
     Modeled3DHelix,
 }
 
+impl ThreadDetectionSource {
+    /// Returns `true` iff this detection source is authoritative (`ExplicitFeature` or
+    /// `Modeled3DHelix`). Pure geometric diameter matches (`IsoCoreDrillMatch` /
+    /// `IsoExternalNominalMatch`) ALWAYS return `false`.
+    pub const fn is_authoritative(self) -> bool {
+        matches!(self, Self::ExplicitFeature | Self::Modeled3DHelix)
+    }
+
+    /// Returns `true` iff this detection source is an unverified heuristic diameter inference.
+    pub const fn is_inferred(self) -> bool {
+        !self.is_authoritative()
+    }
+}
+
 /// A recognized or explicitly authored thread on any 3D axis (X, Y, Z, or arbitrary tilted axis).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct DetectedThread {
     pub face_id: u32,
     pub designation: String,
@@ -1094,8 +1108,84 @@ pub struct DetectedThread {
     pub left_hand: bool,
     pub modeled_3d: bool,
     pub source: ThreadDetectionSource,
+    /// Explicitly serialized authority flag: `true` ONLY for `ExplicitFeature` / `Modeled3DHelix`,
+    /// ALWAYS `false` for heuristic diameter matches (`IsoCoreDrillMatch` / `IsoExternalNominalMatch`).
+    pub verified: bool,
+    /// Explicitly serialized authoritative-thread flag matching [`Self::is_authoritative()`].
+    pub is_authoritative: bool,
+    /// Explicitly serialized heuristic-inference flag: `true` ONLY for `IsoCoreDrillMatch` /
+    /// `IsoExternalNominalMatch`, ALWAYS `false` for `ExplicitFeature` / `Modeled3DHelix`.
+    pub inferred: bool,
     pub confidence: f64,
     pub label_de: String,
+}
+
+impl<'de> Deserialize<'de> for DetectedThread {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct DetectedThreadWire {
+            face_id: u32,
+            designation: String,
+            nominal_dia_mm: f64,
+            pitch_mm: f64,
+            core_dia_mm: f64,
+            length_mm: f64,
+            axis_origin: [f64; 3],
+            axis_dir: [f64; 3],
+            is_internal: bool,
+            left_hand: bool,
+            modeled_3d: bool,
+            source: ThreadDetectionSource,
+            #[serde(default)]
+            verified: Option<bool>,
+            #[serde(default)]
+            is_authoritative: Option<bool>,
+            #[serde(default)]
+            inferred: Option<bool>,
+            confidence: f64,
+            label_de: String,
+        }
+        let w = DetectedThreadWire::deserialize(deserializer)?;
+        let authoritative = w.source.is_authoritative();
+        // Fail-closed invariant: heuristic diameter matches can NEVER claim verified=true / inferred=false.
+        let verified = if authoritative {
+            w.verified.unwrap_or(true)
+        } else {
+            false
+        };
+        let is_authoritative = if authoritative {
+            w.is_authoritative.unwrap_or(true)
+        } else {
+            false
+        };
+        let inferred = if authoritative {
+            w.inferred.unwrap_or(false)
+        } else {
+            true
+        };
+        Ok(Self {
+            face_id: w.face_id,
+            designation: w.designation,
+            nominal_dia_mm: w.nominal_dia_mm,
+            pitch_mm: w.pitch_mm,
+            core_dia_mm: w.core_dia_mm,
+            length_mm: w.length_mm,
+            axis_origin: w.axis_origin,
+            axis_dir: w.axis_dir,
+            is_internal: w.is_internal,
+            left_hand: w.left_hand,
+            modeled_3d: w.modeled_3d,
+            source: w.source,
+            verified,
+            is_authoritative,
+            inferred,
+            confidence: w.confidence,
+            label_de: w.label_de,
+        })
+    }
 }
 
 impl DetectedThread {
@@ -1104,15 +1194,12 @@ impl DetectedThread {
     /// CAM tapping eligibility. Pure geometric diameter matches (`IsoCoreDrillMatch` /
     /// `IsoExternalNominalMatch`) return `false` and MUST be treated strictly as unverified hints.
     pub const fn is_authoritative(&self) -> bool {
-        matches!(
-            self.source,
-            ThreadDetectionSource::ExplicitFeature | ThreadDetectionSource::Modeled3DHelix
-        )
+        self.source.is_authoritative()
     }
 
     /// Returns `true` iff this entry is an unverified geometric diameter heuristic hint.
     pub const fn is_heuristic(&self) -> bool {
-        !self.is_authoritative()
+        self.source.is_inferred()
     }
 
     /// Constructs an authoritative `ExplicitFeature` thread (`confidence = 1.0`).
@@ -1157,6 +1244,9 @@ impl DetectedThread {
             left_hand,
             modeled_3d,
             source: ThreadDetectionSource::ExplicitFeature,
+            verified: true,
+            is_authoritative: true,
+            inferred: false,
             confidence: 1.0,
             label_de,
         }
@@ -1185,6 +1275,7 @@ impl DetectedThread {
             self.core_dia_mm,
             self.source,
         );
+        let auth = self.source.is_authoritative();
         Self {
             face_id: 0,
             designation: new_desig,
@@ -1198,6 +1289,9 @@ impl DetectedThread {
             left_hand: new_left_hand,
             modeled_3d: self.modeled_3d,
             source: self.source,
+            verified: auth,
+            is_authoritative: auth,
+            inferred: !auth,
             confidence: self.confidence,
             label_de: new_label_de,
         }
@@ -2182,6 +2276,9 @@ fn detect_modeled_3d_helix_clusters(
                 left_hand: false,
                 modeled_3d: true,
                 source: ThreadDetectionSource::Modeled3DHelix,
+                verified: true,
+                is_authoritative: true,
+                inferred: false,
                 confidence: 0.75,
                 label_de,
             },
@@ -2475,6 +2572,9 @@ pub fn recognize_threads_from_mesh(
             left_hand: false,
             modeled_3d: false,
             source: ThreadDetectionSource::IsoCoreDrillMatch,
+            verified: false,
+            is_authoritative: false,
+            inferred: true,
             confidence: 0.85,
             label_de,
         });
@@ -2646,6 +2746,9 @@ pub fn recognize_threads_from_mesh(
             left_hand: false,
             modeled_3d: false,
             source: ThreadDetectionSource::IsoExternalNominalMatch,
+            verified: false,
+            is_authoritative: false,
+            inferred: true,
             confidence: 0.65,
             label_de,
         });
@@ -3669,6 +3772,9 @@ mod tests {
             left_hand: true,
             modeled_3d: true,
             source: ThreadDetectionSource::ExplicitFeature,
+            verified: true,
+            is_authoritative: true,
+            inferred: false,
             confidence: 1.0,
             label_de: "Außengewinde M12x1.5 LH (P=1,5 mm)".to_string(),
         }];

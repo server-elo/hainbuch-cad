@@ -40,9 +40,10 @@ use hainbuch_core::openfoam::{
     CoolantFluid, OpenFoamConfig, OpenFoamOverallVerdict, OpenFoamSolverOutcome,
 };
 use hainbuch_core::optimizer::{
-    apply_auto_balance_hole, apply_kss_flush_channels, apply_material_and_parameters,
+    apply_kss_flush_channels, apply_material_and_parameters,
     apply_tolerance_optimization_plan_confirmed, apply_tolerance_optimizations,
-    capture_engineering_snapshot, plan_tolerance_optimizations_with_build, AutoBalanceConfig,
+    auto_balance_part_verified, capture_engineering_snapshot,
+    plan_tolerance_optimizations_with_build, AutoBalanceConfig, BalancingOptimizationReport,
     ToleranceOptimizationPlan, ToleranceOptimizationPolicy,
 };
 use hainbuch_core::project::ProjectPackage;
@@ -68,11 +69,13 @@ use hainbuch_core::tolerance_scan::{
 use hainbuch_core::toolbox::{generate_toolbox_part_document, list_toolbox_catalog, ToolboxSpec};
 use hainbuch_core::verify::{DfmVerdictSummary, OverallEngineeringVerdict, PmiVerificationScope};
 use hainbuch_core::{
-    export_step_with_semantic_material, lookup_thread_spec, validate_export_format_extension,
-    BasePlane, BooleanOp, CanonicalExportFormat, DependencyGraph, EdgeSignature, FaceSignature,
-    FeatureId, FeatureKind, KnurlPattern, LinkedCadSourceAuditReport, MaterialAssignmentStatus,
-    MaterialKind, PartDocument, PlaneRef, ProjectedCurve2D, RebuildCache, RebuildOutput,
-    RefPlaneDef, Severity, Sketch3D, SurfaceKind, UndoHistory,
+    assess_neutral_export_loss, assess_neutral_import_loss, export_step_with_semantic_material,
+    lookup_thread_spec, validate_export_format_extension, BasePlane, BooleanOp,
+    CanonicalExportFormat, DependencyGraph, DiagCode, EdgeSignature, FaceSignature,
+    FeatureDiagnostic, FeatureId, FeatureKind, KnurlPattern, LinkedCadSourceAuditReport,
+    MaterialAssignmentStatus, MaterialKind, NeutralInterchangeLossReport, PartDocument, PlaneRef,
+    ProjectedCurve2D, RebuildCache, RebuildOutput, RefPlaneDef, Severity, Sketch3D, SurfaceKind,
+    UndoHistory,
 };
 use hainbuch_sketch::{EntityId, ProjectedInput2D, Sketch2D, SketchConstraint, SketchEntity};
 use serde_json::{json, Value};
@@ -463,6 +466,9 @@ pub struct AgentSession {
     lightweight_cache_dir: Option<PrivateTempDir>,
     /// Optional explicit OpenFOAM solver binary override (used by hermetic tests without `env::set_var`).
     openfoam_solver_bin_override: Option<PathBuf>,
+    /// Structured neutral CAD interchange loss report captured when opening/importing a neutral
+    /// CAD file (`.igs`/`.iges`, `.stl`, `.step`/`.stp`, `.brep`/`.brp`), cleared on native open/new.
+    pub last_import_loss_report: Option<NeutralInterchangeLossReport>,
     /// Exact committed Undo stack depth tracked in lockstep with `self.history` (capped at 50).
     undo_depth: usize,
     /// Exact committed Redo stack depth tracked in lockstep with `self.history`.
@@ -502,6 +508,7 @@ impl AgentSession {
             hcproj_temp_dir: None,
             lightweight_cache_dir: None,
             openfoam_solver_bin_override: None,
+            last_import_loss_report: None,
             undo_depth: 0,
             redo_depth: 0,
         }
@@ -533,6 +540,7 @@ impl AgentSession {
             hcproj_temp_dir: None,
             lightweight_cache_dir: None,
             openfoam_solver_bin_override: None,
+            last_import_loss_report: None,
             undo_depth: 0,
             redo_depth: 0,
         }
@@ -1090,6 +1098,7 @@ impl AgentSession {
         self.evidence_graph = None;
         self.last_fem_config = None;
         self.evidence_scenario = hainbuch_core::engineering::EngineeringScenario::default();
+        self.last_import_loss_report = None;
     }
 
     /// Synchronizes any active session [`EngineeringEvidenceGraph`] against the live
@@ -1226,6 +1235,28 @@ impl AgentSession {
             return 0;
         };
         partition_model_vs_drawing_pmi(&self.doc, drw).drawing_only_gdt_count
+    }
+
+    /// Counts 2D `DrawingOnly` annotations present in `self.last_drawing` that are NOT persisted
+    /// by `.hcad` (`PartDocument` only): `(total, gdt_only, datum_only, manual_dims, weld_symbols)`.
+    fn unpersisted_drawing_only_counts(&self) -> (usize, usize, usize, usize, usize) {
+        let Some(ref drw) = self.last_drawing else {
+            return (0, 0, 0, 0, 0);
+        };
+        let gdt_only = partition_model_vs_drawing_pmi(&self.doc, drw).drawing_only_gdt_count;
+        let datum_only = drw
+            .datum_tags
+            .iter()
+            .filter(|d| {
+                !self.doc.pmi_datums.iter().any(|m| {
+                    m.letter.eq_ignore_ascii_case(&d.letter) && m.target_face_id == d.target_face_id
+                })
+            })
+            .count();
+        let manual_dims = drw.manual_dimensions.len();
+        let weld_syms = drw.weld_symbols.len();
+        let total = gdt_only + datum_only + manual_dims + weld_syms;
+        (total, gdt_only, datum_only, manual_dims, weld_syms)
     }
 
     /// Computes a deterministic SHA-256 digest covering all persistent model PMI annotations
@@ -1406,12 +1437,54 @@ impl AgentSession {
         serde_json::to_value(&out.detected_threads).unwrap_or_else(|_| json!([]))
     }
 
+    fn split_threads_authoritative_vs_inferred(
+        threads: &[hainbuch_core::threads::DetectedThread],
+    ) -> (Value, Value, usize, usize) {
+        let authoritative: Vec<&hainbuch_core::threads::DetectedThread> = threads
+            .iter()
+            .filter(|t| t.is_authoritative && t.verified && !t.inferred)
+            .collect();
+        let inferred: Vec<&hainbuch_core::threads::DetectedThread> = threads
+            .iter()
+            .filter(|t| !t.is_authoritative || !t.verified || t.inferred)
+            .collect();
+        let auth_count = authoritative.len();
+        let inf_count = inferred.len();
+        (
+            serde_json::to_value(&authoritative).unwrap_or_else(|_| json!([])),
+            serde_json::to_value(&inferred).unwrap_or_else(|_| json!([])),
+            auth_count,
+            inf_count,
+        )
+    }
+
+    /// Single authoritative B-Rep topology count `(face_count, edge_count)` aligned with
+    /// OpenCASCADE `TopExp::MapShapes` (`geometry_audit` / `mass_props` / `verify`) so
+    /// `topology`, `inspect`, `cad_get_state`, and `verify` never contradict each other.
+    fn authoritative_brep_counts(out: &RebuildOutput) -> (usize, usize) {
+        let face_count = out
+            .geometry_audit
+            .as_ref()
+            .map(|a| a.face_count as usize)
+            .or_else(|| (out.mass_props.num_faces > 0).then_some(out.mass_props.num_faces as usize))
+            .unwrap_or(out.mesh.faces.len());
+        let edge_count = out
+            .geometry_audit
+            .as_ref()
+            .map(|a| a.edge_count as usize)
+            .or_else(|| (out.mass_props.num_edges > 0).then_some(out.mass_props.num_edges as usize))
+            .unwrap_or(out.mesh.edges.len());
+        (face_count, edge_count)
+    }
+
     fn detected_knurls_json(out: &RebuildOutput) -> Value {
         serde_json::to_value(&out.detected_knurls).unwrap_or_else(|_| json!([]))
     }
 
     fn mass_props_json(out: &RebuildOutput) -> Value {
         let mp = &out.mass_props;
+        let (face_count, edge_count) = Self::authoritative_brep_counts(out);
+        let selectable_edge_count = out.mesh.edges.len();
         json!({
             "has_solid": out.solid.is_some(),
             "volume_mm3": mp.volume_mm3,
@@ -1425,8 +1498,10 @@ impl AgentSession {
                 mp.bbox_max[1] - mp.bbox_min[1],
                 mp.bbox_max[2] - mp.bbox_min[2],
             ],
-            "face_count": out.mesh.faces.len(),
-            "edge_count": out.mesh.edges.len(),
+            "face_count": face_count,
+            "edge_count": edge_count,
+            "selectable_edge_count": selectable_edge_count,
+            "seam_or_degenerated_edge_count": edge_count.saturating_sub(selectable_edge_count),
             "triangle_count": out.mesh.indices.len() / 3,
         })
     }
@@ -1632,6 +1707,12 @@ impl AgentSession {
                 serde_json::to_value(effective_status).unwrap_or_default(),
             );
         }
+        let (
+            authoritative_threads,
+            inferred_thread_hints,
+            authoritative_thread_count,
+            inferred_thread_hint_count,
+        ) = Self::split_threads_authoritative_vs_inferred(&self.last_build.detected_threads);
         let mut summary = json!({
             "ok": !self.last_build.has_errors(),
             "geometry_stale": self.last_build.geometry_stale,
@@ -1673,8 +1754,14 @@ impl AgentSession {
             "parameters": params,
             "parameter_bindings": bindings,
             "detected_threads": Self::detected_threads_json(&self.last_build),
+            "authoritative_threads": authoritative_threads,
+            "authoritative_thread_count": authoritative_thread_count,
+            "inferred_thread_hints": inferred_thread_hints,
+            "inferred_thread_hint_count": inferred_thread_hint_count,
             "detected_knurls": Self::detected_knurls_json(&self.last_build),
             "diagnostics": Self::diagnostics_json(&self.last_build),
+            "has_drawing": self.last_drawing.is_some(),
+            "drawing_only_gdt_count": self.drawing_only_gdt_count(),
             "can_undo": self.history.can_undo(),
             "can_redo": self.history.can_redo(),
             "undo_len": self.undo_len(),
@@ -1683,6 +1770,19 @@ impl AgentSession {
             "verification_gate_engaged": self.verification_gate_engaged,
             "verification_valid_for_current_model": self.is_verification_valid_for_current_model(),
         });
+        if let Some(ref loss) = self.last_import_loss_report {
+            if let Some(obj) = summary.as_object_mut() {
+                obj.insert(
+                    "lossy_neutral_format".into(),
+                    json!(loss.lossy_neutral_format),
+                );
+                obj.insert("warnings".into(), json!(loss.warnings));
+                obj.insert(
+                    "interchange_loss_report".into(),
+                    serde_json::to_value(loss).unwrap_or_default(),
+                );
+            }
+        }
         if let Some(ref eg) = self.evidence_graph {
             let fem_node = eg.nodes.get(hainbuch_core::evidence::NODE_STRUCTURAL_FEM);
             if let Some(obj) = summary.as_object_mut() {
@@ -2338,8 +2438,20 @@ impl AgentSession {
                     &self.last_build.tnp_registry,
                 );
             }
+            let import_loss = assess_neutral_import_loss(&self.doc, &path, Some(&self.last_build));
+            if matches!(ext.as_str(), "iges" | "igs") {
+                let fid = self.doc.features.first().map(|f| f.id).unwrap_or(1);
+                for warn_msg in &import_loss.warnings {
+                    self.last_build.diagnostics.push(FeatureDiagnostic::warning(
+                        fid,
+                        DiagCode::Kernel,
+                        warn_msg.clone(),
+                    ));
+                }
+            }
             self.push_undo_snapshot(prev_doc);
             self.clear_auxiliary_session_caches();
+            self.last_import_loss_report = Some(import_loss);
             self.bump_doc_revision_and_invalidate_verification("cad_open:cad_import");
             return ToolResult::ok(self.state_summary_json());
         }
@@ -2466,6 +2578,7 @@ impl AgentSession {
         self.active_target_is_assembly = false;
         self.hcproj_temp_dir = next_hcproj_dir;
         self.evidence_graph = loaded_evidence;
+        self.last_import_loss_report = None;
         self.last_fem_config = self
             .evidence_graph
             .as_ref()
@@ -2500,6 +2613,77 @@ impl AgentSession {
             Ok(p) => p,
             Err(e) => return ToolResult::err(e, json!({ "path": path_str })),
         };
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !matches!(ext.as_str(), "hcad" | "hcproj") {
+            return ToolResult::err(
+                format!(
+                    "Unsupported save file extension '{}' for '{}' (expected '.hcad' or '.hcproj')",
+                    if ext.is_empty() {
+                        "<none>".to_string()
+                    } else {
+                        format!(".{ext}")
+                    },
+                    path.display()
+                ),
+                json!({
+                    "path": path_str,
+                    "extension": ext,
+                    "valid_extensions": ["hcad", "hcproj"],
+                    "file_written": false,
+                }),
+            );
+        }
+        let allow_discard_drawing_annotations = match args.get("allow_discard_drawing_annotations")
+        {
+            None | Some(Value::Null) => false,
+            Some(v) => match v.as_bool() {
+                Some(b) => b,
+                None => {
+                    return ToolResult::err(
+                        "'allow_discard_drawing_annotations' must be a boolean",
+                        json!({ "path": path_str, "file_written": false }),
+                    );
+                }
+            },
+        };
+        let (
+            unpersisted_drawing_total,
+            drawing_only_gdt_count,
+            drawing_only_datum_count,
+            manual_dimensions_count,
+            weld_symbols_count,
+        ) = self.unpersisted_drawing_only_counts();
+        let drawing_loss_warning = if ext == "hcad" && unpersisted_drawing_total > 0 {
+            Some(format!(
+                "Format '.hcad' speichert nur das 3D-PartDocument (Model-PMI), NICHT das 2D-DrawingDocument: {unpersisted_drawing_total} DrawingOnly-Annotation(en) ({drawing_only_gdt_count} GD&T, {drawing_only_datum_count} Bezuege, {manual_dimensions_count} manuelle Masse, {weld_symbols_count} Schweissnahtsymbole) wuerden verloren gehen. Bitte als '.hcproj' speichern oder GD&T in Model-PMI uebernehmen."
+            ))
+        } else {
+            None
+        };
+        if ext == "hcad" && unpersisted_drawing_total > 0 && !allow_discard_drawing_annotations {
+            let warn = drawing_loss_warning.unwrap_or_default();
+            return ToolResult::err(
+                format!(
+                    "Refusing silent loss of {unpersisted_drawing_total} unpersisted DrawingOnly annotation(s) when saving to '.hcad' ({drawing_only_gdt_count} GD&T callout(s), {drawing_only_datum_count} datum tag(s), {manual_dimensions_count} manual dimension(s), {weld_symbols_count} weld symbol(s)). Save as '.hcproj' to preserve all drawing annotations losslessly, or explicitly pass 'allow_discard_drawing_annotations': true."
+                ),
+                json!({
+                    "path": path_str,
+                    "format": "hcad",
+                    "file_written": false,
+                    "recommended_format": "hcproj",
+                    "unpersisted_drawing_annotations_count": unpersisted_drawing_total,
+                    "drawing_only_gdt_count": drawing_only_gdt_count,
+                    "drawing_only_datum_count": drawing_only_datum_count,
+                    "manual_dimensions_count": manual_dimensions_count,
+                    "weld_symbols_count": weld_symbols_count,
+                    "warnings": [warn],
+                }),
+            );
+        }
         let mut doc_to_save = self.doc.clone();
         let extra_root = self
             .hcproj_temp_dir
@@ -2527,11 +2711,6 @@ impl AgentSession {
                 let _ = std::fs::create_dir_all(parent);
             }
         }
-        let ext = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
 
         let evidence_envelope = self
             .evidence_graph
@@ -2556,6 +2735,8 @@ impl AgentSession {
                         "model_fingerprint_sha256": self.model_fingerprint(),
                         "manifest_entries": manifest.sha256_inventory.len(),
                         "evidence_persisted": self.evidence_graph.is_some(),
+                        "drawing_persisted": self.last_drawing.is_some(),
+                        "drawing_only_gdt_count": drawing_only_gdt_count,
                     });
                     if let Some(obj) = payload.as_object_mut() {
                         self.attach_document_provenance_fields_with_audit(obj, &save_audit);
@@ -2575,8 +2756,13 @@ impl AgentSession {
                         "path": path.to_string_lossy(),
                         "model_fingerprint_sha256": self.model_fingerprint(),
                         "evidence_persisted": self.evidence_graph.is_some(),
+                        "drawing_only_gdt_count": drawing_only_gdt_count,
+                        "discarded_drawing_annotations_count": unpersisted_drawing_total,
                     });
                     if let Some(obj) = payload.as_object_mut() {
+                        if let Some(warn) = drawing_loss_warning {
+                            obj.insert("warnings".into(), json!([warn]));
+                        }
                         self.attach_document_provenance_fields_with_audit(obj, &save_audit);
                     }
                     ToolResult::ok(payload)
@@ -2617,16 +2803,23 @@ impl AgentSession {
             .unwrap_or(0.7);
         let min_y = args.get("min_y").and_then(|v| v.as_f64());
         let max_y = args.get("max_y").and_then(|v| v.as_f64());
-        let limit = args
-            .get("limit")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(64)
-            .clamp(1, 10_000) as usize;
+        let explicit_limit: Option<usize> = match args.get("limit") {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_u64() {
+                Some(n) if n >= 1 => Some((n as usize).clamp(1, 100_000)),
+                _ => {
+                    return ToolResult::err(
+                        "'limit' must be a positive integer >= 1",
+                        json!({ "limit": v }),
+                    );
+                }
+            },
+        };
 
         let include_faces = matches!(kind, "both" | "faces" | "face");
         let include_edges = matches!(kind, "both" | "edges" | "edge");
 
-        let faces: Vec<Value> = if include_faces {
+        let all_matched_faces: Vec<Value> = if include_faces {
             self.last_build
                 .mesh
                 .faces
@@ -2662,7 +2855,6 @@ impl AgentSession {
                     }
                     true
                 })
-                .take(limit)
                 .map(|f| {
                     let tnp_key = self
                         .last_build
@@ -2692,7 +2884,7 @@ impl AgentSession {
             Vec::new()
         };
 
-        let edges: Vec<Value> = if include_edges {
+        let all_matched_edges: Vec<Value> = if include_edges {
             self.last_build
                 .mesh
                 .edges
@@ -2713,7 +2905,6 @@ impl AgentSession {
                     }
                     true
                 })
-                .take(limit)
                 .map(|e| {
                     json!({
                         "id": e.id,
@@ -2733,18 +2924,51 @@ impl AgentSession {
             Vec::new()
         };
 
+        let matched_faces_total = all_matched_faces.len();
+        let matched_edges_total = all_matched_edges.len();
+        let faces_truncated = explicit_limit.is_some_and(|lim| matched_faces_total > lim);
+        let edges_truncated = explicit_limit.is_some_and(|lim| matched_edges_total > lim);
+        let faces: Vec<Value> = match explicit_limit {
+            Some(lim) => all_matched_faces.into_iter().take(lim).collect(),
+            None => all_matched_faces,
+        };
+        let edges: Vec<Value> = match explicit_limit {
+            Some(lim) => all_matched_edges.into_iter().take(lim).collect(),
+            None => all_matched_edges,
+        };
+        let (total_faces, total_edges) = Self::authoritative_brep_counts(&self.last_build);
+        let selectable_edges = self.last_build.mesh.edges.len();
+        let (
+            authoritative_threads,
+            inferred_thread_hints,
+            authoritative_thread_count,
+            inferred_thread_hint_count,
+        ) = Self::split_threads_authoritative_vs_inferred(&self.last_build.detected_threads);
+
         ToolResult::ok(json!({
             "ok": true,
             "has_solid": self.last_build.solid.is_some(),
-            "total_faces": self.last_build.mesh.faces.len(),
-            "total_edges": self.last_build.mesh.edges.len(),
-            "matched_faces": faces.len(),
-            "matched_edges": edges.len(),
+            "total_faces": total_faces,
+            "total_edges": total_edges,
+            "selectable_edges": selectable_edges,
+            "seam_or_degenerated_edges": total_edges.saturating_sub(selectable_edges),
+            "matched_faces": matched_faces_total,
+            "matched_edges": matched_edges_total,
+            "returned_faces": faces.len(),
+            "returned_edges": edges.len(),
+            "faces_truncated": faces_truncated,
+            "edges_truncated": edges_truncated,
+            "truncated": faces_truncated || edges_truncated,
+            "limit": explicit_limit,
             "faces": faces,
             "edges": edges,
             "split_ancestry": serde_json::to_value(&self.last_build.tnp_registry.split_ancestry)
                 .unwrap_or_else(|_| json!([])),
             "detected_threads": Self::detected_threads_json(&self.last_build),
+            "authoritative_threads": authoritative_threads,
+            "authoritative_thread_count": authoritative_thread_count,
+            "inferred_thread_hints": inferred_thread_hints,
+            "inferred_thread_hint_count": inferred_thread_hint_count,
             "detected_knurls": Self::detected_knurls_json(&self.last_build),
         }))
     }
@@ -8698,6 +8922,13 @@ impl AgentSession {
             advisory_warning_count,
         );
 
+        let (
+            authoritative_threads,
+            inferred_thread_hints,
+            authoritative_thread_count,
+            inferred_thread_hint_count,
+        ) = Self::split_threads_authoritative_vs_inferred(&self.last_build.detected_threads);
+
         ToolResult::ok(json!({
             "ok": true,
             "overall_verdict": verdict_summary.overall_verdict,
@@ -8737,6 +8968,10 @@ impl AgentSession {
             "detected_cylindrical_features": bores_json,
             "detected_bore_count": cyls.iter().filter(|c| c.is_likely_bore).count(),
             "detected_threads": Self::detected_threads_json(&self.last_build),
+            "authoritative_threads": authoritative_threads,
+            "authoritative_thread_count": authoritative_thread_count,
+            "inferred_thread_hints": inferred_thread_hints,
+            "inferred_thread_hint_count": inferred_thread_hint_count,
             "detected_knurls": Self::detected_knurls_json(&self.last_build),
             "wall_thickness_3d": {
                 "status": format!("{:?}", wt_report.status),
@@ -9761,6 +9996,13 @@ impl AgentSession {
             None
         };
 
+        let (
+            cam_authoritative_threads,
+            cam_inferred_thread_hints,
+            cam_authoritative_thread_count,
+            cam_inferred_thread_hint_count,
+        ) = Self::split_threads_authoritative_vs_inferred(&res.detected_threads);
+
         ToolResult::ok(json!({
             "ok": export_safety.export_allowed,
             "export_allowed": export_safety.export_allowed,
@@ -9779,6 +10021,10 @@ impl AgentSession {
             "total_segments": res.segments.len(),
             "detected_holes": res.detected_holes,
             "detected_threads": res.detected_threads,
+            "authoritative_threads": cam_authoritative_threads,
+            "authoritative_thread_count": cam_authoritative_thread_count,
+            "inferred_thread_hints": cam_inferred_thread_hints,
+            "inferred_thread_hint_count": cam_inferred_thread_hint_count,
             "detected_tilted_faces": res.detected_tilted_faces,
             "stock_min_mm": res.stock_min,
             "stock_max_mm": res.stock_max,
@@ -10790,6 +11036,7 @@ impl AgentSession {
             return match export_step_with_semantic_material(&self.doc, solid, &p) {
                 Ok(rep) => {
                     let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                    let loss_report = assess_neutral_export_loss(&self.doc, canonical_format);
                     ToolResult::ok(json!({
                         "ok": true,
                         "format": "step",
@@ -10805,6 +11052,12 @@ impl AgentSession {
                         "verified_mass_kg": self.doc.verified_mass_kg(&self.last_build),
                         "model_fingerprint_sha256": self.model_fingerprint(),
                         "mass_properties": Self::mass_props_json(&self.last_build),
+                        "lossy_neutral_format": loss_report.lossy_neutral_format,
+                        "original_feature_count": loss_report.original_feature_count,
+                        "resulting_feature_count": loss_report.resulting_feature_count,
+                        "dropped_parametric_features": loss_report.dropped_parametric_features,
+                        "warnings": loss_report.warnings,
+                        "interchange_loss_report": loss_report,
                     }))
                 }
                 Err(e) => ToolResult::err(
@@ -10862,6 +11115,7 @@ impl AgentSession {
         match res {
             Ok(()) => {
                 let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                let loss_report = assess_neutral_export_loss(&self.doc, canonical_format);
                 ToolResult::ok(json!({
                     "ok": true,
                     "format": canonical_format.as_str(),
@@ -10871,6 +11125,21 @@ impl AgentSession {
                     "verified_mass_kg": self.doc.verified_mass_kg(&self.last_build),
                     "model_fingerprint_sha256": self.model_fingerprint(),
                     "mass_properties": Self::mass_props_json(&self.last_build),
+                    "lossy_neutral_format": loss_report.lossy_neutral_format,
+                    "preserves_parametric_features": loss_report.preserves_parametric_features,
+                    "preserves_analytic_surfaces": loss_report.preserves_analytic_surfaces,
+                    "preserves_threads_and_pmi": loss_report.preserves_threads_and_pmi,
+                    "preserves_material": loss_report.preserves_material,
+                    "original_feature_count": loss_report.original_feature_count,
+                    "resulting_feature_count": loss_report.resulting_feature_count,
+                    "dropped_parametric_features": loss_report.dropped_parametric_features,
+                    "dropped_sketches_count": loss_report.dropped_sketches_count,
+                    "dropped_hole_features_count": loss_report.dropped_hole_features_count,
+                    "dropped_thread_features_count": loss_report.dropped_thread_features_count,
+                    "dropped_pmi_count": loss_report.dropped_pmi_count,
+                    "lost_capabilities": loss_report.lost_capabilities,
+                    "warnings": loss_report.warnings,
+                    "interchange_loss_report": loss_report,
                 }))
             }
             Err(e) => ToolResult::err(format!("Export failed: {e}"), json!({})),
@@ -11288,6 +11557,12 @@ impl AgentSession {
             &self.last_build.detected_threads,
             Some(&self.doc.geometry_provenance),
         );
+        let (
+            authoritative_threads,
+            inferred_thread_hints,
+            authoritative_thread_count,
+            inferred_thread_hint_count,
+        ) = Self::split_threads_authoritative_vs_inferred(&report.threads);
         ToolResult::ok(json!({
             "ok": true,
             "part_name": self.doc.name,
@@ -11299,12 +11574,17 @@ impl AgentSession {
             "verified_mass_kg": self.doc.verified_mass_kg(&self.last_build),
             "material_display_name": self.doc.material_display_name(),
             "hole_count": report.holes.len(),
-            "thread_count": report.threads.len(),
+            "thread_count": authoritative_thread_count,
+            "authoritative_thread_count": authoritative_thread_count,
+            "inferred_thread_hint_count": inferred_thread_hint_count,
             "fillet_count": report.fillets.len(),
             "chamfer_count": report.chamfers.len(),
             "pocket_count": report.pockets.len(),
             "holes": report.holes,
-            "threads": report.threads,
+            "threads": authoritative_threads,
+            "authoritative_threads": authoritative_threads,
+            "inferred_thread_hints": inferred_thread_hints,
+            "detected_threads": report.threads,
             "fillets": report.fillets,
             "chamfers": report.chamfers,
             "pockets": report.pockets,
@@ -11774,6 +12054,7 @@ impl AgentSession {
                     "mode": "campbell_rotordynamics",
                     "passed": campbell.passed,
                     "overall_verdict": campbell.overall_verdict,
+                    "within_reduced_1d_operating_envelope": campbell.within_reduced_1d_operating_envelope,
                     "operational_release_allowed": campbell.operational_release_allowed,
                     "physical_validity": campbell.physical_validity,
                     "model_provenance": campbell.model_provenance,
@@ -11820,7 +12101,12 @@ impl AgentSession {
             && res.numerical_eigen_converged
             && integrity_verified;
         let campbell_failed_or_unverified = campbell_report.as_ref().is_some_and(|c| {
-            !c.passed || !c.overall_verdict.is_pass() || !c.operational_release_allowed
+            if res.release_bindable {
+                !c.within_reduced_1d_operating_envelope
+                    || c.overall_verdict == OverallEngineeringVerdict::Fail
+            } else {
+                !c.passed || !c.overall_verdict.is_pass() || !c.operational_release_allowed
+            }
         });
         let modal_ok = modal_num_ok
             && combined.overall_verdict != OverallEngineeringVerdict::Fail
@@ -12987,21 +13273,47 @@ impl AgentSession {
         });
         let selected_policy = parsed.selected_policy;
         let hmac_key_id = parsed.hmac_key_id.as_deref();
+        if hmac_key_id.is_some() && parsed.hmac_secret_env.is_none() {
+            let msg = "HMAC signing requested via 'hmac_key_id' without required 'hmac_secret_env' — refusing unsigned verification".to_string();
+            self.engage_verification_gate_failed(msg.clone());
+            return ToolResult::err(
+                msg,
+                json!({
+                    "hmac_key_id": hmac_key_id,
+                    "hmac_secret_env": Value::Null,
+                    "overall_verdict": OverallEngineeringVerdict::Fail,
+                }),
+            );
+        }
         let hmac_secret_bytes: Option<Vec<u8>> = match parsed.hmac_secret_env.as_deref() {
             Some(env_name) => match std::env::var(env_name) {
-                Ok(val) if val.len() >= 16 => Some(val.into_bytes()),
+                Ok(val) if !val.trim().is_empty() && val.len() >= 16 => Some(val.into_bytes()),
                 Ok(_) => {
                     let msg = format!(
-                        "Environment variable '{env_name}' for HMAC signing must contain at least 16 bytes"
+                        "Environment variable '{env_name}' for HMAC signing is empty or shorter than 16 bytes"
                     );
                     self.engage_verification_gate_failed(msg.clone());
-                    return ToolResult::err(msg, json!({ "hmac_secret_env": env_name }));
+                    return ToolResult::err(
+                        msg,
+                        json!({
+                            "hmac_key_id": hmac_key_id,
+                            "hmac_secret_env": env_name,
+                            "overall_verdict": OverallEngineeringVerdict::Fail,
+                        }),
+                    );
                 }
                 Err(_) => {
                     let msg =
                         format!("Environment variable '{env_name}' for HMAC signing is not set");
                     self.engage_verification_gate_failed(msg.clone());
-                    return ToolResult::err(msg, json!({ "hmac_secret_env": env_name }));
+                    return ToolResult::err(
+                        msg,
+                        json!({
+                            "hmac_key_id": hmac_key_id,
+                            "hmac_secret_env": env_name,
+                            "overall_verdict": OverallEngineeringVerdict::Fail,
+                        }),
+                    );
                 }
             },
             None => None,
@@ -13155,6 +13467,22 @@ impl AgentSession {
                 json!(annotated_model_pmi_count),
             );
             obj.insert("evaluated_gdt_count".into(), json!(evaluated_gdt_count));
+            let (
+                ver_authoritative_threads,
+                ver_inferred_thread_hints,
+                ver_authoritative_thread_count,
+                ver_inferred_thread_hint_count,
+            ) = Self::split_threads_authoritative_vs_inferred(&self.last_build.detected_threads);
+            obj.insert("authoritative_threads".into(), ver_authoritative_threads);
+            obj.insert(
+                "authoritative_thread_count".into(),
+                json!(ver_authoritative_thread_count),
+            );
+            obj.insert("inferred_thread_hints".into(), ver_inferred_thread_hints);
+            obj.insert(
+                "inferred_thread_hint_count".into(),
+                json!(ver_inferred_thread_hint_count),
+            );
             obj.insert(
                 "criteria_digest_sha256".into(),
                 json!(parsed.criteria_digest_sha256),
@@ -13685,7 +14013,7 @@ impl AgentSession {
             .get("sample_count")
             .and_then(|v| v.as_u64())
             .unwrap_or(128)
-            .clamp(32, 512) as usize;
+            .clamp(16, 100_000) as usize;
         let halton_seed = args
             .get("halton_seed")
             .or_else(|| args.get("seed"))
@@ -14261,6 +14589,10 @@ impl AgentSession {
                     (None, None, None)
                 };
 
+                let using_exploratory_template_defaults =
+                    scan_report.using_exploratory_template_defaults;
+                let pmi_bound_spec_count = scan_report.pmi_bound_spec_count;
+                let exploratory_template_warning = scan_report.exploratory_template_warning.clone();
                 ToolResult::ok(json!({
                     "ok": true,
                     "mode": "full",
@@ -14274,6 +14606,10 @@ impl AgentSession {
                     "diagnostic": calculix_diagnostic,
                     "calculix_probe": calculix_probe,
                     "load_case": load_case,
+                    "sample_count": scan_report.sample_count,
+                    "using_exploratory_template_defaults": using_exploratory_template_defaults,
+                    "pmi_bound_spec_count": pmi_bound_spec_count,
+                    "exploratory_template_warning": exploratory_template_warning,
                     "defeature_report": defeature_report,
                     "scan_report": scan_report,
                     "calculix_export": calculix_export,
@@ -15060,6 +15396,15 @@ impl AgentSession {
         }
         let mut working = self.doc.clone();
         let mut tolerance_opt_meta: Option<ToleranceOptMeta> = None;
+        let mut balancing_report_opt: Option<BalancingOptimizationReport> = None;
+        let require_confirmation = args
+            .get("require_confirmation")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let explicit_confirmed = args.get("confirmed").and_then(|v| v.as_bool());
+        let auto_balance_unconfirmed_preview = action == "auto_balance"
+            && ((require_confirmation && explicit_confirmed != Some(true))
+                || explicit_confirmed == Some(false));
 
         let opt_res = match action.as_str() {
             "auto_balance" => {
@@ -15090,7 +15435,13 @@ impl AgentSession {
                 } {
                     cfg.min_wall_margin_mm = v;
                 }
-                apply_auto_balance_hole(&mut working, &cfg)
+                match auto_balance_part_verified(&mut working, &cfg) {
+                    Ok(bal_rep) => {
+                        balancing_report_opt = Some(bal_rep.clone());
+                        Ok(bal_rep.into_action_result())
+                    }
+                    Err(e) => Err(e),
+                }
             }
             "apply_tolerances" => {
                 // Optionally infer scan parameters from sandboxed assembly_path or active assembly
@@ -15356,7 +15707,7 @@ impl AgentSession {
                     .get("sample_count")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(128)
-                    .clamp(32, 512) as usize;
+                    .clamp(16, 100_000) as usize;
                 let scan_report = if !active_asm_for_opt {
                     run_tolerance_scan_with_context(
                         &working,
@@ -15548,6 +15899,31 @@ impl AgentSession {
                         }
                     }
                 }
+                if !param_updates.is_empty() {
+                    let valid_params: Vec<String> =
+                        working.parameters.iter().map(|p| p.name.clone()).collect();
+                    let unknown: Vec<String> = param_updates
+                        .iter()
+                        .filter(|(k, _)| !working.parameters.iter().any(|p| p.name == *k))
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    if !unknown.is_empty() {
+                        return ToolResult::err(
+                            format!(
+                                "Unknown parameter(s) {:?} for tune_parameters (valid parameters: {:?})",
+                                unknown, valid_params
+                            ),
+                            json!({
+                                "action": "tune_parameters",
+                                "unknown_parameters": unknown,
+                                "valid_parameters": valid_params,
+                                "committed": false,
+                                "applied": false,
+                                "rolled_back": true,
+                            }),
+                        );
+                    }
+                }
                 let res = apply_material_and_parameters(
                     &mut working,
                     material_opt,
@@ -15601,6 +15977,49 @@ impl AgentSession {
                 }
             };
 
+        let attach_balancing_meta =
+            |payload: &mut Value, bal: Option<&BalancingOptimizationReport>| {
+                if let (Some(b), Some(obj)) = (bal, payload.as_object_mut()) {
+                    obj.insert(
+                        "target_grade".into(),
+                        serde_json::to_value(b.target_grade).unwrap_or_default(),
+                    );
+                    obj.insert("target_g_mm_s".into(), json!(b.target_g_mm_s));
+                    obj.insert(
+                        "before_effective_g_mm_s".into(),
+                        json!(b.before_effective_g_mm_s),
+                    );
+                    obj.insert("residual_g_stat_mm_s".into(), json!(b.residual_g_stat_mm_s));
+                    obj.insert("residual_g_dyn_mm_s".into(), json!(b.residual_g_dyn_mm_s));
+                    obj.insert(
+                        "residual_effective_g_mm_s".into(),
+                        json!(b.residual_effective_g_mm_s),
+                    );
+                    obj.insert(
+                        "residual_grade_achieved".into(),
+                        json!(b.residual_grade_achieved),
+                    );
+                    obj.insert("target_achieved".into(), json!(b.target_achieved));
+                    obj.insert("verify_clean".into(), json!(b.verify_clean));
+                    obj.insert(
+                        "overall_verdict".into(),
+                        serde_json::to_value(b.overall_verdict).unwrap_or_default(),
+                    );
+                    obj.insert("passed".into(), json!(b.passed));
+                    obj.insert("already_balanced".into(), json!(b.already_balanced));
+                    obj.insert("failure_reasons".into(), json!(b.failure_reasons));
+                    if let Some(gs) = b.candidate_best_g_stat_mm_s {
+                        obj.insert("candidate_best_g_stat_mm_s".into(), json!(gs));
+                    }
+                    if let Some(gd) = b.candidate_best_g_dyn_mm_s {
+                        obj.insert("candidate_best_g_dyn_mm_s".into(), json!(gd));
+                    }
+                    if let Some(ref gr) = b.candidate_best_grade {
+                        obj.insert("candidate_best_grade".into(), json!(gr));
+                    }
+                }
+            };
+
         let opt_res = match opt_res {
             Ok(r) => r,
             Err(e) => {
@@ -15618,31 +16037,41 @@ impl AgentSession {
             }
         };
 
-        if dry_run {
+        let balancing_target_ok = balancing_report_opt
+            .as_ref()
+            .is_none_or(|b| b.target_achieved && b.verify_clean);
+
+        if dry_run || auto_balance_unconfirmed_preview {
             let mut payload = serde_json::to_value(&opt_res).unwrap_or_default();
             if let Some(obj) = payload.as_object_mut() {
-                obj.insert("ok".into(), json!(true));
+                obj.insert("ok".into(), json!(balancing_target_ok));
                 obj.insert("action".into(), json!(action));
-                obj.insert("dry_run".into(), json!(true));
+                obj.insert("dry_run".into(), json!(dry_run));
                 obj.insert("committed".into(), json!(false));
                 obj.insert("rolled_back".into(), json!(false));
                 obj.insert("can_undo".into(), json!(self.history.can_undo()));
+                if auto_balance_unconfirmed_preview {
+                    obj.insert("confirmation_required".into(), json!(true));
+                    obj.insert("read_only_preview".into(), json!(true));
+                }
             }
             attach_tolerance_meta(&mut payload, tolerance_opt_meta.as_ref(), false);
+            attach_balancing_meta(&mut payload, balancing_report_opt.as_ref());
             return ToolResult::ok(payload);
         }
 
-        if !opt_res.applied {
+        if !opt_res.applied || !balancing_target_ok {
             let mut payload = serde_json::to_value(&opt_res).unwrap_or_default();
             if let Some(obj) = payload.as_object_mut() {
-                obj.insert("ok".into(), json!(true));
+                obj.insert("ok".into(), json!(balancing_target_ok));
                 obj.insert("action".into(), json!(action));
                 obj.insert("dry_run".into(), json!(false));
                 obj.insert("committed".into(), json!(false));
-                obj.insert("rolled_back".into(), json!(false));
+                obj.insert("rolled_back".into(), json!(!balancing_target_ok));
                 obj.insert("can_undo".into(), json!(self.history.can_undo()));
             }
             attach_tolerance_meta(&mut payload, tolerance_opt_meta.as_ref(), false);
+            attach_balancing_meta(&mut payload, balancing_report_opt.as_ref());
             return ToolResult::ok(payload);
         }
 
@@ -15718,7 +16147,7 @@ impl AgentSession {
 
         let mut payload = serde_json::to_value(&opt_res).unwrap_or_default();
         if let Some(obj) = payload.as_object_mut() {
-            obj.insert("ok".into(), json!(!failed));
+            obj.insert("ok".into(), json!(!failed && balancing_target_ok));
             obj.insert("action".into(), json!(action));
             obj.insert("dry_run".into(), json!(false));
             obj.insert("committed".into(), json!(true));
@@ -15727,6 +16156,7 @@ impl AgentSession {
             self.attach_document_provenance_fields(obj);
         }
         attach_tolerance_meta(&mut payload, tolerance_opt_meta.as_ref(), true);
+        attach_balancing_meta(&mut payload, balancing_report_opt.as_ref());
         ToolResult::ok(payload)
     }
 

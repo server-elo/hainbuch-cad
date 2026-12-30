@@ -4028,7 +4028,7 @@ pub struct MonteCarlo3DConfig {
     /// Minimum required process capability index `Cpk` for PASS (e.g. `1.0` or `1.33`).
     #[serde(default = "default_min_req_cpk")]
     pub min_required_cpk: f64,
-    /// Number of deterministic Monte-Carlo trials (`200..=50_000`, default `5_000`).
+    /// Number of deterministic Monte-Carlo trials (`16..=250_000`, default `5_000`).
     #[serde(default = "default_mc_samples")]
     pub sample_count: usize,
     /// Deterministic PRNG seed for 100% reproducible engineering certificates.
@@ -4228,7 +4228,7 @@ pub fn run_3d_tolerance_monte_carlo(cfg: &MonteCarlo3DConfig) -> MonteCarlo3DRep
         }
     }
 
-    let n = cfg.sample_count.clamp(200, 250_000);
+    let n = cfg.sample_count.clamp(16, 250_000);
     let m = cfg.sources.len();
     let mut rng = SplitMix64(if cfg.seed == 0 {
         default_mc_seed()

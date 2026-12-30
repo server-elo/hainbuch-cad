@@ -1860,3 +1860,145 @@ fn broken_view_unbroken_dims_x_offset_section_outer_fillet_no_pcd_pmi_persist_an
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn c19c7_bug15_drawing_date_is_today_and_layout_has_zero_overlap_or_clipping() {
+    // 1. Pure UTC calendar conversion vectors (zero external crates)
+    assert_eq!(unix_days_to_iso_date(0), "1970-01-01");
+    assert_eq!(unix_days_to_iso_date(11_016), "2000-02-29");
+    assert_eq!(unix_days_to_iso_date(19_782), "2024-02-29");
+    let today = current_utc_date_iso();
+    assert!(
+        is_valid_iso_date(&today),
+        "today UTC date must be valid ISO: {today}"
+    );
+    assert_ne!(
+        today, "2026-12-15",
+        "Drawing default date must use real current UTC system date, never hardcoded 2026-12-15"
+    );
+    let def_cfg = DrawingDocument::default();
+    assert_eq!(def_cfg.date_iso, today);
+    assert_ne!(def_cfg.date_iso, "2026-12-15");
+
+    // Existing serialized `.hcdrw` dates MUST still load verbatim!
+    let saved_cfg = DrawingDocument {
+        date_iso: "2025-07-04".into(),
+        ..Default::default()
+    };
+    let json = serde_json::to_string(&saved_cfg).expect("serialize drawing");
+    let loaded = DrawingDocument::from_json_str(&json).expect("deserialize drawing");
+    assert_eq!(loaded.date_iso, "2025-07-04");
+
+    // 2. Geometric non-overlap & sheet-bounds invariants on DN110 (4 PMI GD&T + Hole Table)
+    //    across BOTH ISO A4 Landscape AND ISO A3 Landscape!
+    let dn110_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/spannflansch_dn110.hcad");
+    let doc = PartDocument::load_from_file(&dn110_path).expect("load DN110");
+    let out = doc.rebuild(0.25);
+    let solid = out.solid.as_ref().expect("DN110 solid");
+
+    for (sheet_size, show_holes, min_expected_scale) in [
+        (SheetSize::A4Landscape, false, 0.5),
+        (SheetSize::A4Landscape, true, 0.5),
+        (SheetSize::A3Landscape, false, 1.0),
+        (SheetSize::A3Landscape, true, 1.0),
+    ] {
+        let mut cfg = DrawingDocument::for_part(&doc);
+        cfg.sheet_size = sheet_size;
+        cfg.show_hole_table = show_holes;
+        assert_eq!(cfg.date_iso, today);
+        assert_eq!(cfg.gdt_callouts.len(), 4);
+
+        let drw = generate_drawing(
+            &doc,
+            solid,
+            &out.mesh,
+            &out.mass_props,
+            out.mass_grams,
+            &cfg,
+        );
+        assert!(
+            drw.scale >= min_expected_scale,
+            "{sheet_size:?} (holes={show_holes}): expected scale >= {min_expected_scale}, got {} ({})",
+            drw.scale,
+            drw.scale_label
+        );
+        assert!(
+            drw.svg.contains(&today),
+            "SVG title block must contain today's date {today}"
+        );
+
+        let bounds = compute_drawing_layout_bounds(&drw);
+        // Title block 100% inside sheet border frame (zero clipping!)
+        assert!(
+            bounds.title_block.is_inside(bounds.border),
+            "{sheet_size:?}: title block {:?} clips outside border {:?}",
+            bounds.title_block,
+            bounds.border
+        );
+        let gdt_rect = bounds.gdt_table.expect("DN110 has 4 GD&T callouts");
+        assert!(
+            gdt_rect.is_inside(bounds.border),
+            "{sheet_size:?}: GD&T table {:?} clips outside border {:?}",
+            gdt_rect,
+            bounds.border
+        );
+        assert!(
+            !gdt_rect.overlaps(bounds.title_block),
+            "{sheet_size:?}: GD&T table {:?} overlaps title block {:?}",
+            gdt_rect,
+            bounds.title_block
+        );
+        if let Some(ht_rect) = bounds.hole_table {
+            assert!(
+                ht_rect.is_inside(bounds.border),
+                "{sheet_size:?}: hole table {:?} clips outside border {:?}",
+                ht_rect,
+                bounds.border
+            );
+            assert!(
+                !ht_rect.overlaps(bounds.title_block),
+                "{sheet_size:?}: hole table {:?} overlaps title block {:?}",
+                ht_rect,
+                bounds.title_block
+            );
+            assert!(
+                !ht_rect.overlaps(gdt_rect),
+                "{sheet_size:?}: hole table {:?} overlaps GD&T table {:?}",
+                ht_rect,
+                gdt_rect
+            );
+        }
+
+        // Every view MUST be inside border, disjoint from every other view, AND disjoint from
+        // GD&T table, Hole Table, and Title Block!
+        for (i, (vname, vrect)) in bounds.views.iter().enumerate() {
+            assert!(
+                vrect.is_inside(bounds.border),
+                "{sheet_size:?} (holes={show_holes}): view '{vname}' {vrect:?} clips outside border {:?}",
+                bounds.border
+            );
+            assert!(
+                !vrect.overlaps(bounds.title_block),
+                "{sheet_size:?} (holes={show_holes}): view '{vname}' {vrect:?} overlaps title block {:?}",
+                bounds.title_block
+            );
+            assert!(
+                !vrect.overlaps(gdt_rect),
+                "{sheet_size:?} (holes={show_holes}): view '{vname}' {vrect:?} overlaps GD&T table {gdt_rect:?}"
+            );
+            if let Some(ht_rect) = bounds.hole_table {
+                assert!(
+                    !vrect.overlaps(ht_rect),
+                    "{sheet_size:?} (holes={show_holes}): view '{vname}' {vrect:?} overlaps hole table {ht_rect:?}"
+                );
+            }
+            for (other_name, other_rect) in bounds.views.iter().skip(i + 1) {
+                assert!(
+                    !vrect.overlaps(*other_rect),
+                    "{sheet_size:?} (holes={show_holes}): view '{vname}' {vrect:?} overlaps view '{other_name}' {other_rect:?}"
+                );
+            }
+        }
+    }
+}
