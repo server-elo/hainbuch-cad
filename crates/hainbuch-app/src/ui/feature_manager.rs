@@ -130,6 +130,7 @@ pub fn try_move_feature_with_undo(
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn draw_feature_manager(
     ctx: &egui::Context,
     ctrl: &mut DocumentController,
@@ -137,6 +138,26 @@ pub fn draw_feature_manager(
     panel_visible: &mut bool,
     body_selected: bool,
     selected_faces: &[u32],
+) -> FeatureTreeAction {
+    draw_feature_manager_with_status(
+        ctx,
+        ctrl,
+        state,
+        panel_visible,
+        body_selected,
+        selected_faces,
+        false,
+    )
+}
+
+pub fn draw_feature_manager_with_status(
+    ctx: &egui::Context,
+    ctrl: &mut DocumentController,
+    state: &mut FeatureManagerState,
+    panel_visible: &mut bool,
+    body_selected: bool,
+    selected_faces: &[u32],
+    has_active_error: bool,
 ) -> FeatureTreeAction {
     let mut action = FeatureTreeAction::None;
     state.hovered_plane = None;
@@ -216,7 +237,14 @@ pub fn draw_feature_manager(
             });
             ui.separator();
 
-            action = draw_feature_manager_contents(ui, ctrl, state, body_selected, selected_faces);
+            action = draw_feature_manager_contents_with_status(
+                ui,
+                ctrl,
+                state,
+                body_selected,
+                selected_faces,
+                has_active_error,
+            );
         });
 
     action
@@ -224,12 +252,27 @@ pub fn draw_feature_manager(
 
 /// Renders the inner body of the hierarchical Hainbuch CAD FeatureManager tree inside any `egui::Ui`
 /// (reused by both the standalone left panel and the unified 4-tab Manager).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn draw_feature_manager_contents(
     ui: &mut egui::Ui,
     ctrl: &mut DocumentController,
     state: &mut FeatureManagerState,
     body_selected: bool,
     selected_faces: &[u32],
+) -> FeatureTreeAction {
+    draw_feature_manager_contents_with_status(ui, ctrl, state, body_selected, selected_faces, false)
+}
+
+/// Renders the inner body of the hierarchical Hainbuch CAD FeatureManager tree with explicit
+/// `has_active_error` propagation so the footer never prints a misleading green OK banner after
+/// a failed action, on an empty document, or when no active 3D solid exists.
+pub fn draw_feature_manager_contents_with_status(
+    ui: &mut egui::Ui,
+    ctrl: &mut DocumentController,
+    state: &mut FeatureManagerState,
+    body_selected: bool,
+    selected_faces: &[u32],
+    has_active_error: bool,
 ) -> FeatureTreeAction {
     let mut action = FeatureTreeAction::None;
     state.hovered_plane = None;
@@ -413,7 +456,7 @@ pub fn draw_feature_manager_contents(
         if ui
             .small_button("CSV importieren")
             .on_hover_text(
-                "Konfigurationen & Parameter aus CSV-Tabelle off-live pruefen und importieren",
+                "Konfigurationen & Parameter aus CSV-Tabelle off-live prüfen und importieren",
             )
             .clicked()
         {
@@ -428,7 +471,7 @@ pub fn draw_feature_manager_contents(
         ui.label(RichText::new("Rollback:").strong().small().color(CAD_NAVY));
         if ui
             .add_enabled(current_limit > 0, egui::Button::new("<").small())
-            .on_hover_text("Ein Feature zurueckrollen")
+            .on_hover_text("Ein Feature zurückrollen")
             .clicked()
         {
             let _ = apply_rollback_with_undo(ctrl, current_limit - 1);
@@ -580,12 +623,12 @@ pub fn draw_feature_manager_contents(
                         ui,
                         "fm_sec_bodies",
                         CadIcon::SolidBody,
-                        &format!("{} ({body_cnt})", t("Volumenkoerper", "Solid Bodies")),
+                        &format!("{} ({body_cnt})", t("Volumenkörper", "Solid Bodies")),
                         body_cnt > 0,
                         |ui| {
                             if body_cnt > 0 {
                                 let status_lbl = format!(
-                                    "Koerper 1 ({}F / {}E, {:.1} cm³)",
+                                    "Körper 1 ({}F / {}E, {:.1} cm³)",
                                     ctrl.mass_props.num_faces,
                                     ctrl.mass_props.num_edges,
                                     ctrl.mass_props.volume_mm3 / 1000.0
@@ -600,7 +643,7 @@ pub fn draw_feature_manager_contents(
                                     let resp = ui
                                         .selectable_label(body_selected, status_lbl)
                                         .on_hover_text(format!(
-                                            "Volumen: {:.2} mm³ | Oberflaeche: {:.1} mm² | Masse: {mass_tip}\nKlicken zum Markieren im 3D-Viewport",
+                                            "Volumen: {:.2} mm³ | Oberfläche: {:.1} mm² | Masse: {mass_tip}\nKlicken zum Markieren im 3D-Viewport",
                                             ctrl.mass_props.volume_mm3,
                                             ctrl.mass_props.surface_area_mm2,
                                         ));
@@ -611,7 +654,7 @@ pub fn draw_feature_manager_contents(
                             } else {
                                 ui.label(
                                     RichText::new(t(
-                                        "(Kein aktiver Volumenkoerper)",
+                                        "(Kein aktiver Volumenkörper)",
                                         "(No active solid body)",
                                     ))
                                     .small()
@@ -730,13 +773,13 @@ pub fn draw_feature_manager_contents(
                         ui,
                         "fm_sec_threads",
                         CadIcon::Thread,
-                        &format!("{} ({tk_count})", t("Gewinde & Raendel", "Threads & Knurls")),
+                        &format!("{} ({tk_count})", t("Gewinde & Rändel", "Threads & Knurls")),
                         tk_count > 0 || !heuristic_hints.is_empty(),
                         |ui| {
                             if tk_count == 0 {
                                 ui.label(
                                     RichText::new(t(
-                                        "(Keine verifizierten Gewinde oder Raendel)",
+                                        "(Keine verifizierten Gewinde oder Rändel)",
                                         "(No verified threads or knurls)",
                                     ))
                                     .small()
@@ -749,10 +792,10 @@ pub fn draw_feature_manager_contents(
                                         ThreadDetectionSource::Modeled3DHelix => "3D-Helix",
                                         ThreadDetectionSource::IsoCoreDrillMatch => "Kernloch",
                                         ThreadDetectionSource::IsoExternalNominalMatch => {
-                                            "Aussen-ISO"
+                                            "Außen-ISO"
                                         }
                                     };
-                                    let io_tag = if t.is_internal { "Innen" } else { "Aussen" };
+                                    let io_tag = if t.is_internal { "Innen" } else { "Außen" };
                                     let pitch_s = format!("{:.2}", t.pitch_mm)
                                         .trim_end_matches('0')
                                         .trim_end_matches('.')
@@ -764,7 +807,7 @@ pub fn draw_feature_manager_contents(
                                         t.designation, pitch_s
                                     );
                                     let tip = format!(
-                                        "Verifiziertes Gewinde (autoritativ): {} | Nenn-Ø {:.2} mm | Steigung {:.2} mm | Kern-Ø {:.2} mm\nLaenge: {:.1} mm | Flaeche #{} | Konfidenz: {:.0}%\nKlicken zum Markieren im 3D-Viewport",
+                                        "Verifiziertes Gewinde (autoritativ): {} | Nenn-Ø {:.2} mm | Steigung {:.2} mm | Kern-Ø {:.2} mm\nLänge: {:.1} mm | Fläche #{} | Konfidenz: {:.0}%\nKlicken zum Markieren im 3D-Viewport",
                                         t.designation,
                                         t.nominal_dia_mm,
                                         t.pitch_mm,
@@ -792,7 +835,7 @@ pub fn draw_feature_manager_contents(
                                         k.face_id != 0 && selected_faces.contains(&k.face_id);
                                     let lbl = format!("{} (Ø{:.1})", k.callout, k.diameter_mm);
                                     let tip = format!(
-                                        "Raendel: {} | Ø{:.2} mm | Laenge {:.1} mm | Flaeche #{}",
+                                        "Rändel: {} | Ø{:.2} mm | Länge {:.1} mm | Fläche #{}",
                                         k.callout, k.diameter_mm, k.length_mm, k.face_id
                                     );
                                     let resp = ui
@@ -829,7 +872,7 @@ pub fn draw_feature_manager_contents(
                                         h.designation, pitch_s, h.core_dia_mm
                                     );
                                     let tip = format!(
-                                        "Heuristischer Kernloch-Hinweis (kein verifiziertes Gewinde)!\nWird NICHT als Gewinde in Zeichnung (SVG/PDF/DXF), STEP AP242 oder CAM-Gewindeschneiden exportiert.\nFlaeche #{} | Kern-/Zylinder-Ø {:.2} mm",
+                                        "Heuristischer Kernloch-Hinweis (kein verifiziertes Gewinde)!\nWird NICHT als Gewinde in Zeichnung (SVG/PDF/DXF), STEP AP242 oder CAM-Gewindeschneiden exportiert.\nFläche #{} | Kern-/Zylinder-Ø {:.2} mm",
                                         h.face_id, h.core_dia_mm
                                     );
                                     let resp = ui
@@ -1070,7 +1113,7 @@ pub fn draw_feature_manager_contents(
                         }
                     }
 
-                    // Diagnostics summary inside tree footer
+                    // Diagnostics & honest build-status summary inside tree footer
                     if !ctrl.diagnostics.is_empty() {
                         ui.separator();
                         ui.label(
@@ -1085,6 +1128,30 @@ pub fn draw_feature_manager_contents(
                                     .small(),
                             );
                         }
+                    } else if has_active_error {
+                        ui.separator();
+                        ui.label(
+                            RichText::new(
+                                "[!] Letzte Aktion fehlgeschlagen — Dokument unverändert",
+                            )
+                            .small()
+                            .strong()
+                            .color(HAINBUCH_RED),
+                        );
+                    } else if ctrl.doc.features.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Bereit (leeres Dokument — noch keine Features)")
+                                .small()
+                                .color(CAD_MUTED),
+                        );
+                    } else if ctrl.solid.is_none() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Hinweis: Kein aktiver 3D-Volumenkörper aufgebaut")
+                                .small()
+                                .color(CAD_AMBER),
+                        );
                     } else {
                         ui.add_space(6.0);
                         ui.label(
@@ -1108,7 +1175,7 @@ pub fn draw_feature_manager_contents(
             Ok(cascaded) => {
                 if !cascaded.is_empty() {
                     action = FeatureTreeAction::Toast(format!(
-                        "Feature #{fid} + {} abhaengige Kinder unterdrueckt",
+                        "Feature #{fid} + {} abhängige Kinder unterdrückt",
                         cascaded.len()
                     ));
                 }
@@ -1143,7 +1210,7 @@ pub fn draw_feature_manager_contents(
                 }
                 state.multi_selected.retain(|&x| x != did);
                 need_rebuild = true;
-                action = FeatureTreeAction::Toast(format!("Feature #{did} geloescht"));
+                action = FeatureTreeAction::Toast(format!("Feature #{did} gelöscht"));
             }
             Err(msg) => action = FeatureTreeAction::Toast(msg),
         }
@@ -1223,7 +1290,7 @@ fn draw_rollback_bar(
         CAD_NAVY,
     );
     bar_resp.on_hover_text(
-        "Rollback-Leiste nach oben/unten ziehen, um Features temporaer zurueckzurollen",
+        "Rollback-Leiste nach oben/unten ziehen, um Features temporär zurückzurollen",
     );
 }
 
@@ -1298,7 +1365,7 @@ fn draw_feature_row(
             let mut sup_chk = !suppressed;
             if ui
                 .checkbox(&mut sup_chk, "")
-                .on_hover_text("Aktiv / Unterdrueckt")
+                .on_hover_text("Aktiv / Unterdrückt")
                 .changed()
             {
                 *suppress_op = Some((feat_id, !sup_chk));
@@ -1335,13 +1402,13 @@ fn draw_feature_row(
 
             let mut tooltip = if let FeatureKind::Sketch3D { ref sketch } = ctrl.doc.features[idx].kind {
                 format!(
-                    "3D-Skizze #{feat_id} | {} Element(e), Laenge {:.1} mm | Eltern: {n_parents} | Kinder: {n_children}\nKlick: Im PropertyManager bearbeiten | Rechtsklick: Menue",
+                    "3D-Skizze #{feat_id} | {} Element(e), Länge {:.1} mm | Eltern: {n_parents} | Kinder: {n_children}\nKlick: Im PropertyManager bearbeiten | Rechtsklick: Menü",
                     sketch.entities.len(),
                     sketch.total_length_mm()
                 )
             } else {
                 format!(
-                    "Feature #{feat_id} | Eltern: {n_parents} | Kinder: {n_children}\nDoppelklick: Umbenennen/Skizze | Ziehen: Sortieren | Rechtsklick: Menue"
+                    "Feature #{feat_id} | Eltern: {n_parents} | Kinder: {n_children}\nDoppelklick: Umbenennen/Skizze | Ziehen: Sortieren | Rechtsklick: Menü"
                 )
             };
             if let Some(msgs) = feat_diags {
@@ -1409,7 +1476,7 @@ fn draw_feature_row(
                     }
                     ui.horizontal(|ui| {
                         draw_inline_icon(ui, CadIcon::EditPlane, 14.0, None);
-                        if ui.button("Skizzenebene aendern...").clicked() {
+                        if ui.button("Skizzenebene ändern...").clicked() {
                             state.selected_feature = Some(feat_id);
                             action = FeatureTreeAction::EditSketchPlane(feat_id);
                             ui.close_menu();
@@ -1421,7 +1488,7 @@ fn draw_feature_row(
                         action = FeatureTreeAction::NewSketchOnRefPlane(feat_id);
                         ui.close_menu();
                     }
-                    if ui.button("Abhaengige Versatz-Ebene...").clicked() {
+                    if ui.button("Abhängige Versatz-Ebene...").clicked() {
                         action = FeatureTreeAction::NewOffsetPlaneFromFeature(feat_id);
                         ui.close_menu();
                     }
@@ -1468,7 +1535,7 @@ fn draw_feature_row(
                     .button(if suppressed {
                         "Aktivieren"
                     } else {
-                        "Unterdruecken (mit Kindern)"
+                        "Unterdrücken (mit Kindern)"
                     })
                     .clicked()
                 {
@@ -1489,7 +1556,7 @@ fn draw_feature_row(
                     ui.close_menu();
                 }
                 ui.menu_button("Ordner zuweisen", |ui| {
-                    for preset in ["Grundkoerper", "Bohrungen", "Verrundungen", "Referenzen"] {
+                    for preset in ["Grundkörper", "Bohrungen", "Verrundungen", "Referenzen"] {
                         if ui.button(preset).clicked() {
                             *assign_folder_op = Some((feat_id, Some(preset.to_string())));
                             ui.close_menu();
@@ -1502,7 +1569,7 @@ fn draw_feature_row(
                 });
                 ui.separator();
                 if ui
-                    .button(RichText::new("Loeschen").color(HAINBUCH_RED))
+                    .button(RichText::new("Löschen").color(HAINBUCH_RED))
                     .clicked()
                 {
                     *delete_id = Some(feat_id);
@@ -1740,6 +1807,146 @@ mod tests {
         assert_eq!(
             hainbuch_core::evidence::ContentHash::from_json(&ctrl.doc),
             doc_hash_before
+        );
+    }
+
+    #[test]
+    fn feature_manager_footer_honestly_reflects_diagnostics_active_error_empty_missing_solid_and_ok(
+    ) {
+        fn collect_colored_texts(out: &egui::FullOutput) -> Vec<(String, Color32)> {
+            fn walk(shape: &egui::Shape, acc: &mut Vec<(String, Color32)>) {
+                match shape {
+                    egui::Shape::Text(ts) => {
+                        let col = ts
+                            .galley
+                            .job
+                            .sections
+                            .first()
+                            .map(|s| s.format.color)
+                            .filter(|c| *c != Color32::PLACEHOLDER)
+                            .unwrap_or(ts.fallback_color);
+                        acc.push((ts.galley.text().to_string(), col));
+                    }
+                    egui::Shape::Vec(list) => {
+                        for s in list {
+                            walk(s, acc);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut acc = Vec::new();
+            for clipped in &out.shapes {
+                walk(&clipped.shape, &mut acc);
+            }
+            acc
+        }
+
+        fn render_footer(
+            ctrl: &mut DocumentController,
+            has_active_error: bool,
+        ) -> Vec<(String, Color32)> {
+            let ctx = egui::Context::default();
+            let mut state = FeatureManagerState::default();
+            let mut visible = true;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 1400.0))),
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |ctx| {
+                let _ = draw_feature_manager_with_status(
+                    ctx,
+                    ctrl,
+                    &mut state,
+                    &mut visible,
+                    false,
+                    &[],
+                    has_active_error,
+                );
+            });
+            collect_colored_texts(&out)
+        }
+
+        // 1. Valid built doc with no error -> GREEN OK
+        let mut valid_ctrl = DocumentController::new(PartDocument::sample_hainbuch_flange());
+        assert!(valid_ctrl.diagnostics.is_empty());
+        assert!(valid_ctrl.solid.is_some());
+        let texts_ok = render_footer(&mut valid_ctrl, false);
+        assert!(
+            texts_ok
+                .iter()
+                .any(|(t, c)| t == "OK: Alle Features ohne Fehler aufgebaut" && *c == CAD_GREEN),
+            "Valid built doc must render green OK: {texts_ok:?}"
+        );
+
+        // 2. Active error on valid doc -> RED warning, NEVER green OK!
+        let texts_err = render_footer(&mut valid_ctrl, true);
+        assert!(
+            texts_err.iter().any(|(t, c)| {
+                t == "[!] Letzte Aktion fehlgeschlagen — Dokument unverändert" && *c == HAINBUCH_RED
+            }),
+            "Active error must render red footer banner: {texts_err:?}"
+        );
+        assert!(
+            !texts_err
+                .iter()
+                .any(|(t, _)| t.contains("OK: Alle Features")),
+            "Active error must NEVER show green OK: {texts_err:?}"
+        );
+
+        // 3. Diagnostics present -> RED Diagnose, NEVER green OK!
+        valid_ctrl
+            .diagnostics
+            .push(hainbuch_core::FeatureDiagnostic::error(
+                1,
+                hainbuch_core::DiagCode::InvalidParameter,
+                "Test-Diagnosefehler",
+            ));
+        let texts_diag = render_footer(&mut valid_ctrl, false);
+        assert!(
+            texts_diag
+                .iter()
+                .any(|(t, c)| t.contains("[!] Diagnose (1):") && *c == HAINBUCH_RED),
+            "Diagnostics must render red Diagnose banner: {texts_diag:?}"
+        );
+        assert!(
+            !texts_diag
+                .iter()
+                .any(|(t, _)| t.contains("OK: Alle Features")),
+            "Diagnostics must NEVER show green OK: {texts_diag:?}"
+        );
+
+        // 4. Empty doc -> MUTED neutral ready text, NEVER green OK!
+        let mut empty_ctrl = DocumentController::new(PartDocument::empty("Leeres Teil"));
+        let texts_empty = render_footer(&mut empty_ctrl, false);
+        assert!(
+            texts_empty.iter().any(|(t, c)| {
+                t == "Bereit (leeres Dokument — noch keine Features)" && *c == CAD_MUTED
+            }),
+            "Empty doc must render muted neutral footer: {texts_empty:?}"
+        );
+        assert!(
+            !texts_empty
+                .iter()
+                .any(|(t, _)| t.contains("OK: Alle Features")),
+            "Empty doc must NEVER show green OK: {texts_empty:?}"
+        );
+
+        // 5. Non-empty features without an active 3D solid -> AMBER notice, NEVER green OK!
+        let mut no_solid_ctrl = DocumentController::new(PartDocument::sample_hainbuch_flange());
+        no_solid_ctrl.solid = None;
+        let texts_no_solid = render_footer(&mut no_solid_ctrl, false);
+        assert!(
+            texts_no_solid.iter().any(|(t, c)| {
+                t == "Hinweis: Kein aktiver 3D-Volumenkörper aufgebaut" && *c == CAD_AMBER
+            }),
+            "Missing solid must render amber notice: {texts_no_solid:?}"
+        );
+        assert!(
+            !texts_no_solid
+                .iter()
+                .any(|(t, _)| t.contains("OK: Alle Features")),
+            "Missing solid must NEVER show green OK: {texts_no_solid:?}"
         );
     }
 }

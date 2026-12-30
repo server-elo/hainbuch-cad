@@ -11,7 +11,20 @@ pub mod status_bar;
 pub mod task_pane;
 pub mod theme;
 
+#[allow(unused_imports)]
+pub use dialogs::{
+    draw_async_file_load_overlay, draw_second_instance_warning_modal, draw_unsaved_changes_modal,
+    SecondInstanceChoice, UnsavedChangesChoice, UnsavedPromptChoice, UnsavedPromptReason,
+};
+#[allow(unused_imports)]
+pub use i18n::{
+    display_version_about_subtitle, display_version_about_title, display_version_badge,
+    display_version_badge_compact, localize_error_message_de, UI_CANDIDATE_VERSION,
+    UI_CARGO_VERSION, UI_CYCLE_TAG,
+};
 pub use i18n::{tr, UiLanguage, UnitSystem};
+#[allow(unused_imports)]
+pub use status_bar::{draw_status_bar_with_level, StatusToastLevel};
 pub use theme::ThemeMode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

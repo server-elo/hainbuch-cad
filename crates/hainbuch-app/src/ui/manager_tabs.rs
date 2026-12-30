@@ -7,7 +7,7 @@
 use crate::commands::PendingFeatureCmd;
 use crate::document::DocumentController;
 use crate::ui::feature_manager::{
-    draw_feature_manager_contents, FeatureManagerState, FeatureTreeAction,
+    draw_feature_manager_contents_with_status, FeatureManagerState, FeatureTreeAction,
 };
 use crate::ui::icons::{draw_icon_chip, draw_inline_icon, paint_cad_icon, CadIcon};
 use crate::ui::property_manager::{draw_property_manager_contents, PropertyAction};
@@ -676,6 +676,7 @@ pub fn next_duplicate_config_name(base: &str, existing: &[PartConfiguration]) ->
 }
 
 /// Renders the unified Hainbuch CAD left 4-tab Manager (`Baum`, `Eigensch.`, `Konfig.`, `DimXpert`).
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub fn draw_left_manager_panel(
     ctx: &egui::Context,
@@ -687,6 +688,35 @@ pub fn draw_left_manager_panel(
     section: &mut SectionViewManager,
     config_state: &mut ConfigManagerState,
     dimxpert: &mut DimXpertState,
+) -> LeftManagerOutput {
+    draw_left_manager_panel_with_status(
+        ctx,
+        ctrl,
+        panels,
+        tree_state,
+        pending_cmd,
+        selection,
+        section,
+        config_state,
+        dimxpert,
+        false,
+    )
+}
+
+/// Renders the unified Hainbuch CAD left 4-tab Manager with explicit `has_active_error` propagation
+/// into the FeatureManager footer so failed actions never display a misleading green OK banner.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_left_manager_panel_with_status(
+    ctx: &egui::Context,
+    ctrl: &mut DocumentController,
+    panels: &mut PanelVisibility,
+    tree_state: &mut FeatureManagerState,
+    pending_cmd: &mut Option<PendingFeatureCmd>,
+    selection: &SelectionEngine,
+    section: &mut SectionViewManager,
+    config_state: &mut ConfigManagerState,
+    dimxpert: &mut DimXpertState,
+    has_active_error: bool,
 ) -> LeftManagerOutput {
     let mut out = LeftManagerOutput::default();
     tree_state.hovered_plane = None;
@@ -736,7 +766,7 @@ pub fn draw_left_manager_panel(
                             is_active,
                             show_badge,
                             true,
-                            &format!("{} oeffnen", left_tab_label(tab)),
+                            &format!("{} öffnen", left_tab_label(tab)),
                         );
                         if resp.clicked() {
                             panels.select_left_tab(tab);
@@ -846,7 +876,7 @@ pub fn draw_left_manager_panel(
                             "ConfigurationManager (Varianten & Design Table)"
                         }
                         LeftManagerTab::DimXpertManager => {
-                            "Toleranz-Manager (ISO-Toleranzen, Bezuege & Gewinde)"
+                            "Toleranz-Manager (ISO-Toleranzen, Bezüge & Gewinde)"
                         }
                     });
                     if is_active {
@@ -888,12 +918,13 @@ pub fn draw_left_manager_panel(
             // Active tab contents
             match effective_left_tab(panels.active_left_tab, has_pending) {
                 LeftManagerTab::FeatureManager => {
-                    out.tree_action = draw_feature_manager_contents(
+                    out.tree_action = draw_feature_manager_contents_with_status(
                         ui,
                         ctrl,
                         tree_state,
                         selection.body_selected,
                         &selection.selected_faces,
+                        has_active_error,
                     );
                 }
                 LeftManagerTab::PropertyManager => {

@@ -38,7 +38,7 @@ pub const APPEARANCE_PRESETS: [AppearancePreset; 8] = [
         material_hint: Some(MaterialKind::AlloySteel42CrMo4),
     },
     AppearancePreset {
-        name: "Edelstahl gebuerstet",
+        name: "Edelstahl gebürstet",
         rgb: [0.78, 0.80, 0.82],
         metallic: 0.92,
         roughness: 0.34,
@@ -332,7 +332,7 @@ pub fn draw_task_pane(
                     (
                         TaskPaneTab::Appearances,
                         t(
-                            "Erscheinungsbilder (PBR Oberflaechen)",
+                            "Erscheinungsbilder (PBR Oberflächen)",
                             "Appearances (PBR Materials)",
                         ),
                     ),
@@ -449,7 +449,7 @@ fn draw_design_library_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> Task
     let items = state.filtered_library_items();
     if items.is_empty() {
         ui.label(
-            RichText::new("Keine Norm-Bausteine fuer diesen Suchbegriff gefunden.")
+            RichText::new("Keine Norm-Bausteine für diesen Suchbegriff gefunden.")
                 .small()
                 .color(CAD_MUTED),
         );
@@ -497,10 +497,10 @@ fn draw_design_library_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> Task
                                 ui.horizontal(|ui| {
                                     if ui
                                         .small_button(
-                                            RichText::new("+ Einfuegen").strong().color(CAD_GREEN),
+                                            RichText::new("+ Einfügen").strong().color(CAD_GREEN),
                                         )
                                         .on_hover_text(format!(
-                                            "{} in das aktuelle Bauteil einfuegen",
+                                            "{} in das aktuelle Bauteil einfügen",
                                             it.name_de
                                         ))
                                         .clicked()
@@ -623,7 +623,7 @@ fn draw_toolbox_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskPaneAct
                         ui.horizontal_wrapped(|ui| {
                             if ui
                                 .small_button(
-                                    RichText::new("Als Teil oeffnen").strong().color(CAD_GREEN),
+                                    RichText::new("Als Teil öffnen").strong().color(CAD_GREEN),
                                 )
                                 .on_hover_text("Normteil als neues aktives 3D-Bauteil erzeugen")
                                 .clicked()
@@ -634,7 +634,7 @@ fn draw_toolbox_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskPaneAct
                                 .small_button(
                                     RichText::new("+ In Baugruppe").strong().color(CAD_BLUE),
                                 )
-                                .on_hover_text("Normteil direkt in die aktive Baugruppe einfuegen")
+                                .on_hover_text("Normteil direkt in die aktive Baugruppe einfügen")
                                 .clicked()
                             {
                                 action = TaskPaneAction::InsertToolboxIntoAssembly(spec.clone());
@@ -711,7 +711,7 @@ fn draw_file_explorer_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskP
                                 false,
                                 RichText::new(&entry.name).small().strong().color(CAD_NAVY),
                             )
-                            .on_hover_text(format!("Ordner oeffnen: {}", entry.path.display()));
+                            .on_hover_text(format!("Ordner öffnen: {}", entry.path.display()));
                         if resp.clicked() {
                             nav_target = Some(entry.path.clone());
                         }
@@ -739,7 +739,7 @@ fn draw_file_explorer_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskP
                                 if is_step_like {
                                     "Importieren"
                                 } else {
-                                    "Oeffnen"
+                                    "Öffnen"
                                 }
                             ));
                         if resp.clicked() {
@@ -765,7 +765,7 @@ fn draw_appearances_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskPan
     let mut action = TaskPaneAction::None;
 
     ui.label(
-        RichText::new("PBR-Oberflaechen (1-Klick Zuweisung):")
+        RichText::new("PBR-Oberflächen (1-Klick Zuweisung):")
             .small()
             .color(CAD_MUTED),
     );
@@ -918,7 +918,7 @@ fn draw_versions_pdm_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskPa
         ui.add_space(4.0);
         ui.label(
             RichText::new(t(
-                "Initialisiert ein lokales Git-PDM Repository fuer Revisionsstaende & 1-Klick 3D-Diff.",
+                "Initialisiert ein lokales Git-PDM Repository für Revisionsstände & 1-Klick 3D-Diff.",
                 "Initializes a local Git-PDM repository for CAD revisions & 1-click 3D diff.",
             ))
             .small()
@@ -942,7 +942,7 @@ fn draw_versions_pdm_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskPa
     );
     ui.add(
         egui::TextEdit::singleline(&mut state.pdm_commit_msg)
-            .hint_text(t("Aenderungsbeschreibung...", "Revision note..."))
+            .hint_text(t("Änderungsbeschreibung...", "Revision note..."))
             .desired_width(f32::INFINITY),
     );
     ui.horizontal(|ui| {
@@ -989,7 +989,7 @@ fn draw_versions_pdm_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskPa
             if state.pdm_status.revisions.is_empty() {
                 ui.label(
                     RichText::new(t(
-                        "Noch keine Commits fuer diese Datei.",
+                        "Noch keine Commits für diese Datei.",
                         "No commits recorded for this file yet.",
                     ))
                     .small()
@@ -1049,7 +1049,7 @@ mod tests {
         assert_eq!(presets.len(), 8);
         let expected_names = [
             "Stahl blank",
-            "Edelstahl gebuerstet",
+            "Edelstahl gebürstet",
             "Aluminium eloxiert",
             "Messing poliert",
             "Titan matt",

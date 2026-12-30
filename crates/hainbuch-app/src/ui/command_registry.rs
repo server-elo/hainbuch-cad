@@ -34,7 +34,7 @@ impl CommandCategory {
             (Self::Sketch, UiLanguage::En) => "Sketch",
             (Self::SheetMetal, UiLanguage::De) => "Blech",
             (Self::SheetMetal, UiLanguage::En) => "Sheet Metal",
-            (Self::Surface, UiLanguage::De) => "Flaechen",
+            (Self::Surface, UiLanguage::De) => "Flächen",
             (Self::Surface, UiLanguage::En) => "Surfaces",
             (Self::Evaluate, UiLanguage::De) => "Auswerten",
             (Self::Evaluate, UiLanguage::En) => "Evaluate",
@@ -107,13 +107,13 @@ impl CommandEntry {
     pub fn disabled_reason(&self, ctx: &RibbonContext, lang: UiLanguage) -> Option<&'static str> {
         if self.requires_solid && !ctx.has_solid {
             return Some(match lang {
-                UiLanguage::De => "Benoetigt zuerst einen 3D-Volumenkoerper",
+                UiLanguage::De => "Benötigt zuerst einen 3D-Volumenkörper",
                 UiLanguage::En => "Requires an existing 3D solid body",
             });
         }
         if self.requires_sketch && !ctx.can_extrude() {
             return Some(match lang {
-                UiLanguage::De => "Benoetigt zuerst eine 2D-Skizze",
+                UiLanguage::De => "Benötigt zuerst eine 2D-Skizze",
                 UiLanguage::En => "Requires an existing 2D sketch",
             });
         }
@@ -212,9 +212,16 @@ pub static COMMAND_CATALOG: &[CommandEntry] = &[
     },
     CommandEntry {
         id: "feature.shell",
-        label_de: "Wandstaerke (Shell)",
+        label_de: "Wandstärke (Shell)",
         label_en: "Shell",
-        synonyms: &["shell", "hollow", "wandstaerke", "aushoehlen", "wall"],
+        synonyms: &[
+            "shell",
+            "hollow",
+            "wandstaerke",
+            "wandstärke",
+            "aushoehlen",
+            "wall",
+        ],
         shortcut: None,
         category: CommandCategory::Modeling,
         icon: CadIcon::Shell,
@@ -287,9 +294,9 @@ pub static COMMAND_CATALOG: &[CommandEntry] = &[
     },
     CommandEntry {
         id: "feature.knurl",
-        label_de: "Raendelung (DIN 82)",
+        label_de: "Rändelung (DIN 82)",
         label_en: "Knurl (DIN 82)",
-        synonyms: &["knurl", "raendel", "din82", "grip"],
+        synonyms: &["knurl", "raendel", "rändel", "din82", "grip"],
         shortcut: None,
         category: CommandCategory::Modeling,
         icon: CadIcon::Knurl,
@@ -315,9 +322,15 @@ pub static COMMAND_CATALOG: &[CommandEntry] = &[
     },
     CommandEntry {
         id: "feature.draft",
-        label_de: "Formschraege (Draft)",
+        label_de: "Formschräge (Draft)",
         label_en: "Draft",
-        synonyms: &["draft", "taper", "formschraege", "entformung"],
+        synonyms: &[
+            "draft",
+            "taper",
+            "formschraege",
+            "formschräge",
+            "entformung",
+        ],
         shortcut: None,
         category: CommandCategory::Modeling,
         icon: CadIcon::Draft,
@@ -329,9 +342,9 @@ pub static COMMAND_CATALOG: &[CommandEntry] = &[
     },
     CommandEntry {
         id: "feature.mirror",
-        label_de: "Koerper spiegeln",
+        label_de: "Körper spiegeln",
         label_en: "Mirror Body",
-        synonyms: &["mirror", "spiegeln", "symmetrie"],
+        synonyms: &["mirror", "spiegeln", "symmetrie", "körper"],
         shortcut: None,
         category: CommandCategory::Modeling,
         icon: CadIcon::Mirror,
@@ -373,12 +386,13 @@ pub static COMMAND_CATALOG: &[CommandEntry] = &[
     },
     CommandEntry {
         id: "feature.move_face",
-        label_de: "Flaeche verschieben (Direct Edit)",
+        label_de: "Fläche verschieben (Direct Edit)",
         label_en: "Move Face (Direct Edit)",
         synonyms: &[
             "move face",
             "direct edit",
             "flaeche verschieben",
+            "fläche verschieben",
             "push pull",
         ],
         shortcut: None,
@@ -392,9 +406,14 @@ pub static COMMAND_CATALOG: &[CommandEntry] = &[
     },
     CommandEntry {
         id: "feature.delete_face",
-        label_de: "Flaeche loeschen / Defeature",
+        label_de: "Fläche löschen / Defeature",
         label_en: "Delete Face / Defeature",
-        synonyms: &["delete face", "defeature", "flaeche loeschen"],
+        synonyms: &[
+            "delete face",
+            "defeature",
+            "flaeche loeschen",
+            "fläche löschen",
+        ],
         shortcut: None,
         category: CommandCategory::Surface,
         icon: CadIcon::DeleteFace,
@@ -465,9 +484,9 @@ pub static COMMAND_CATALOG: &[CommandEntry] = &[
     // --- Edit / Rebuild ---
     CommandEntry {
         id: "edit.undo",
-        label_de: "Rueckgaengig (Undo)",
+        label_de: "Rückgängig (Undo)",
         label_en: "Undo",
-        synonyms: &["undo", "rueckgaengig", "zurueck"],
+        synonyms: &["undo", "rueckgaengig", "rückgängig", "zurueck", "zurück"],
         shortcut: Some("Ctrl+Z"),
         category: CommandCategory::Modeling,
         icon: CadIcon::Undo,
@@ -646,9 +665,9 @@ pub static COMMAND_CATALOG: &[CommandEntry] = &[
     },
     CommandEntry {
         id: "view.curvature",
-        label_de: "Flaechenkruemmung (Curvature Shader)",
+        label_de: "Flächenkrümmung (Curvature Shader)",
         label_en: "Surface Curvature Analysis",
-        synonyms: &["curvature", "kruemmung", "gauss", "shader"],
+        synonyms: &["curvature", "kruemmung", "krümmung", "gauss", "shader"],
         shortcut: None,
         category: CommandCategory::View,
         icon: CadIcon::DisplayShaded,
@@ -767,9 +786,17 @@ pub static COMMAND_CATALOG: &[CommandEntry] = &[
     },
     CommandEntry {
         id: "workspace.openfoam",
-        label_de: "OpenFOAM CFD (KSS / Spaene / Windage)",
+        label_de: "OpenFOAM CFD (KSS / Späne / Windage)",
         label_en: "OpenFOAM CFD Coolant Lab",
-        synonyms: &["openfoam", "cfd", "kss", "kuehlmittel", "stroemung"],
+        synonyms: &[
+            "openfoam",
+            "cfd",
+            "kss",
+            "kuehlmittel",
+            "kühlmittel",
+            "stroemung",
+            "strömung",
+        ],
         shortcut: None,
         category: CommandCategory::Workspace,
         icon: CadIcon::Fem,
@@ -822,10 +849,10 @@ pub static COMMAND_CATALOG: &[CommandEntry] = &[
     },
     CommandEntry {
         id: "file.open",
-        label_de: "Oeffnen (.hcad)",
+        label_de: "Öffnen (.hcad)",
         label_en: "Open (.hcad)",
-        synonyms: &["open", "oeffnen", "laden"],
-        shortcut: None,
+        synonyms: &["open", "oeffnen", "öffnen", "laden"],
+        shortcut: Some("Ctrl+O"),
         category: CommandCategory::File,
         icon: CadIcon::Open,
         requires_solid: false,
@@ -1206,11 +1233,11 @@ mod tests {
         assert!(!fillet.is_enabled(&ctx_empty));
         assert!(fillet.disabled_reason(&ctx_empty, UiLanguage::De).is_some());
 
-        // German umlaut folding: typing real umlauts matches ASCII catalog entries
+        // German umlaut folding: both real umlauts and ASCII queries match catalog entries
         let res_flaeche = search_commands("Fläche", UiLanguage::De, &ctx_solid, &[], &[]);
         assert!(
             !res_flaeche.is_empty(),
-            "German umlaut query 'Fläche' must match ASCII 'Flaechen...' commands"
+            "German umlaut query 'Fläche' must match 'Flächen...' commands"
         );
         let res_undo = search_commands("Rückgängig", UiLanguage::De, &ctx_solid, &[], &[]);
         assert!(
@@ -1219,6 +1246,18 @@ mod tests {
                 .any(|r| COMMAND_CATALOG[r.index].id == "edit.undo"),
             "German umlaut query 'Rückgängig' must find edit.undo"
         );
+
+        // `file.open` must advertise `Ctrl+O` shortcut and proper German umlaut label
+        let file_open = COMMAND_CATALOG
+            .iter()
+            .find(|c| c.id == "file.open")
+            .expect("file.open entry");
+        assert_eq!(file_open.shortcut, Some("Ctrl+O"));
+        assert_eq!(file_open.label_de, "Öffnen (.hcad)");
+        let res_open = search_commands("Öffnen", UiLanguage::De, &ctx_solid, &[], &[]);
+        assert!(res_open
+            .iter()
+            .any(|r| COMMAND_CATALOG[r.index].id == "file.open"));
     }
 
     #[test]

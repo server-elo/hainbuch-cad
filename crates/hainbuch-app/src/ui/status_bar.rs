@@ -7,15 +7,74 @@
 
 use crate::commands::PendingFeatureCmd;
 use crate::document::{AutosaveStatus, DocumentController};
+use crate::ui::i18n::localize_error_message_de;
 use crate::ui::theme::{
     active_theme_tokens, CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED,
 };
 use crate::ui::{tr, PanelVisibility, UnitSystem, ViewportTool};
 use crate::viewport::{MeshBvh, PlaneTarget, SelectionEngine};
-use egui::{Frame, Margin, RichText, Stroke};
+use egui::{Frame, Margin, Pos2, Rect, RichText, Stroke};
 use hainbuch_core::threads::{DetectedThread, ThreadDetectionSource};
 
-/// Formats the concise Hainbuch CAD selection summary string (strictly ASCII/Latin-1).
+/// Semantic severity level for the bottom status bar toast message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StatusToastLevel {
+    #[default]
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+impl StatusToastLevel {
+    /// Infers the semantic toast severity from a German/bilingual status message.
+    ///
+    /// Precedence: `Error` > `Warning` > `Success` > `Info` so messages like
+    /// `"Öffnen fehlgeschlagen"` or `"Laden abgebrochen"` never misclassify as `Success`.
+    pub fn infer_from_text(msg: &str) -> Self {
+        let trimmed = msg.trim();
+        if trimmed.is_empty() {
+            return Self::Info;
+        }
+        let lower = trimmed.to_lowercase();
+        if trimmed.contains("FEHLER")
+            || trimmed.contains("Fehler:")
+            || trimmed.starts_with("Fehler ")
+            || lower.contains("fehlgeschlagen")
+            || lower.contains("abgelehnt")
+            || lower.contains("blockiert")
+            || lower.contains("integritätsfehler")
+            || lower.contains("integritaetsfehler")
+            || lower.contains("lesefehler")
+            || lower.contains("schreibfehler")
+            || lower.contains("importfehler")
+            || lower.contains("exportfehler")
+        {
+            return Self::Error;
+        }
+        if trimmed.contains("WARNUNG")
+            || trimmed.contains("Warnung:")
+            || trimmed.contains("DRIFT")
+            || lower.contains("abgebrochen")
+            || lower.contains("veraltet")
+        {
+            return Self::Warning;
+        }
+        if lower.contains("gespeichert")
+            || lower.contains("geöffnet")
+            || lower.contains("geoeffnet")
+            || lower.contains("geladen")
+            || lower.contains("importiert")
+            || lower.contains("exportiert")
+            || lower.contains("wiederhergestellt")
+        {
+            return Self::Success;
+        }
+        Self::Info
+    }
+}
+
+/// Formats the concise Hainbuch CAD selection summary string.
 pub fn format_selection_summary(
     selection: &SelectionEngine,
     selected_plane: Option<PlaneTarget>,
@@ -34,15 +93,15 @@ pub fn format_selection_summary(
         };
     }
     if selection.body_selected {
-        return "Volumenkoerper (1)".to_string();
+        return "Volumenkörper (1)".to_string();
     }
     let nf = selection.selected_faces.len();
     let ne = selection.selected_edges.len();
     match (nf, ne) {
         (0, 0) => "Keine".to_string(),
-        (1, 0) => format!("Flaeche #{}", selection.selected_faces[0]),
+        (1, 0) => format!("Fläche #{}", selection.selected_faces[0]),
         (0, 1) => format!("Kante #{}", selection.selected_edges[0]),
-        (f, 0) => format!("{f} Flaechen"),
+        (f, 0) => format!("{f} Flächen"),
         (0, e) => format!("{e} Kanten"),
         (f, e) => format!("{f}F / {e}E"),
     }
@@ -61,11 +120,11 @@ pub fn format_detected_thread_banner(
         return None;
     };
     let t = threads.iter().find(|t| t.face_id == active_fid)?;
-    let io_tag = if t.is_internal { "Innen" } else { "Aussen" };
+    let io_tag = if t.is_internal { "Innen" } else { "Außen" };
     let src_tag = match t.source {
         ThreadDetectionSource::ExplicitFeature => "Feature",
         ThreadDetectionSource::IsoCoreDrillMatch => "Kernloch",
-        ThreadDetectionSource::IsoExternalNominalMatch => "Aussen-ISO",
+        ThreadDetectionSource::IsoExternalNominalMatch => "Außen-ISO",
         ThreadDetectionSource::Modeled3DHelix => "3D-Helix",
     };
     let pitch_s = format!("{:.2}", t.pitch_mm)
@@ -106,6 +165,7 @@ pub fn format_cursor_coords(cursor_world_pos: Option<[f64; 3]>) -> String {
     format_cursor_coords_unit(cursor_world_pos, UnitSystem::Mm)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub fn draw_status_bar(
     ctx: &egui::Context,
@@ -124,6 +184,46 @@ pub fn draw_status_bar(
     gpu_backend_name: &str,
     mcp_sync_count: u64,
 ) {
+    let inferred = StatusToastLevel::infer_from_text(status_toast);
+    draw_status_bar_with_level(
+        ctx,
+        ctrl,
+        panels,
+        pending_cmd,
+        awaiting_sketch_plane,
+        worker_busy_label,
+        tool,
+        selection,
+        selected_plane,
+        selected_plane_label,
+        cursor_world_pos,
+        bvh,
+        status_toast,
+        gpu_backend_name,
+        mcp_sync_count,
+        inferred,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_status_bar_with_level(
+    ctx: &egui::Context,
+    ctrl: &DocumentController,
+    panels: &mut PanelVisibility,
+    pending_cmd: Option<&PendingFeatureCmd>,
+    awaiting_sketch_plane: bool,
+    worker_busy_label: Option<&str>,
+    tool: ViewportTool,
+    selection: &SelectionEngine,
+    selected_plane: Option<PlaneTarget>,
+    selected_plane_label: Option<&str>,
+    cursor_world_pos: Option<[f64; 3]>,
+    bvh: &MeshBvh,
+    status_toast: &str,
+    gpu_backend_name: &str,
+    mcp_sync_count: u64,
+    status_level: StatusToastLevel,
+) {
     let tk = active_theme_tokens();
     let status_frame = Frame::NONE
         .fill(tk.status_bg)
@@ -134,70 +234,68 @@ pub fn draw_status_bar(
         .exact_height(26.0)
         .frame(status_frame)
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                // 1. Background job indicator OR active mode/command
-                if let Some(job_lbl) = worker_busy_label {
-                    ui.colored_label(
-                        CAD_BLUE,
-                        RichText::new(format!("RECHNET: {job_lbl}..."))
-                            .strong()
-                            .small(),
-                    );
-                    ui.separator();
-                }
-                if awaiting_sketch_plane {
-                    ui.colored_label(
-                        HAINBUCH_RED,
-                        RichText::new("SKIZZE: Ebene oder Planflaeche waehlen (Esc)")
-                            .strong()
-                            .small(),
-                    );
-                } else if let Some(cmd) = pending_cmd {
-                    ui.colored_label(
-                        HAINBUCH_RED,
-                        RichText::new(format!("BEFEHL: {}", cmd.cmd_type.title_de()))
-                            .strong()
-                            .small(),
-                    );
-                } else {
-                    let mode = match tool {
-                        ViewportTool::Select => "Teile-Modus",
-                        ViewportTool::Measure => "MESSMODUS (2 Elemente klicken)",
-                    };
-                    ui.label(RichText::new(mode).strong().small().color(CAD_NAVY));
-                }
-                ui.separator();
+            let full_rect = ui.max_rect();
+            let total_w = ui.available_width().max(1.0);
+            let compact_narrow = total_w < 1160.0;
+            let compact_mid = (1160.0..1380.0).contains(&total_w);
 
-                // 2. Always-visible Selection Summary
-                let sel_txt =
-                    format_selection_summary(selection, selected_plane, selected_plane_label);
-                let has_sel = selection.total_count() > 0 || selected_plane.is_some();
-                ui.label(
-                    RichText::new(format!("Auswahl: {sel_txt}"))
-                        .small()
-                        .strong()
-                        .color(if has_sel { HAINBUCH_RED } else { CAD_MUTED }),
-                );
-                ui.separator();
+            // Guarantee a minimum dedicated strip on the left so right-to-left telemetry can NEVER
+            // invade or overlap the mode, selection, and status_toast zone at 1024/1280/1480 px.
+            let min_left_w = (total_w * 0.34).clamp(240.0, 440.0).min((total_w - 180.0).max(120.0));
+            let right_bounds = Rect::from_min_max(
+                Pos2::new(
+                    (full_rect.left() + min_left_w + 8.0).min(full_rect.right()),
+                    full_rect.top(),
+                ),
+                full_rect.right_bottom(),
+            );
 
-                if let Some(thread_banner) =
-                    format_detected_thread_banner(&ctrl.detected_threads, selection)
-                {
-                    ui.label(
-                        RichText::new(thread_banner)
-                            .small()
-                            .strong()
-                            .color(CAD_BLUE),
-                    );
-                    ui.separator();
-                }
+            // Telemetry details shared by full badges and compact "Info" hover pill
+            let cstats = hainbuch_core::cache::cache_stats();
+            let rss_mb = cstats
+                .process_rss_bytes
+                .map(|b| format!("{:.0} MB", b as f64 / (1024.0 * 1024.0)))
+                .unwrap_or_else(|| "n/a".into());
+            let occt_mb = cstats.native_occt_bytes as f64 / (1024.0 * 1024.0);
+            let mem_col = if cstats.evicted_pinned_count > 8 {
+                CAD_AMBER
+            } else {
+                CAD_MUTED
+            };
+            let bvh_txt = format!("BVH: {}Tri/{}N", bvh.triangle_count, bvh.node_count());
+            let bvh_col = if bvh.triangle_count > 0 {
+                CAD_GREEN
+            } else {
+                CAD_MUTED
+            };
+            let coord_txt = format_cursor_coords_unit(cursor_world_pos, panels.unit_system);
+            let ram_hover = format!(
+                "Prozess-RSS: {rss_mb}\nKernel: OpenCASCADE Technology (OCCT {})\nCache-Einträge: {} ({:.1} MB / {:.0} MB Budget)\nOCCT Native B-Rep: {occt_mb:.2} MB\nPinned Evicted: {} ({:.1} MB)\nCache Hits/Misses: {}/{}",
+                hainbuch_kernel::occt_version(),
+                cstats.entries,
+                cstats.memory_bytes as f64 / (1024.0 * 1024.0),
+                cstats.memory_budget_bytes as f64 / (1024.0 * 1024.0),
+                cstats.evicted_pinned_count,
+                cstats.evicted_pinned_bytes as f64 / (1024.0 * 1024.0),
+                cstats.hits,
+                cstats.misses
+            );
+            let info_pill_hover = format!(
+                "GPU: {gpu_backend_name}\nRAM: {rss_mb} (OCCT {occt_mb:.1} MB)\n{bvh_txt}\nKoordinaten: {coord_txt}\nMCP-Sync: {mcp_sync_count}\n\n{ram_hover}"
+            );
 
-                // 3. Status message / toast
-                ui.label(RichText::new(status_toast).small().color(CAD_NAVY));
+            // 1. Render fixed-width right-aligned telemetry pills first inside `right_bounds`
+            // (never putting `Label::truncate()` inside `right_to_left`, which overflows rightward
+            // in egui). Measure exact leftmost x (`fixed_right_left_x`).
+            let fixed_right_inner = ui.allocate_new_ui(
+                egui::UiBuilder::new()
+                    .max_rect(right_bounds)
+                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                |ui| {
+                    ui.set_clip_rect(right_bounds);
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    ui.spacing_mut().item_spacing.x = if compact_narrow { 4.0 } else { 6.0 };
 
-                // Right-aligned Hainbuch CAD telemetry strip:
-                // Language (DE/EN) | Units (MMGS/IPS) | Live 3D Cursor XYZ | Mass/Vol | BVH | GPU | MCP
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // Clickable DE / EN Language Pill
                     let lang_btn = egui::Button::new(
                         RichText::new(panels.ui_lang.code())
@@ -220,11 +318,15 @@ pub fn draw_status_bar(
                     ui.separator();
 
                     // Clickable Units Pill (MMGS (mm) <-> IPS (in))
-                    let unit_lbl = format!(
-                        "{} ({})",
-                        panels.unit_system.short_code(),
-                        panels.unit_system.length_suffix()
-                    );
+                    let unit_lbl = if compact_narrow {
+                        panels.unit_system.short_code().to_string()
+                    } else {
+                        format!(
+                            "{} ({})",
+                            panels.unit_system.short_code(),
+                            panels.unit_system.length_suffix()
+                        )
+                    };
                     let unit_btn =
                         egui::Button::new(RichText::new(unit_lbl).strong().small().color(CAD_NAVY))
                             .corner_radius(egui::CornerRadius::same(3));
@@ -241,24 +343,54 @@ pub fn draw_status_bar(
                     }
                     ui.separator();
 
-                    // Always-visible Live 3D Cursor World Coordinates in active unit system
-                    let coord_txt = format_cursor_coords_unit(cursor_world_pos, panels.unit_system);
-                    ui.label(RichText::new(coord_txt).monospace().small().color(
-                        if cursor_world_pos.is_some() {
-                            CAD_BLUE
+                    if compact_narrow {
+                        // < 1160 px: collapse GPU, RAM, BVH (and idle MCP / XYZ) into one crisp "Info" pill
+                        let info_col = if cstats.evicted_pinned_count > 8 {
+                            CAD_AMBER
                         } else {
                             CAD_MUTED
-                        },
-                    ));
-                    ui.separator();
+                        };
+                        let info_pill = egui::Button::new(
+                            RichText::new("Info").small().strong().color(info_col),
+                        )
+                        .corner_radius(egui::CornerRadius::same(3));
+                        let _ = ui.add(info_pill).on_hover_text(&info_pill_hover);
+                        ui.separator();
 
-                    let mcp_lbl = if mcp_sync_count > 0 {
-                        format!("MCP ({mcp_sync_count})")
+                        if mcp_sync_count > 0 {
+                            ui.label(
+                                RichText::new(format!("MCP ({mcp_sync_count})"))
+                                    .small()
+                                    .strong()
+                                    .color(CAD_GREEN),
+                            );
+                            ui.separator();
+                        }
                     } else {
-                        "MCP".to_string()
-                    };
-                    ui.label(RichText::new(mcp_lbl).small().strong().color(CAD_GREEN));
-                    ui.separator();
+                        // >= 1160 px: Live 3D Cursor World Coordinates
+                        ui.label(RichText::new(&coord_txt).monospace().small().color(
+                            if cursor_world_pos.is_some() {
+                                CAD_BLUE
+                            } else {
+                                CAD_MUTED
+                            },
+                        ));
+                        ui.separator();
+
+                        // MCP badge: green ONLY when actively synced (`mcp_sync_count > 0`)
+                        let (mcp_lbl, mcp_col) = if mcp_sync_count > 0 {
+                            (format!("MCP ({mcp_sync_count})"), CAD_GREEN)
+                        } else {
+                            ("MCP".to_string(), CAD_MUTED)
+                        };
+                        let mcp_rt = if mcp_sync_count > 0 {
+                            RichText::new(mcp_lbl).small().strong().color(mcp_col)
+                        } else {
+                            RichText::new(mcp_lbl).small().color(mcp_col)
+                        };
+                        ui.label(mcp_rt);
+                        ui.separator();
+                    }
 
                     // Observable Autosave status badge (never silently hides disk/permission errors)
                     match &ctrl.autosave_status {
@@ -275,145 +407,275 @@ pub fn draw_status_bar(
                             ui.separator();
                         }
                         AutosaveStatus::Failed(err) => {
+                            let err_de = localize_error_message_de(err);
                             ui.colored_label(
                                 HAINBUCH_RED,
                                 RichText::new("AUTOSAVE FEHLER").strong().small(),
                             )
-                            .on_hover_text(err);
+                            .on_hover_text(err_de);
                             ui.separator();
                         }
                     }
 
-                    ui.label(
-                        RichText::new(format!("GPU: {gpu_backend_name}"))
-                            .small()
-                            .color(CAD_MUTED),
-                    );
-                    ui.separator();
-
-                    // Live OS RSS + OCCT native memory cache telemetry badge
-                    let cstats = hainbuch_core::cache::cache_stats();
-                    let rss_mb = cstats
-                        .process_rss_bytes
-                        .map(|b| format!("{:.0} MB", b as f64 / (1024.0 * 1024.0)))
-                        .unwrap_or_else(|| "n/a".into());
-                    let occt_mb = cstats.native_occt_bytes as f64 / (1024.0 * 1024.0);
-                    let mem_col = if cstats.evicted_pinned_count > 8 {
-                        CAD_AMBER
-                    } else {
-                        CAD_MUTED
-                    };
-                    ui.label(
-                        RichText::new(format!("RAM: {rss_mb} (OCCT {occt_mb:.1} MB)"))
-                            .small()
-                            .color(mem_col),
-                    )
-                    .on_hover_text(format!(
-                        "Prozess-RSS: {rss_mb}\nKernel: OpenCASCADE Technology (OCCT {})\nCache-Eintraege: {} ({:.1} MB / {:.0} MB Budget)\nOCCT Native B-Rep: {occt_mb:.2} MB\nPinned Evicted: {} ({:.1} MB)\nCache Hits/Misses: {}/{}",
-                        hainbuch_kernel::occt_version(),
-                        cstats.entries,
-                        cstats.memory_bytes as f64 / (1024.0 * 1024.0),
-                        cstats.memory_budget_bytes as f64 / (1024.0 * 1024.0),
-                        cstats.evicted_pinned_count,
-                        cstats.evicted_pinned_bytes as f64 / (1024.0 * 1024.0),
-                        cstats.hits,
-                        cstats.misses
-                    ));
-                    ui.separator();
-
-                    ui.label(
-                        RichText::new(format!(
-                            "BVH: {}Tri/{}N",
-                            bvh.triangle_count,
-                            bvh.node_count()
-                        ))
-                        .small()
-                        .color(CAD_GREEN),
-                    );
-                    ui.separator();
-
-                    if let Some(drift) = ctrl.linked_source_drift_info() {
-                        let old_sha = drift
-                            .recorded_source_sha256
-                            .as_deref()
-                            .map(|s| &s[..s.len().min(12)])
-                            .unwrap_or("ungebunden");
-                        let live_sha = drift
-                            .live_source_sha256
-                            .as_deref()
-                            .map(|s| &s[..s.len().min(12)])
-                            .unwrap_or("nicht lesbar");
-                        let live_mat = drift
-                            .detected_live_material
-                            .map(|m| m.name())
-                            .unwrap_or("UNBEKANNT");
-                        ui.label(
-                            RichText::new(
-                                "DRIFT: Verknuepfte Quelle geaendert | Material: UNBEKANNT / nicht zugeordnet — Masse nicht verifiziert",
-                            )
-                            .small()
-                            .strong()
-                            .color(HAINBUCH_RED),
+                    if compact_mid {
+                        // 1160..1380 px: collapse GPU + RAM into compact hover pill, keep XYZ, BVH, Mass/Vol
+                        let info_pill = egui::Button::new(
+                            RichText::new("Info").small().strong().color(mem_col),
                         )
-                        .on_hover_text(format!(
-                            "Verknuepfte CAD-Quelle abgewichen (NOT_VERIFIED):\n{}\nSHA-256: alt={old_sha} -> live={live_sha}\nErkanntes Live-Material: {live_mat}",
-                            drift.reason
-                        ));
+                        .corner_radius(egui::CornerRadius::same(3));
+                        let _ = ui.add(info_pill).on_hover_text(&info_pill_hover);
                         ui.separator();
+
+                        ui.label(RichText::new(&bvh_txt).small().color(bvh_col));
+                        ui.separator();
+                    } else if !compact_narrow {
+                        // >= 1380 px: full telemetry (GPU, RAM, BVH)
                         ui.label(
-                            RichText::new(format!(
-                                "{} | {}F/{}E | {:.1} ms",
-                                panels
-                                    .unit_system
-                                    .format_volume_mm3(ctrl.mass_props.volume_mm3),
-                                ctrl.mass_props.num_faces,
-                                ctrl.mass_props.num_edges,
-                                ctrl.rebuild_ms,
-                            ))
-                            .small()
-                            .color(CAD_NAVY),
+                            RichText::new(format!("GPU: {gpu_backend_name}"))
+                                .small()
+                                .color(CAD_MUTED),
                         );
-                    } else if ctrl.doc.has_verified_material() {
+                        ui.separator();
+
                         ui.label(
-                            RichText::new(format!(
-                                "{} | {} | {}F/{}E | {:.1} ms",
-                                panels.unit_system.format_mass_grams(ctrl.mass_grams),
-                                panels
-                                    .unit_system
-                                    .format_volume_mm3(ctrl.mass_props.volume_mm3),
-                                ctrl.mass_props.num_faces,
-                                ctrl.mass_props.num_edges,
-                                ctrl.rebuild_ms,
-                            ))
-                            .small()
-                            .color(CAD_NAVY),
+                            RichText::new(format!("RAM: {rss_mb} (OCCT {occt_mb:.1} MB)"))
+                                .small()
+                                .color(mem_col),
+                        )
+                        .on_hover_text(&ram_hover);
+                        ui.separator();
+
+                        ui.label(RichText::new(&bvh_txt).small().color(bvh_col));
+                        ui.separator();
+                    }
+
+                    ui.min_rect().left().min(ui.cursor().right())
+                },
+            );
+
+            // 2. Render Mass / Volume / Drift summary in its own Left-to-Right rect immediately
+            // left of the fixed telemetry strip so `Label::truncate()` never overflows rightward.
+            let fixed_right_left_x = fixed_right_inner.inner.max(right_bounds.left());
+            let (mass_text, mass_hover, mass_color, mass_strong) =
+                if let Some(drift) = ctrl.linked_source_drift_info() {
+                    let old_sha = drift
+                        .recorded_source_sha256
+                        .as_deref()
+                        .map(|s| &s[..s.len().min(12)])
+                        .unwrap_or("ungebunden");
+                    let live_sha = drift
+                        .live_source_sha256
+                        .as_deref()
+                        .map(|s| &s[..s.len().min(12)])
+                        .unwrap_or("nicht lesbar");
+                    let live_mat = drift
+                        .detected_live_material
+                        .map(|m| m.name())
+                        .unwrap_or("UNBEKANNT");
+                    let txt = if compact_narrow {
+                        "DRIFT: Verknuepfte Quelle geaendert | Material: UNBEKANNT / nicht zugeordnet — Masse nicht verifiziert".to_string()
+                    } else {
+                        format!(
+                            "DRIFT: Verknuepfte Quelle geaendert | Material: UNBEKANNT / nicht zugeordnet — Masse nicht verifiziert | {} | {}F/{}E | {:.1} ms",
+                            panels.unit_system.format_volume_mm3(ctrl.mass_props.volume_mm3),
+                            ctrl.mass_props.num_faces,
+                            ctrl.mass_props.num_edges,
+                            ctrl.rebuild_ms,
+                        )
+                    };
+                    let tip = format!(
+                        "Verknüpfte CAD-Quelle abgewichen (NOT_VERIFIED):\n{}\nSHA-256: alt={old_sha} -> live={live_sha}\nErkanntes Live-Material: {live_mat}",
+                        drift.reason
+                    );
+                    (txt, tip, HAINBUCH_RED, true)
+                } else if ctrl.doc.has_verified_material() {
+                    let full_txt = format!(
+                        "{} | {} | {}F/{}E | {:.1} ms",
+                        panels.unit_system.format_mass_grams(ctrl.mass_grams),
+                        panels
+                            .unit_system
+                            .format_volume_mm3(ctrl.mass_props.volume_mm3),
+                        ctrl.mass_props.num_faces,
+                        ctrl.mass_props.num_edges,
+                        ctrl.rebuild_ms,
+                    );
+                    let txt = if compact_narrow {
+                        format!(
+                            "{} | {}",
+                            panels.unit_system.format_mass_grams(ctrl.mass_grams),
+                            panels
+                                .unit_system
+                                .format_volume_mm3(ctrl.mass_props.volume_mm3),
+                        )
+                    } else {
+                        full_txt.clone()
+                    };
+                    (txt, full_txt, CAD_NAVY, false)
+                } else {
+                    let unverified_msg =
+                        "Material: UNBEKANNT / nicht zugeordnet — Masse nicht verifiziert";
+                    let txt = if compact_narrow {
+                        unverified_msg.to_string()
+                    } else {
+                        format!(
+                            "{unverified_msg} | {} | {}F/{}E | {:.1} ms",
+                            panels
+                                .unit_system
+                                .format_volume_mm3(ctrl.mass_props.volume_mm3),
+                            ctrl.mass_props.num_faces,
+                            ctrl.mass_props.num_edges,
+                            ctrl.rebuild_ms,
+                        )
+                    };
+                    (txt, unverified_msg.to_string(), HAINBUCH_RED, true)
+                };
+
+            let small_font = egui::TextStyle::Small.resolve(ui.style());
+            let desired_mass_w = ui
+                .painter()
+                .layout_no_wrap(mass_text.clone(), small_font, mass_color)
+                .size()
+                .x
+                + 8.0;
+            let mass_right_x = (fixed_right_left_x - 4.0).max(right_bounds.left());
+            let max_mass_w = (mass_right_x - right_bounds.left()).max(0.0);
+            let actual_mass_w = desired_mass_w.min(max_mass_w);
+            let right_used_left_x = if actual_mass_w > 24.0 {
+                let mass_rect = Rect::from_min_max(
+                    Pos2::new(mass_right_x - actual_mass_w, full_rect.top()),
+                    Pos2::new(mass_right_x, full_rect.bottom()),
+                );
+                ui.allocate_new_ui(
+                    egui::UiBuilder::new()
+                        .max_rect(mass_rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    |ui| {
+                        ui.set_clip_rect(mass_rect);
+                        let mut rt = RichText::new(&mass_text).small().color(mass_color);
+                        if mass_strong {
+                            rt = rt.strong();
+                        }
+                        ui.add(egui::Label::new(rt).truncate())
+                            .on_hover_text(&mass_hover);
+                    },
+                );
+                mass_rect.left()
+            } else {
+                fixed_right_left_x
+            };
+
+            // 3. Render left-aligned mode, selection, thread banner, and strictly bounded
+            // truncated `status_toast` strictly to the left of `right_used_left_x`.
+            let left_max_x = (right_used_left_x - 8.0).max(full_rect.left());
+            let left_bounds = Rect::from_min_max(
+                full_rect.left_top(),
+                Pos2::new(left_max_x, full_rect.bottom()),
+            );
+
+            ui.allocate_new_ui(
+                egui::UiBuilder::new()
+                    .max_rect(left_bounds)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                |ui| {
+                    ui.set_clip_rect(left_bounds);
+                    ui.spacing_mut().item_spacing.x = if compact_narrow { 4.0 } else { 6.0 };
+
+                    // 1. Background job indicator OR active mode/command
+                    if let Some(job_lbl) = worker_busy_label {
+                        ui.colored_label(
+                            CAD_BLUE,
+                            RichText::new(format!("RECHNET: {job_lbl}..."))
+                                .strong()
+                                .small(),
+                        );
+                        ui.separator();
+                    }
+                    if awaiting_sketch_plane {
+                        ui.colored_label(
+                            HAINBUCH_RED,
+                            RichText::new("SKIZZE: Ebene oder Planfläche wählen (Esc)")
+                                .strong()
+                                .small(),
+                        );
+                    } else if let Some(cmd) = pending_cmd {
+                        ui.colored_label(
+                            HAINBUCH_RED,
+                            RichText::new(format!("BEFEHL: {}", cmd.cmd_type.title_de()))
+                                .strong()
+                                .small(),
                         );
                     } else {
-                        ui.label(
-                            RichText::new(
-                                "Material: UNBEKANNT / nicht zugeordnet — Masse nicht verifiziert",
-                            )
+                        let mode = match tool {
+                            ViewportTool::Select => "Teile-Modus",
+                            ViewportTool::Measure => "MESSMODUS (2 Elemente klicken)",
+                        };
+                        ui.label(RichText::new(mode).strong().small().color(CAD_NAVY));
+                    }
+                    ui.separator();
+
+                    // 2. Always-visible Selection Summary
+                    let sel_txt =
+                        format_selection_summary(selection, selected_plane, selected_plane_label);
+                    let has_sel = selection.total_count() > 0 || selected_plane.is_some();
+                    ui.label(
+                        RichText::new(format!("Auswahl: {sel_txt}"))
                             .small()
                             .strong()
-                            .color(HAINBUCH_RED),
-                        );
-                        ui.separator();
-                        ui.label(
-                            RichText::new(format!(
-                                "{} | {}F/{}E | {:.1} ms",
-                                panels
-                                    .unit_system
-                                    .format_volume_mm3(ctrl.mass_props.volume_mm3),
-                                ctrl.mass_props.num_faces,
-                                ctrl.mass_props.num_edges,
-                                ctrl.rebuild_ms,
-                            ))
-                            .small()
-                            .color(CAD_NAVY),
-                        );
+                            .color(if has_sel { HAINBUCH_RED } else { CAD_MUTED }),
+                    );
+                    ui.separator();
+
+                    if let Some(thread_banner) =
+                        format_detected_thread_banner(&ctrl.detected_threads, selection)
+                    {
+                        if ui.available_width() > 140.0 {
+                            ui.label(
+                                RichText::new(thread_banner)
+                                    .small()
+                                    .strong()
+                                    .color(CAD_BLUE),
+                            );
+                            ui.separator();
+                        }
                     }
-                });
-            });
+
+                    // 3. Status message / toast: color-coded by `status_level` & strictly truncated
+                    if !status_toast.trim().is_empty() && ui.available_width() > 16.0 {
+                        let display_toast = match status_level {
+                            StatusToastLevel::Error => {
+                                let localized = localize_error_message_de(status_toast);
+                                let lower = localized.to_lowercase();
+                                if lower.starts_with("fehler") {
+                                    localized
+                                } else {
+                                    format!("FEHLER: {localized}")
+                                }
+                            }
+                            _ => status_toast.to_string(),
+                        };
+                        let toast_rt = match status_level {
+                            StatusToastLevel::Error => RichText::new(&display_toast)
+                                .small()
+                                .strong()
+                                .color(HAINBUCH_RED),
+                            StatusToastLevel::Warning => RichText::new(&display_toast)
+                                .small()
+                                .strong()
+                                .color(CAD_AMBER),
+                            StatusToastLevel::Success => {
+                                RichText::new(&display_toast).small().color(CAD_GREEN)
+                            }
+                            StatusToastLevel::Info => {
+                                RichText::new(&display_toast).small().color(CAD_NAVY)
+                            }
+                        };
+                        ui.add(egui::Label::new(toast_rt).truncate())
+                            .on_hover_text(&display_toast);
+                    }
+                },
+            );
+
+            ui.advance_cursor_after_rect(full_rect);
         });
 }
 
@@ -428,7 +690,7 @@ mod tests {
         assert_eq!(format_selection_summary(&sel, None, None), "Keine");
 
         sel.selected_faces = vec![4];
-        assert_eq!(format_selection_summary(&sel, None, None), "Flaeche #4");
+        assert_eq!(format_selection_summary(&sel, None, None), "Fläche #4");
 
         sel.selected_faces.clear();
         sel.selected_edges = vec![2];
@@ -443,7 +705,7 @@ mod tests {
         sel.body_selected = true;
         assert_eq!(
             format_selection_summary(&sel, None, None),
-            "Volumenkoerper (1)"
+            "Volumenkörper (1)"
         );
     }
 
@@ -498,5 +760,211 @@ mod tests {
             format_detected_thread_banner(&[t], &sel).as_deref(),
             Some("Gewinde erkannt: M8 x 1,25 (Innen, Feature)")
         );
+    }
+
+    #[test]
+    fn status_toast_level_infers_error_warning_success_and_info_accurately() {
+        assert_eq!(
+            StatusToastLevel::infer_from_text("FEHLER: Datei nicht gefunden"),
+            StatusToastLevel::Error
+        );
+        assert_eq!(
+            StatusToastLevel::infer_from_text("Öffnen fehlgeschlagen: Zugriff verweigert"),
+            StatusToastLevel::Error
+        );
+        assert_eq!(
+            StatusToastLevel::infer_from_text("Export blockiert: ungültiger Zustand"),
+            StatusToastLevel::Error
+        );
+        assert_eq!(
+            StatusToastLevel::infer_from_text("Sidecar abgelehnt"),
+            StatusToastLevel::Error
+        );
+        assert_eq!(
+            StatusToastLevel::infer_from_text("Fehler: STEP-Import"),
+            StatusToastLevel::Error
+        );
+        assert_eq!(
+            StatusToastLevel::infer_from_text("WARNUNG: Modell veraltet"),
+            StatusToastLevel::Warning
+        );
+        assert_eq!(
+            StatusToastLevel::infer_from_text("DRIFT erkannt"),
+            StatusToastLevel::Warning
+        );
+        assert_eq!(
+            StatusToastLevel::infer_from_text("Laden abgebrochen"),
+            StatusToastLevel::Warning
+        );
+        assert_eq!(
+            StatusToastLevel::infer_from_text("Gespeichert: /tmp/flansch.hcad"),
+            StatusToastLevel::Success
+        );
+        assert_eq!(
+            StatusToastLevel::infer_from_text("Geöffnet: spannflansch.hcad"),
+            StatusToastLevel::Success
+        );
+        assert_eq!(
+            StatusToastLevel::infer_from_text("STEP erfolgreich importiert"),
+            StatusToastLevel::Success
+        );
+        assert_eq!(
+            StatusToastLevel::infer_from_text("Bereit"),
+            StatusToastLevel::Info
+        );
+        assert_eq!(
+            StatusToastLevel::infer_from_text("OK: Alle Features ohne Fehler aufgebaut"),
+            StatusToastLevel::Info
+        );
+    }
+
+    #[test]
+    fn status_bar_headless_layout_has_zero_overlap_and_red_error_at_1024_1280_1480() {
+        use egui::{Color32, Vec2};
+        use hainbuch_core::PartDocument;
+
+        fn collect_colored_texts(out: &egui::FullOutput) -> Vec<(String, Rect, Color32)> {
+            fn walk(shape: &egui::Shape, acc: &mut Vec<(String, Rect, Color32)>) {
+                match shape {
+                    egui::Shape::Text(ts) => {
+                        let rect = ts.galley.rect.translate(ts.pos.to_vec2());
+                        let col = ts
+                            .galley
+                            .job
+                            .sections
+                            .first()
+                            .map(|s| s.format.color)
+                            .filter(|c| *c != Color32::PLACEHOLDER)
+                            .unwrap_or(ts.fallback_color);
+                        acc.push((ts.galley.text().to_string(), rect, col));
+                    }
+                    egui::Shape::Vec(list) => {
+                        for s in list {
+                            walk(s, acc);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut acc = Vec::new();
+            for clipped in &out.shapes {
+                walk(&clipped.shape, &mut acc);
+            }
+            acc
+        }
+
+        let ctrl = DocumentController::new(PartDocument::empty("Leer"));
+        let sel = SelectionEngine::default();
+        let empty_bvh = MeshBvh::default();
+        let long_error = format!(
+            "FEHLER: STEP-Import fehlgeschlagen für /Users/konstruktion/sehr_langer_projektpfad/spannmittel/baugruppe_2026_rev14/gehaeuse_dn110_defekt.step — Keine gültige 3D-Geometrie enthalten (Code 4042) [{}]",
+            "x".repeat(40)
+        );
+        assert!(long_error.len() >= 180);
+
+        for (w, h) in [(1024.0_f32, 640.0_f32), (1280.0, 720.0), (1480.0, 920.0)] {
+            let ctx = egui::Context::default();
+            let mut panels = PanelVisibility::default();
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw.clone(), |ctx| {
+                draw_status_bar_with_level(
+                    ctx,
+                    &ctrl,
+                    &mut panels,
+                    None,
+                    false,
+                    None,
+                    ViewportTool::Select,
+                    &sel,
+                    None,
+                    None,
+                    Some([12.5, -3.2, 40.0]),
+                    &empty_bvh,
+                    &long_error,
+                    "Metal",
+                    0,
+                    StatusToastLevel::Error,
+                );
+            });
+            let out = ctx.run(raw, |ctx| {
+                draw_status_bar_with_level(
+                    ctx,
+                    &ctrl,
+                    &mut panels,
+                    None,
+                    false,
+                    None,
+                    ViewportTool::Select,
+                    &sel,
+                    None,
+                    None,
+                    Some([12.5, -3.2, 40.0]),
+                    &empty_bvh,
+                    &long_error,
+                    "Metal",
+                    0,
+                    StatusToastLevel::Error,
+                );
+            });
+
+            let texts = collect_colored_texts(&out);
+            // 1. Error status toast must render in HAINBUCH_RED
+            let err_item = texts
+                .iter()
+                .find(|(t, _, _)| t.contains("FEHLER"))
+                .unwrap_or_else(|| panic!("Expected red FEHLER toast at {w}x{h}, got: {texts:?}"));
+            assert_eq!(
+                err_item.2, HAINBUCH_RED,
+                "Error status toast must render in HAINBUCH_RED at {w}x{h}"
+            );
+
+            // 2. Responsive tier check: compact "Info" pill below 1380 px, full GPU/RAM at 1480 px
+            if w < 1380.0 {
+                assert!(
+                    texts.iter().any(|(t, _, _)| t == "Info"),
+                    "Expected compact Info hover pill at {w}x{h}, got: {texts:?}"
+                );
+            } else {
+                assert!(
+                    texts.iter().any(|(t, _, _)| t.starts_with("GPU:")),
+                    "Expected full GPU telemetry at {w}x{h}, got: {texts:?}"
+                );
+                assert!(
+                    texts.iter().any(|(t, _, _)| t.starts_with("RAM:")),
+                    "Expected full RAM telemetry at {w}x{h}, got: {texts:?}"
+                );
+            }
+
+            // 3. Neither BVH: 0Tri/0N nor MCP (when count == 0) may render in CAD_GREEN
+            for (t, _, col) in &texts {
+                if t.contains("BVH: 0Tri/0N") || t == "MCP" {
+                    assert_ne!(
+                        *col, CAD_GREEN,
+                        "Idle/zero badge '{t}' must NEVER be green at {w}x{h}"
+                    );
+                    assert_eq!(*col, CAD_MUTED, "Idle/zero badge '{t}' must be CAD_MUTED");
+                }
+            }
+
+            // 3. Pairwise non-overlap check across ALL rendered text labels in the status bar
+            for i in 0..texts.len() {
+                for j in (i + 1)..texts.len() {
+                    let a = texts[i].1;
+                    let b = texts[j].1;
+                    let inter = a.intersect(b);
+                    let overlap_w = (inter.max.x - inter.min.x).max(0.0);
+                    let overlap_h = (inter.max.y - inter.min.y).max(0.0);
+                    assert!(
+                        overlap_w <= 0.5 || overlap_h <= 0.5,
+                        "Status bar overlap detected at {w}x{h} between '{}' ({a:?}) and '{}' ({b:?})",
+                        texts[i].0,
+                        texts[j].0
+                    );
+                }
+            }
+        }
     }
 }

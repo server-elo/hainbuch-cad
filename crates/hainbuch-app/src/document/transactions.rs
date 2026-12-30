@@ -1127,6 +1127,7 @@ impl DocumentController {
     /// (`STEP` ISO 10303 semantic material, cryptographically verified `.pmi.json` sidecar,
     /// `UnassignedUnknown` fail-closed fallback, STL faceted-mesh provenance, IGES limits),
     /// and synchronizes `mass_grams` (`0.0` when `UnassignedUnknown` — NEVER fake Steel!).
+    #[allow(dead_code)]
     pub fn rebuild_and_apply_cad_import_provenance(&mut self, path: &std::path::Path) {
         let deflection = self.mesh_quality_preset.deflection_mm();
         let mut out = self
@@ -1146,6 +1147,7 @@ impl DocumentController {
 
     /// Replaces the active document with a freshly imported neutral CAD document, running a single
     /// rebuild + [`PartDocument::apply_cad_import_provenance`] pass.
+    #[allow(dead_code)]
     pub fn replace_document_from_cad_import(
         &mut self,
         new_doc: PartDocument,
@@ -1179,6 +1181,93 @@ impl DocumentController {
             .map(|kg| kg * 1000.0)
             .unwrap_or(0.0);
         self.apply_rebuild_output(out);
+    }
+
+    /// Atomically installs a pre-validated, pre-built `(PartDocument, RebuildOutput)` pair
+    /// without running a redundant second OCCT rebuild and without mutating controller state
+    /// prior to validation.
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub fn install_validated_rebuild_output(
+        &mut self,
+        new_doc: PartDocument,
+        mut out: hainbuch_core::eval::RebuildOutput,
+        file: Option<PathBuf>,
+        project_file: Option<PathBuf>,
+        push_undo: bool,
+        undo_label: &str,
+        mark_dirty: bool,
+    ) {
+        if push_undo {
+            if let Some(tx) = self.active_tx.take() {
+                if tx.modified {
+                    self.record_undo_entry(tx.snapshot, tx.label);
+                }
+            }
+            let snap = self.doc.clone();
+            self.record_undo_entry(snap, undo_label.to_string());
+        } else {
+            self.active_tx = None;
+            self.undo = UndoHistory::default();
+            self.undo_labels.clear();
+            self.redo_labels.clear();
+        }
+        self.doc = new_doc;
+        self.current_file = file;
+        self.current_project_file = project_file;
+        self.dirty = mark_dirty;
+        self.rebuild_cache = RebuildCache::default();
+        if self.doc.has_external_linked_cad_sources() {
+            let audit = self.doc.reconcile_linked_cad_sources(Some(&out));
+            if !audit.effective_material_verified {
+                out.mass_grams = 0.0;
+            }
+            self.linked_source_audit = audit.has_linked_sources.then_some(audit);
+        } else {
+            self.linked_source_audit = None;
+        }
+        self.apply_rebuild_output(out);
+        if mark_dirty {
+            self.mark_autosave_dirty();
+        }
+    }
+
+    /// Fail-closed transactional CAD import replacement: validates and builds candidate geometry
+    /// off-live BEFORE touching `doc`, `solid`, `mesh`, `undo`, `dirty`, or `active_tx`.
+    /// On `Err`, controller state remains 100% untouched.
+    #[allow(dead_code)]
+    pub fn try_replace_document_from_cad_import(
+        &mut self,
+        new_doc: PartDocument,
+        path: &std::path::Path,
+        push_undo: bool,
+    ) -> Result<(), String> {
+        let Some(import_fid) = new_doc
+            .features
+            .iter()
+            .rev()
+            .find(|f| matches!(f.kind, FeatureKind::ImportedStep { .. }))
+            .map(|f| f.id)
+        else {
+            return Err("Dokument enthält kein CAD-Import-Feature.".to_string());
+        };
+        let undo_label = format!("CAD-Import: {}", new_doc.name);
+        let deflection = self.mesh_quality_preset.deflection_mm();
+        let (validated_doc, validated_out) =
+            crate::document::file_loader::validate_cad_import_document_sync(
+                new_doc, import_fid, path, deflection, None,
+            )
+            .map_err(|err| format!("{}: {}", err.title_de, err.detail_de))?;
+
+        self.install_validated_rebuild_output(
+            validated_doc,
+            validated_out,
+            None,
+            None,
+            push_undo,
+            &undo_label,
+            false,
+        );
+        Ok(())
     }
 
     /// Synchronizes cached `mass_grams` from `doc.has_verified_material()` and active solid volume
@@ -2010,5 +2099,102 @@ DN110_Standard,110,26,42CrMo4
         // Single undo reverts active config replacement cleanly
         assert!(ctrl.undo_step());
         assert!((ctrl.mass_props.volume_mm3 - vol_before).abs() < 1e-3);
+    }
+
+    #[test]
+    fn try_replace_cad_import_fails_closed_without_mutating_state_and_install_validated_works() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "hainbuch_tx_cad_import_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+
+        let mut ctrl = DocumentController::new(PartDocument::sample_hainbuch_flange());
+        ctrl.current_file = Some(tmp_dir.join("original.hcad"));
+        let before_doc_name = ctrl.doc.name.clone();
+        let before_vol = ctrl.mass_props.volume_mm3;
+        let before_mesh_rev = ctrl.mesh_revision;
+        let before_mesh_tris = ctrl.mesh.indices.len();
+
+        // 1. Corrupt STEP -> MUST fail closed and leave controller 100% untouched!
+        let corrupt_step = tmp_dir.join("kaputt.step");
+        std::fs::write(&corrupt_step, b"INVALID STEP DATA").expect("write corrupt step");
+        let mut bad_doc = PartDocument::empty("Kaputt");
+        bad_doc.push_feature(
+            "kaputt.step",
+            FeatureKind::ImportedStep {
+                path: corrupt_step.clone(),
+            },
+        );
+        assert!(ctrl
+            .try_replace_document_from_cad_import(bad_doc, &corrupt_step, true)
+            .is_err());
+        assert_eq!(ctrl.doc.name, before_doc_name);
+        assert!((ctrl.mass_props.volume_mm3 - before_vol).abs() < 1e-6);
+        assert_eq!(ctrl.mesh_revision, before_mesh_rev);
+        assert_eq!(ctrl.mesh.indices.len(), before_mesh_tris);
+        assert!(!ctrl.undo.can_undo());
+        assert!(ctrl.undo_labels.is_empty());
+        assert!(!ctrl.dirty);
+        assert_eq!(ctrl.current_file, Some(tmp_dir.join("original.hcad")));
+
+        // 2. Empty ASCII STL -> MUST also fail closed with 0 state mutation!
+        let empty_stl = tmp_dir.join("leer.stl");
+        std::fs::write(&empty_stl, b"solid empty\nendsolid empty\n").expect("write empty stl");
+        let mut empty_stl_doc = PartDocument::empty("LeerStl");
+        empty_stl_doc.push_feature(
+            "leer.stl",
+            FeatureKind::ImportedStep {
+                path: empty_stl.clone(),
+            },
+        );
+        assert!(ctrl
+            .try_replace_document_from_cad_import(empty_stl_doc, &empty_stl, true)
+            .is_err());
+        assert_eq!(ctrl.doc.name, before_doc_name);
+        assert_eq!(ctrl.mesh_revision, before_mesh_rev);
+        assert!(!ctrl.undo.can_undo());
+
+        // 3. Valid STEP -> succeeds cleanly, pushes 1 undo entry, and updates geometry!
+        let valid_step = tmp_dir.join("quader.step");
+        let bx = BrepSolid::make_box([25.0, 20.0, 10.0], [0.0, 0.0, 0.0]).expect("box");
+        bx.export_step(&valid_step).expect("export step");
+        let mut good_doc = PartDocument::empty("Quader");
+        good_doc.push_feature(
+            "quader.step",
+            FeatureKind::ImportedStep {
+                path: valid_step.clone(),
+            },
+        );
+        ctrl.try_replace_document_from_cad_import(good_doc, &valid_step, true)
+            .expect("valid STEP import must succeed");
+        assert_eq!(ctrl.doc.name, "Quader");
+        assert!(ctrl.solid.is_some());
+        assert!(ctrl.mesh_revision > before_mesh_rev);
+        assert_eq!(ctrl.undo_labels.len(), 1);
+        assert_eq!(ctrl.undo_labels[0], "CAD-Import: Quader");
+        assert!(!ctrl.dirty);
+        assert!(ctrl.current_file.is_none());
+
+        // 4. install_validated_rebuild_output installs pre-built doc without a 2nd rebuild
+        let fresh_doc = PartDocument::sample_hainbuch_flange();
+        let mut fresh_cache = RebuildCache::default();
+        let fresh_out = fresh_doc.rebuild_incremental(&mut fresh_cache, 0.15);
+        let target_path = tmp_dir.join("restored.hcad");
+        ctrl.install_validated_rebuild_output(
+            fresh_doc,
+            fresh_out,
+            Some(target_path.clone()),
+            None,
+            true,
+            "Datei geöffnet",
+            true,
+        );
+        assert_eq!(ctrl.current_file, Some(target_path));
+        assert!(ctrl.dirty);
+        assert_eq!(ctrl.undo_labels.len(), 2);
+        assert_eq!(ctrl.undo_labels[1], "Datei geöffnet");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

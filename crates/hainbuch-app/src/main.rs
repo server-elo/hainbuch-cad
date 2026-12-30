@@ -7,66 +7,133 @@
 mod app;
 mod commands;
 mod document;
+mod startup;
 mod ui;
 mod viewport;
 mod workspaces;
 
 use app::HainbuchCadApp;
 use eframe::egui;
-use egui_wgpu::WgpuConfiguration;
-use std::path::PathBuf;
+use std::process::ExitCode;
 
-/// Extracts an optional startup CAD file path from CLI arguments (`argv[1]`),
-/// ignoring platform launcher flags such as macOS `-psn_*`.
-fn parse_startup_file_arg(args: impl IntoIterator<Item = String>) -> Option<PathBuf> {
-    let candidate = args.into_iter().nth(1)?;
-    if candidate.is_empty() || candidate.starts_with('-') {
-        return None;
-    }
-    Some(PathBuf::from(candidate))
-}
+fn main() -> ExitCode {
+    let (startup_file, allow_multiple_instances) = match startup::parse_cli_args(std::env::args()) {
+        Ok(startup::CliAction::Help) => {
+            println!("{}", startup::format_help_text());
+            return ExitCode::SUCCESS;
+        }
+        Ok(startup::CliAction::Version) => {
+            println!("Hainbuch CAD {}", startup::display_version_long());
+            return ExitCode::SUCCESS;
+        }
+        Ok(startup::CliAction::RunGui {
+            startup_file,
+            allow_multiple_instances,
+        }) => (startup_file, allow_multiple_instances),
+        Err(err_msg) => {
+            eprintln!("Fehler: {err_msg}");
+            return ExitCode::from(2);
+        }
+    };
 
-fn main() -> eframe::Result<()> {
     env_logger::init();
 
-    let startup_file = parse_startup_file_arg(std::env::args());
+    // Keep OS-enforced single-instance lock alive for the full lifetime of `main()`.
+    let _instance_guard = startup::SingleInstanceGuard::acquire_default();
+    let instance_status = _instance_guard.status().clone();
+    if !allow_multiple_instances {
+        match &instance_status {
+            startup::SingleInstanceStatus::SecondaryRunning {
+                existing_pid,
+                lock_path,
+            } => {
+                let pid_note = existing_pid
+                    .map(|pid| format!(" (PID {pid})"))
+                    .unwrap_or_default();
+                eprintln!(
+                    "Warnung: Eine weitere Instanz von Hainbuch CAD läuft bereits{pid_note} (Sperrdatei: {}). \
+                     Starten Sie mit '--allow-multiple-instances', um mehrere Instanzen bewusst ohne Hinweis zuzulassen.",
+                    lock_path.display()
+                );
+            }
+            startup::SingleInstanceStatus::LockUnavailable { reason } => {
+                log::warn!("Einzelinstanz-Prüfung nicht verfügbar: {reason}");
+            }
+            startup::SingleInstanceStatus::Primary => {}
+        }
+    }
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title(format!(
-                "Hainbuch CAD {} - Parametric 3D Mechanical CAD",
-                env!("CARGO_PKG_VERSION")
-            ))
+            .with_title(startup::window_title_for_doc(None, false))
             .with_icon(ui::icons::app_window_icon())
             .with_inner_size([1480.0, 920.0])
             .with_min_inner_size([1024.0, 640.0]),
         renderer: eframe::Renderer::Wgpu,
         depth_buffer: 32,
-        wgpu_options: WgpuConfiguration::default(),
+        wgpu_options: startup::build_wgpu_configuration(),
         ..Default::default()
     };
 
-    eframe::run_native(
-        "Hainbuch CAD",
-        native_options,
-        Box::new(move |cc| Ok(Box::new(HainbuchCadApp::new_with_file(cc, startup_file)))),
-    )
+    let last_panic = startup::install_graceful_panic_hook();
+
+    let run_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        eframe::run_native(
+            "Hainbuch CAD",
+            native_options,
+            Box::new(move |cc| {
+                Ok(Box::new(HainbuchCadApp::new_with_startup_options(
+                    cc,
+                    startup_file,
+                    instance_status,
+                    allow_multiple_instances,
+                )))
+            }),
+        )
+    }));
+
+    match run_outcome {
+        Ok(Ok(())) => ExitCode::SUCCESS,
+        Ok(Err(err)) => {
+            eprintln!("{}", startup::format_startup_error_de(&err.to_string()));
+            ExitCode::FAILURE
+        }
+        Err(panic_payload) => {
+            let captured = match last_panic.lock() {
+                Ok(guard) => guard.clone(),
+                Err(poisoned) => poisoned.into_inner().clone(),
+            };
+            let raw = captured.unwrap_or_else(|| startup::extract_panic_message(&*panic_payload));
+            eprintln!("{}", startup::format_startup_error_de(&raw));
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
-    fn parse_startup_file_arg_accepts_paths_and_ignores_flags() {
-        assert_eq!(parse_startup_file_arg(["HainbuchCAD".into()]), None);
+    fn cli_entry_delegates_strict_parsing_to_startup_module() {
         assert_eq!(
-            parse_startup_file_arg(["HainbuchCAD".into(), "-psn_0_12345".into()]),
-            None
+            startup::parse_cli_args(["hainbuch-cad".into(), "--help".into()]),
+            Ok(startup::CliAction::Help)
         );
         assert_eq!(
-            parse_startup_file_arg(["HainbuchCAD".into(), "/tmp/part.hcad".into()]),
-            Some(PathBuf::from("/tmp/part.hcad"))
+            startup::parse_cli_args(["hainbuch-cad".into(), "-psn_0_12345".into()]),
+            Ok(startup::CliAction::RunGui {
+                startup_file: None,
+                allow_multiple_instances: false,
+            })
+        );
+        assert_eq!(
+            startup::parse_cli_args(["hainbuch-cad".into(), "/tmp/part.hcad".into()]),
+            Ok(startup::CliAction::RunGui {
+                startup_file: Some(PathBuf::from("/tmp/part.hcad")),
+                allow_multiple_instances: false,
+            })
         );
     }
 }

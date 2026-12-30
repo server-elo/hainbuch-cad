@@ -3,6 +3,9 @@
 
 use crate::commands::sketch_cmd::toggle_construction_for_entities;
 use crate::commands::{HolePickStage, PendingFeatureCmd, PendingFeatureType, SketchTool};
+use crate::document::file_loader::{
+    BackgroundFileLoader, FileLoadCompleted, FileLoadError, FileLoadPayload,
+};
 use crate::document::{
     autosave, commit_pdm_revision, extract_pdm_revision_to_temp, init_pdm_repo,
     inspect_pdm_for_file, inspect_pdm_for_optional_file, BackgroundResult, BackgroundWorker,
@@ -11,16 +14,21 @@ use crate::document::{
 use crate::ui::command_palette::{draw_command_palette, CommandPaletteState};
 use crate::ui::command_registry::{CommandTarget, PanelToggleTarget};
 use crate::ui::dialogs::{
-    draw_dialogs, DialogAction, FeatureWorksDialogStatus, FeatureWorksScanIdentity,
-    MassPropsDialogState, MeasurePick,
+    draw_async_file_load_overlay, draw_dialogs, draw_second_instance_warning_modal,
+    draw_unsaved_changes_modal, DialogAction, FeatureWorksDialogStatus, FeatureWorksScanIdentity,
+    MassPropsDialogState, MeasurePick, SecondInstanceChoice, UnsavedPromptChoice,
+    UnsavedPromptReason,
 };
-use crate::ui::feature_manager::{draw_feature_manager, FeatureManagerState, FeatureTreeAction};
+use crate::ui::feature_manager::{
+    draw_feature_manager_with_status, FeatureManagerState, FeatureTreeAction,
+};
 use crate::ui::manager_tabs::{
-    draw_left_manager_panel, ConfigManagerAction, ConfigManagerState, DimXpertAction, DimXpertState,
+    draw_left_manager_panel_with_status, ConfigManagerAction, ConfigManagerState, DimXpertAction,
+    DimXpertState,
 };
 use crate::ui::property_manager::{draw_property_manager_panel, PropertyAction, SketchPlaneTarget};
 use crate::ui::ribbon::{draw_command_ribbon, RibbonAction, RibbonContext};
-use crate::ui::status_bar::draw_status_bar;
+use crate::ui::status_bar::{draw_status_bar_with_level, StatusToastLevel};
 use crate::ui::task_pane::{draw_task_pane, TaskPaneAction, TaskPaneState};
 use crate::ui::theme::{
     active_theme_tokens, apply_hainbuch_theme, apply_hainbuch_theme_mode, ThemeMode, CAD_AMBER,
@@ -108,6 +116,7 @@ pub struct HainbuchCadApp {
 
     measure_picks: Vec<MeasurePick>,
     worker: BackgroundWorker,
+    file_loader: BackgroundFileLoader,
     fem_job_generation: u64,
     in_flight_fem_job: Option<InFlightFemJob>,
     last_fem_identity_key: Option<FemWorkspaceIdentity>,
@@ -155,12 +164,25 @@ pub struct HainbuchCadApp {
     show_about_modal: bool,
     show_recovery_prompt: bool,
     show_unsaved_close_confirm: bool,
+    pending_unsaved_action: Option<PendingUnsavedAction>,
     allow_close_without_save: bool,
+    show_second_instance_warning: bool,
+    second_instance_existing_pid: Option<u32>,
+    is_secondary_instance: bool,
+    last_window_title: String,
     active_project_temp_dir: Option<std::path::PathBuf>,
     retired_project_temp_dirs: Vec<std::path::PathBuf>,
     project_open_notice: Option<ProjectOpenNotice>,
     status_toast: String,
+    status_toast_level: StatusToastLevel,
+    status_toast_level_text: String,
     gpu_backend_name: String,
+    #[cfg(test)]
+    suppress_native_file_dialogs_for_test: bool,
+    #[cfg(test)]
+    ctrl_o_open_triggered_count: usize,
+    #[cfg(test)]
+    pending_open_dialog_triggered_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -585,6 +607,29 @@ struct ProjectOpenNotice {
     cleaned_temp_count: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PendingUnsavedAction {
+    CloseWindow,
+    NewEmptyPart,
+    LoadSampleFlange,
+    OpenFileDialog,
+    OpenProjectDialog,
+    OpenPath(std::path::PathBuf),
+}
+
+impl PendingUnsavedAction {
+    fn to_prompt_reason(&self) -> UnsavedPromptReason {
+        match self {
+            Self::CloseWindow => UnsavedPromptReason::CloseWindow,
+            Self::NewEmptyPart => UnsavedPromptReason::NewEmptyPart,
+            Self::LoadSampleFlange => UnsavedPromptReason::LoadSampleFlange,
+            Self::OpenFileDialog => UnsavedPromptReason::OpenFileDialog,
+            Self::OpenProjectDialog => UnsavedPromptReason::OpenProjectDialog,
+            Self::OpenPath(path) => UnsavedPromptReason::OpenPath(path.display().to_string()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StartupFileKind {
     Part,
@@ -741,9 +786,24 @@ impl HainbuchCadApp {
         }
     }
 
+    #[allow(dead_code)]
     pub fn new_with_file(
         cc: &eframe::CreationContext<'_>,
         initial_file: Option<std::path::PathBuf>,
+    ) -> Self {
+        Self::new_with_startup_options(
+            cc,
+            initial_file,
+            crate::startup::SingleInstanceStatus::Primary,
+            false,
+        )
+    }
+
+    pub fn new_with_startup_options(
+        cc: &eframe::CreationContext<'_>,
+        initial_file: Option<std::path::PathBuf>,
+        single_instance_status: crate::startup::SingleInstanceStatus,
+        allow_multiple_instances: bool,
     ) -> Self {
         let mut gpu_backend_name = "wgpu".to_string();
         if let Some(wgpu_state) = cc.wgpu_render_state.as_ref() {
@@ -760,10 +820,18 @@ impl HainbuchCadApp {
 
         apply_hainbuch_theme(&cc.egui_ctx);
 
+        let (is_secondary_instance, show_second_instance_warning, second_instance_existing_pid) =
+            match &single_instance_status {
+                crate::startup::SingleInstanceStatus::SecondaryRunning { existing_pid, .. } => {
+                    (true, !allow_multiple_instances, *existing_pid)
+                }
+                _ => (false, false, None),
+            };
+
         let sync_path = hainbuch_core::live_sync::live_sync_path();
+        let ver_short = crate::startup::display_version_short();
         let default_toast = format!(
-            "Hainbuch CAD {} bereit - Bitte zuerst eine Ebene im 3D-Fenster waehlen (Vorne / Oben / Rechts)",
-            env!("CARGO_PKG_VERSION")
+            "Hainbuch CAD {ver_short} bereit — Bitte zuerst eine Ebene im 3D-Fenster wählen (Vorne / Oben / Rechts)"
         );
         let (initial_doc, initial_assembly, initial_seq, initial_toast, initial_from_mcp) =
             if let Some(env) = hainbuch_core::live_sync::read_from(&sync_path) {
@@ -774,18 +842,15 @@ impl HainbuchCadApp {
                 {
                     let toast = if let Some(ref asm) = env.assembly {
                         format!(
-                            "Hainbuch CAD {} bereit - MCP Baugruppe geladen: {} ({} Komp.) [{}]",
-                            env!("CARGO_PKG_VERSION"),
+                            "Hainbuch CAD {ver_short} bereit — MCP Baugruppe geladen: {} ({} Komp.) [{}]",
                             asm.name,
                             asm.components.len(),
                             env.event
                         )
                     } else {
                         format!(
-                            "Hainbuch CAD {} bereit - MCP Live-Sync geladen: {} [{}]",
-                            env!("CARGO_PKG_VERSION"),
-                            env.doc.name,
-                            env.event
+                            "Hainbuch CAD {ver_short} bereit — MCP Live-Sync geladen: {} [{}]",
+                            env.doc.name, env.event
                         )
                     };
                     (env.doc, env.assembly, env.seq, toast, true)
@@ -831,6 +896,7 @@ impl HainbuchCadApp {
             live_sync.publish_gui("gui_init", &ctrl.doc);
         }
 
+        let initial_toast_level_text = initial_toast.clone();
         let mut app = Self {
             ctrl,
             camera,
@@ -874,6 +940,7 @@ impl HainbuchCadApp {
             right_drag_accum: 0.0,
             measure_picks: Vec::new(),
             worker: BackgroundWorker::default(),
+            file_loader: BackgroundFileLoader::new(),
             fem_job_generation: 0,
             in_flight_fem_job: None,
             last_fem_identity_key: None,
@@ -923,20 +990,33 @@ impl HainbuchCadApp {
             command_palette: CommandPaletteState::default(),
             applied_theme_mode: ThemeMode::Light,
             show_about_modal: false,
-            show_recovery_prompt: autosave::has_recovery_autosave(),
+            show_recovery_prompt: !is_secondary_instance && autosave::has_recovery_autosave(),
             show_unsaved_close_confirm: false,
+            pending_unsaved_action: None,
             allow_close_without_save: false,
+            show_second_instance_warning,
+            second_instance_existing_pid,
+            is_secondary_instance,
+            last_window_title: crate::startup::window_title_for_doc(None, false),
             active_project_temp_dir: None,
             retired_project_temp_dirs: Vec::new(),
             project_open_notice: None,
             status_toast: initial_toast,
+            status_toast_level: StatusToastLevel::Info,
+            status_toast_level_text: initial_toast_level_text,
             gpu_backend_name,
+            #[cfg(test)]
+            suppress_native_file_dialogs_for_test: false,
+            #[cfg(test)]
+            ctrl_o_open_triggered_count: 0,
+            #[cfg(test)]
+            pending_open_dialog_triggered_count: 0,
         };
+        app.workspaces.drawing.drawing_cfg = fresh_drawing_doc_for_part(&app.ctrl.doc);
+        app.sync_pmi_from_part_to_drawing();
         if let Some(path) = initial_file {
-            app.open_part_or_project_path(&path);
-        } else {
-            app.workspaces.drawing.drawing_cfg = fresh_drawing_doc_for_part(&app.ctrl.doc);
-            app.sync_pmi_from_part_to_drawing();
+            // Queue asynchronously so Frame 1 draws immediately with live progress overlay (NO black screen!)
+            app.start_async_file_open(path);
         }
         app
     }
@@ -1002,6 +1082,7 @@ impl HainbuchCadApp {
             right_drag_accum: 0.0,
             measure_picks: Vec::new(),
             worker: BackgroundWorker::default(),
+            file_loader: BackgroundFileLoader::new(),
             fem_job_generation: 0,
             in_flight_fem_job: None,
             last_fem_identity_key: None,
@@ -1053,12 +1134,654 @@ impl HainbuchCadApp {
             show_about_modal: false,
             show_recovery_prompt: false,
             show_unsaved_close_confirm: false,
+            pending_unsaved_action: None,
             allow_close_without_save: false,
+            show_second_instance_warning: false,
+            second_instance_existing_pid: None,
+            is_secondary_instance: false,
+            last_window_title: String::new(),
             active_project_temp_dir: None,
             retired_project_temp_dirs: Vec::new(),
             project_open_notice: None,
             status_toast: String::new(),
+            status_toast_level: StatusToastLevel::Info,
+            status_toast_level_text: String::new(),
             gpu_backend_name: "headless-test".to_string(),
+            suppress_native_file_dialogs_for_test: true,
+            ctrl_o_open_triggered_count: 0,
+            pending_open_dialog_triggered_count: 0,
+        }
+    }
+
+    fn localize_ui_error(&self, msg: &str) -> String {
+        if self.panels.ui_lang == crate::ui::UiLanguage::De {
+            crate::ui::localize_error_message_de(msg)
+        } else {
+            msg.to_string()
+        }
+    }
+
+    fn set_status_with_level(&mut self, msg: String, level: StatusToastLevel) {
+        self.status_toast = msg.clone();
+        self.status_toast_level = level;
+        self.status_toast_level_text = msg;
+    }
+
+    fn set_status_info(&mut self, msg: impl Into<String>) {
+        self.set_status_with_level(msg.into(), StatusToastLevel::Info);
+    }
+
+    fn set_status_ok(&mut self, msg: impl Into<String>) {
+        self.set_status_with_level(msg.into(), StatusToastLevel::Success);
+    }
+
+    fn set_status_warning(&mut self, msg: impl Into<String>) {
+        self.set_status_with_level(msg.into(), StatusToastLevel::Warning);
+    }
+
+    fn set_status_error(&mut self, msg: impl Into<String>) {
+        let localized = self.localize_ui_error(&msg.into());
+        self.set_status_with_level(localized, StatusToastLevel::Error);
+    }
+
+    pub(crate) fn effective_status_toast_level(&self) -> StatusToastLevel {
+        if self.status_toast_level_text == self.status_toast {
+            self.status_toast_level
+        } else {
+            StatusToastLevel::infer_from_text(&self.status_toast)
+        }
+    }
+
+    pub(crate) fn has_active_error(&self) -> bool {
+        self.effective_status_toast_level() == StatusToastLevel::Error
+            || matches!(
+                self.project_open_notice,
+                Some(ProjectOpenNotice {
+                    kind: ProjectOpenNoticeKind::IntegrityOrOpenError,
+                    ..
+                })
+            )
+            || !self.ctrl.diagnostics.is_empty()
+    }
+
+    pub(crate) fn has_unsaved_changes(&self) -> bool {
+        self.ctrl.dirty || self.ctrl.has_modified_transaction()
+    }
+
+    fn sanitize_failed_import_phrase_de(text: &str) -> String {
+        crate::ui::localize_error_message_de(text)
+            .replace(
+                "konnte nicht als gültige 3D-Geometrie importiert werden",
+                "enthält keine gültige 3D-Geometrie (Import abgelehnt)",
+            )
+            .replace(
+                "Keine gültige 3D-Geometrie importiert",
+                "Keine gültige 3D-Geometrie geladen",
+            )
+            .replace("importiert", "geladen")
+    }
+
+    fn report_file_load_error(&mut self, err: &FileLoadError) {
+        if err.cancelled {
+            self.set_status_warning(
+                "Ladevorgang abgebrochen (aktuelles Dokument bleibt unverändert)",
+            );
+            return;
+        }
+        let title = Self::sanitize_failed_import_phrase_de(&err.title_de);
+        let detail = Self::sanitize_failed_import_phrase_de(&err.detail_de);
+        self.project_open_notice = Some(ProjectOpenNotice {
+            kind: ProjectOpenNoticeKind::IntegrityOrOpenError,
+            title: title.clone(),
+            detail: detail.clone(),
+            recovered_from: None,
+            cleaned_temp_count: 0,
+        });
+        self.set_status_error(format!("{title}: {detail}"));
+    }
+
+    pub(crate) fn start_async_file_open(&mut self, path: std::path::PathBuf) {
+        let deflection = self.ctrl.mesh_quality_preset.deflection_mm();
+        let display_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| path.display().to_string());
+        self.file_loader.start_open(path, deflection);
+        self.set_status_info(format!("Lade '{display_name}' im Hintergrund..."));
+    }
+
+    pub(crate) fn start_async_cad_import(&mut self, path: std::path::PathBuf) {
+        let deflection = self.ctrl.mesh_quality_preset.deflection_mm();
+        let base_doc = self.ctrl.doc.clone();
+        let display_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| path.display().to_string());
+        self.file_loader
+            .start_import_into_doc(path, base_doc, deflection);
+        self.set_status_info(format!("Importiere '{display_name}' im Hintergrund..."));
+    }
+
+    pub(crate) fn poll_file_loader_once(&mut self) -> bool {
+        let Some(completed) = self.file_loader.poll() else {
+            return false;
+        };
+        self.apply_file_load_completed(completed);
+        true
+    }
+
+    fn apply_file_load_completed(&mut self, completed: FileLoadCompleted) {
+        match completed.result {
+            Ok(FileLoadPayload::Part {
+                path,
+                doc,
+                out,
+                evidence_env,
+            }) => {
+                self.project_open_notice = None;
+                self.clear_analysis_overlays_keep_temp_dir();
+                self.awaiting_sketch_plane = false;
+                self.editing_sketch_plane_for = None;
+                self.pending_sketch_tool = None;
+                self.center_mode = CenterMode::Viewport3D;
+                self.ribbon_tab = RibbonTab::Features;
+                self.selection.clear();
+                self.selected_plane = None;
+                self.appearance_override_rgb = None;
+                self.appearance_override_pbr = None;
+                let undo_label = format!("Dokument: {}", doc.name);
+                self.ctrl.install_validated_rebuild_output(
+                    doc,
+                    out,
+                    Some(path.clone()),
+                    None,
+                    true,
+                    &undo_label,
+                    false,
+                );
+                self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
+                self.reset_workspaces_for_standalone_part();
+                self.cleanup_project_temp_dir();
+                Self::frame_camera_for_doc(&mut self.camera, &self.ctrl);
+                if let Some(drift) = self.ctrl.linked_source_drift_info() {
+                    self.set_status_warning(format!(
+                        "WARNUNG (NOT_VERIFIED / DRIFT): '{}' geladen — verknüpfte CAD-Quelle abgewichen ({})",
+                        path.display(),
+                        drift.reason
+                    ));
+                } else {
+                    self.set_status_ok(format!("Geöffnet: {}", path.display()));
+                }
+                if let Some(env) = evidence_env {
+                    self.restore_persisted_evidence_envelope(env);
+                }
+            }
+            Ok(FileLoadPayload::Project {
+                path,
+                package,
+                report,
+                extract_dir,
+                out,
+            }) => {
+                let mut pkg = *package;
+                self.clear_analysis_overlays_keep_temp_dir();
+                self.awaiting_sketch_plane = false;
+                self.editing_sketch_plane_for = None;
+                self.pending_sketch_tool = None;
+                self.center_mode = CenterMode::Viewport3D;
+                self.ribbon_tab = RibbonTab::Features;
+                self.selection.clear();
+                self.selected_plane = None;
+                self.appearance_override_rgb = None;
+                self.appearance_override_pbr = None;
+                self.workspaces.drawing =
+                    crate::workspaces::drawing::DrawingWorkspaceState::default();
+                if let Some(mut drw) = pkg.drawing {
+                    if pkg.part.pmi_datums.is_empty() && !drw.datum_tags.is_empty() {
+                        pkg.part.pmi_datums = drw.datum_tags.clone();
+                    } else if !pkg.part.pmi_datums.is_empty() {
+                        drw.datum_tags = pkg.part.pmi_datums.clone();
+                    }
+                    if pkg.part.pmi_gdt.is_empty() && !drw.gdt_callouts.is_empty() {
+                        pkg.part.pmi_gdt = drw.gdt_callouts.clone();
+                    } else if !pkg.part.pmi_gdt.is_empty() {
+                        drw.gdt_callouts = pkg.part.pmi_gdt.clone();
+                    }
+                    self.workspaces.drawing.drawing_cfg = drw;
+                } else {
+                    self.workspaces.drawing.drawing_cfg = fresh_drawing_doc_for_part(&pkg.part);
+                }
+                if let Some(asm) = pkg.assembly {
+                    self.workspaces.assembly.load_assembly(asm);
+                } else {
+                    self.workspaces.assembly.load_assembly(
+                        hainbuch_core::assembly::AssemblyDocument::empty("Baugruppe"),
+                    );
+                }
+                self.bump_motion_job_generation_and_cancel_if_active(
+                    "Bewegungsstudie beim Öffnen des Projektpakets zurückgesetzt.",
+                );
+                let _ = self.workspaces.assembly.sync_motion_freshness();
+                self.last_published_asm_rev = self.workspaces.assembly.revision;
+                let undo_label = format!("Projektpaket: {}", pkg.part.name);
+                self.ctrl.install_validated_rebuild_output(
+                    pkg.part,
+                    out,
+                    None,
+                    Some(path.clone()),
+                    true,
+                    &undo_label,
+                    false,
+                );
+                self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
+                self.dimxpert.sync_from_part_doc(&self.ctrl.doc);
+                self.sync_drawing_freshness();
+                self.set_project_temp_dir(extract_dir);
+                Self::frame_camera_for_doc(&mut self.camera, &self.ctrl);
+                if let Some(env) = pkg.evidence_envelope {
+                    self.restore_persisted_evidence_envelope(env);
+                }
+                let cleaned_temp_count = report.cleaned_temp_files.len();
+                let temp_clause = if cleaned_temp_count > 0 {
+                    format!(", {cleaned_temp_count} verwaiste Temp-Datei(en) bereinigt")
+                } else {
+                    String::new()
+                };
+                match report.source {
+                    ProjectRecoverySource::RestoredFromBackup => {
+                        let backup_label = report
+                            .recovered_from
+                            .as_ref()
+                            .and_then(|p| p.file_name())
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| ".bak".to_string());
+                        self.project_open_notice = Some(ProjectOpenNotice {
+                            kind: ProjectOpenNoticeKind::RecoveredFromBackup,
+                            title: "Projektpaket aus Sicherung (.bak) wiederhergestellt".into(),
+                            detail: format!(
+                                "'{}' war nach einem abgebrochenen Speichervorgang unvollständig und wurde SHA-256-geprüft aus Backup '{}' wiederhergestellt{temp_clause}.",
+                                path.display(),
+                                backup_label
+                            ),
+                            recovered_from: report.recovered_from,
+                            cleaned_temp_count,
+                        });
+                        self.set_status_warning(format!(
+                            "WARNUNG: Projektpaket '{}' aus Backup '{}' wiederhergestellt (SHA-256 geprüft{temp_clause})",
+                            path.display(),
+                            backup_label
+                        ));
+                    }
+                    ProjectRecoverySource::Primary => {
+                        self.project_open_notice = None;
+                        if let Some(drift) = self.ctrl.linked_source_drift_info() {
+                            self.set_status_warning(format!(
+                                "WARNUNG (NOT_VERIFIED / DRIFT): Projektpaket '{}' geladen — verknüpfte CAD-Quelle abgewichen ({})",
+                                path.display(),
+                                drift.reason
+                            ));
+                        } else {
+                            self.set_status_ok(format!(
+                                "Projektpaket '{}' (SHA-256 geprüft{temp_clause}) geladen",
+                                path.display()
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok(FileLoadPayload::Assembly { path, assembly }) => {
+                self.project_open_notice = None;
+                self.clear_analysis_overlays_keep_temp_dir();
+                self.dimxpert.sync_from_part_doc(&self.ctrl.doc);
+                self.selection.clear();
+                self.selected_plane = None;
+                let name = assembly.name.clone();
+                let n_comp = assembly.components.len();
+                self.workspaces.assembly.load_assembly(assembly);
+                self.bump_motion_job_generation_and_cancel_if_active(
+                    "Bewegungsstudie beim Öffnen der Baugruppe zurückgesetzt.",
+                );
+                let _ = self.workspaces.assembly.sync_motion_freshness();
+                self.last_published_asm_rev = self.workspaces.assembly.revision;
+                self.cleanup_project_temp_dir();
+                self.ribbon_tab = RibbonTab::Assembly;
+                self.center_mode = CenterMode::Assembly;
+                self.set_status_ok(format!(
+                    "Baugruppe '{}' ({n_comp} Komp.) geöffnet: {}",
+                    name,
+                    path.display()
+                ));
+            }
+            Ok(FileLoadPayload::Drawing { path, drawing }) => {
+                self.project_open_notice = None;
+                self.clear_analysis_overlays_keep_temp_dir();
+                let title = drawing.title.clone();
+                self.ctrl.doc.pmi_datums = drawing.datum_tags.clone();
+                self.ctrl.doc.pmi_gdt = drawing.gdt_callouts.clone();
+                self.workspaces.drawing.drawing_cfg = drawing;
+                self.workspaces.drawing.drawing_out = None;
+                self.dimxpert.sync_from_part_doc(&self.ctrl.doc);
+                self.sync_drawing_freshness();
+                self.ribbon_tab = RibbonTab::Drawing;
+                self.center_mode = CenterMode::Drawing;
+                self.set_status_ok(format!(
+                    "Zeichnung '{}' geöffnet: {}",
+                    title,
+                    path.display()
+                ));
+            }
+            Ok(FileLoadPayload::ExternalCadReplace { path, doc, out }) => {
+                let imported_fid = doc
+                    .features
+                    .iter()
+                    .rev()
+                    .find(|f| matches!(f.kind, FeatureKind::ImportedStep { .. }))
+                    .map(|f| f.id);
+                let fname = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Import.step".into());
+                let undo_label = format!("CAD-Import: {}", doc.name);
+                self.project_open_notice = None;
+                self.clear_analysis_overlays_keep_temp_dir();
+                self.awaiting_sketch_plane = false;
+                self.editing_sketch_plane_for = None;
+                self.pending_sketch_tool = None;
+                self.center_mode = CenterMode::Viewport3D;
+                self.ribbon_tab = RibbonTab::Features;
+                self.selection.clear();
+                self.selected_plane = None;
+                self.appearance_override_rgb = None;
+                self.appearance_override_pbr = None;
+                self.ctrl.install_validated_rebuild_output(
+                    doc,
+                    out,
+                    None,
+                    None,
+                    true,
+                    &undo_label,
+                    false,
+                );
+                self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
+                let pmi_note = self.hydrate_step_pmi_if_applicable(&path);
+                self.reset_workspaces_for_standalone_part();
+                self.sync_fem_and_evidence_freshness();
+                self.tree_state.selected_feature = imported_fid;
+                self.cleanup_project_temp_dir();
+                Self::frame_camera_for_doc(&mut self.camera, &self.ctrl);
+                let mat_note = Self::material_provenance_toast_note(&self.ctrl.doc);
+                self.set_status_ok(format!(
+                    "CAD-Modell '{fname}' importiert{pmi_note}{mat_note} (Tipp: als .hcproj speichern)"
+                ));
+            }
+            Ok(FileLoadPayload::ExternalCadAppend {
+                path,
+                doc,
+                out,
+                added_feature_id,
+            }) => {
+                let fname = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Import.step".into());
+                let cur_file = self.ctrl.current_file.clone();
+                let cur_proj = self.ctrl.current_project_file.clone();
+                let undo_label = format!("CAD-Import: {fname}");
+                self.project_open_notice = None;
+                self.awaiting_sketch_plane = false;
+                self.pending_sketch_tool = None;
+                self.ctrl.install_validated_rebuild_output(
+                    doc,
+                    out,
+                    cur_file,
+                    cur_proj,
+                    true,
+                    &undo_label,
+                    true,
+                );
+                self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
+                self.tree_state.selected_feature = Some(added_feature_id);
+                self.ribbon_tab = RibbonTab::Features;
+                self.center_mode = CenterMode::Viewport3D;
+                self.sync_featureworks_freshness();
+                self.sync_fem_and_evidence_freshness();
+                let pmi_note = self.hydrate_step_pmi_if_applicable(&path);
+                self.sync_pmi_from_part_to_drawing();
+                Self::frame_camera_for_doc(&mut self.camera, &self.ctrl);
+                let mat_note = Self::material_provenance_toast_note(&self.ctrl.doc);
+                self.set_status_ok(format!(
+                    "CAD-Modell '{fname}' importiert{pmi_note}{mat_note} (Tipp: als .hcproj speichern für portable Einbettung)"
+                ));
+            }
+            Err(err) => {
+                self.report_file_load_error(&err);
+            }
+        }
+    }
+
+    fn execute_new_empty_part_now(&mut self) {
+        self.project_open_notice = None;
+        self.clear_analysis_overlays_keep_temp_dir();
+        self.selection.clear();
+        self.selected_plane = None;
+        self.appearance_override_rgb = None;
+        self.appearance_override_pbr = None;
+        self.show_planes = true;
+        self.show_plane_labels = true;
+        self.awaiting_sketch_plane = true;
+        self.ribbon_tab = RibbonTab::Sketch;
+        self.center_mode = CenterMode::Viewport3D;
+        self.ctrl
+            .replace_document(Self::default_startup_document(), None, None, true);
+        self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
+        self.reset_workspaces_for_standalone_part();
+        self.cleanup_project_temp_dir();
+        Self::frame_camera_for_doc(&mut self.camera, &self.ctrl);
+        self.set_status_info(
+            "Start: Bitte zuerst eine Ebene im 3D-Fenster wählen (Vorne / Oben / Rechts)",
+        );
+    }
+
+    fn execute_load_sample_flange_now(&mut self) {
+        self.project_open_notice = None;
+        self.clear_analysis_overlays_keep_temp_dir();
+        self.awaiting_sketch_plane = false;
+        self.editing_sketch_plane_for = None;
+        self.pending_sketch_tool = None;
+        self.center_mode = CenterMode::Viewport3D;
+        self.ribbon_tab = RibbonTab::Features;
+        self.selection.clear();
+        self.selected_plane = None;
+        self.appearance_override_rgb = None;
+        self.appearance_override_pbr = None;
+        self.ctrl
+            .replace_document(PartDocument::sample_hainbuch_flange(), None, None, true);
+        self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
+        self.reset_workspaces_for_standalone_part();
+        self.cleanup_project_temp_dir();
+        Self::frame_camera_for_doc(&mut self.camera, &self.ctrl);
+        self.set_status_ok("HAINBUCH Spannflansch DN110 geladen");
+    }
+
+    fn open_file_dialog_now(&mut self) {
+        #[cfg(test)]
+        {
+            self.pending_open_dialog_triggered_count =
+                self.pending_open_dialog_triggered_count.saturating_add(1);
+            if self.suppress_native_file_dialogs_for_test {
+                self.set_status_info("Datei-Öffnen-Dialog angefordert (Testmodus)");
+                return;
+            }
+        }
+        if let Some(p) = rfd::FileDialog::new()
+            .add_filter(
+                "Hainbuch CAD (Teil / Projekt / Baugruppe / Zeichnung / CAD)",
+                &[
+                    "hcad", "hcpart", "hcproj", "hcasm", "hcdrw", "step", "stp", "iges", "igs",
+                    "brep", "brp", "stl", "json",
+                ],
+            )
+            .add_filter("Hainbuch Teil", &["hcad", "hcpart", "json"])
+            .add_filter("Hainbuch Projektpaket", &["hcproj"])
+            .add_filter("Hainbuch Baugruppe", &["hcasm"])
+            .add_filter("Hainbuch Zeichnung", &["hcdrw"])
+            .pick_file()
+        {
+            self.start_async_file_open(p);
+        }
+    }
+
+    fn open_project_dialog_now(&mut self) {
+        #[cfg(test)]
+        {
+            self.pending_open_dialog_triggered_count =
+                self.pending_open_dialog_triggered_count.saturating_add(1);
+            if self.suppress_native_file_dialogs_for_test {
+                self.set_status_info("Projektpaket-Öffnen-Dialog angefordert (Testmodus)");
+                return;
+            }
+        }
+        if let Some(p) = rfd::FileDialog::new()
+            .add_filter("Hainbuch Projektpaket", &["hcproj"])
+            .add_filter(
+                "Hainbuch CAD (Alle Formate)",
+                &[
+                    "hcproj", "hcad", "hcpart", "hcasm", "hcdrw", "step", "stp", "iges", "igs",
+                    "brep", "brp", "stl", "json",
+                ],
+            )
+            .pick_file()
+        {
+            self.start_async_file_open(p);
+        }
+    }
+
+    fn request_guarded_document_action(
+        &mut self,
+        ctx: &egui::Context,
+        action: PendingUnsavedAction,
+    ) {
+        if self.has_unsaved_changes() {
+            self.show_unsaved_close_confirm = matches!(action, PendingUnsavedAction::CloseWindow);
+            self.pending_unsaved_action = Some(action);
+        } else {
+            self.execute_pending_unsaved_action(ctx, action);
+        }
+    }
+
+    fn execute_pending_unsaved_action(
+        &mut self,
+        ctx: &egui::Context,
+        action: PendingUnsavedAction,
+    ) {
+        match action {
+            PendingUnsavedAction::CloseWindow => {
+                self.allow_close_without_save = true;
+                self.show_unsaved_close_confirm = false;
+                if !self.is_secondary_instance {
+                    autosave::clear_autosave();
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            PendingUnsavedAction::NewEmptyPart => {
+                self.execute_new_empty_part_now();
+            }
+            PendingUnsavedAction::LoadSampleFlange => {
+                self.execute_load_sample_flange_now();
+            }
+            PendingUnsavedAction::OpenFileDialog => {
+                self.open_file_dialog_now();
+            }
+            PendingUnsavedAction::OpenProjectDialog => {
+                self.open_project_dialog_now();
+            }
+            PendingUnsavedAction::OpenPath(path) => {
+                self.start_async_file_open(path);
+            }
+        }
+    }
+
+    fn try_save_current_document_for_unsaved_prompt(&mut self) -> bool {
+        if let Some(path) = self.ctrl.current_file.clone() {
+            return self.save_hcad_to_path(&path).is_ok();
+        }
+        if let Some(proj_path) = self.ctrl.current_project_file.clone() {
+            return self.save_hcproj_to_path(&proj_path).is_ok();
+        }
+        #[cfg(test)]
+        if self.suppress_native_file_dialogs_for_test {
+            return false;
+        }
+        if let Some(p) = rfd::FileDialog::new()
+            .set_file_name(format!("{}.hcad", self.ctrl.doc.name))
+            .add_filter("Hainbuch CAD", &["hcad"])
+            .save_file()
+        {
+            self.save_hcad_to_path(&p).is_ok()
+        } else {
+            false
+        }
+    }
+
+    fn show_pending_unsaved_changes_modal(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_unsaved_action.clone() else {
+            return;
+        };
+        let reason = pending.to_prompt_reason();
+        match draw_unsaved_changes_modal(ctx, &self.ctrl.doc.name, &reason) {
+            UnsavedPromptChoice::None => {}
+            UnsavedPromptChoice::SaveAndContinue => {
+                self.pending_unsaved_action = None;
+                self.show_unsaved_close_confirm = false;
+                if self.try_save_current_document_for_unsaved_prompt()
+                    && !self.has_unsaved_changes()
+                {
+                    self.execute_pending_unsaved_action(ctx, pending);
+                }
+            }
+            UnsavedPromptChoice::DiscardAndContinue => {
+                self.pending_unsaved_action = None;
+                self.show_unsaved_close_confirm = false;
+                self.execute_pending_unsaved_action(ctx, pending);
+            }
+            UnsavedPromptChoice::Cancel => {
+                self.pending_unsaved_action = None;
+                self.show_unsaved_close_confirm = false;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn confirm_discard_pending_unsaved_action(&mut self, ctx: &egui::Context) {
+        if let Some(pending) = self.pending_unsaved_action.take() {
+            self.show_unsaved_close_confirm = false;
+            self.execute_pending_unsaved_action(ctx, pending);
+        }
+    }
+
+    fn show_second_instance_warning_modal_if_needed(&mut self, ctx: &egui::Context) {
+        if !self.show_second_instance_warning {
+            return;
+        }
+        match draw_second_instance_warning_modal(ctx, self.second_instance_existing_pid) {
+            SecondInstanceChoice::None => {}
+            SecondInstanceChoice::ContinueAnyway => {
+                self.show_second_instance_warning = false;
+                self.set_status_warning(
+                    "Warnung: Zweite Instanz aktiv — Autosave bleibt isoliert, parallele Dateiänderungen beachten",
+                );
+            }
+            SecondInstanceChoice::CloseThisInstance => {
+                self.show_second_instance_warning = false;
+                self.allow_close_without_save = true;
+                self.pending_unsaved_action = None;
+                self.show_unsaved_close_confirm = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         }
     }
 
@@ -1561,7 +2284,7 @@ impl HainbuchCadApp {
             self.config_state.design_table.last_error = None;
             let _ = self.sync_design_table_freshness();
             self.sync_tolerance_scan_freshness();
-            self.status_toast = format!("Konfiguration '{cname}' geloescht");
+            self.status_toast = format!("Konfiguration '{cname}' gelöscht");
             true
         } else {
             false
@@ -1599,8 +2322,9 @@ impl HainbuchCadApp {
             }
             Err(e) => {
                 self.config_state.design_table.last_error = Some(e.clone());
-                self.status_toast =
-                    format!("Konfigurationswechsel fehlgeschlagen (Modell unveraendert): {e}");
+                self.set_status_error(format!(
+                    "Konfigurationswechsel fehlgeschlagen (Modell unverändert): {e}"
+                ));
                 Err(e)
             }
         }
@@ -3573,24 +4297,27 @@ impl HainbuchCadApp {
                 self.ctrl.commit_transaction();
                 self.ctrl.current_file = Some(path.to_path_buf());
                 self.ctrl.dirty = false;
-                autosave::clear_autosave();
+                if !self.is_secondary_instance {
+                    autosave::clear_autosave();
+                }
                 self.project_open_notice = None;
-                self.status_toast = format!("Gespeichert: {}", path.display());
+                self.set_status_ok(format!("Gespeichert: {}", path.display()));
                 Ok(())
             }
             Err(e) => {
-                let msg = format!("Speicherfehler: {e}");
+                let localized_err = self.localize_ui_error(&e.to_string());
+                let msg = format!("Speicherfehler: {localized_err}");
                 self.project_open_notice = Some(ProjectOpenNotice {
                     kind: ProjectOpenNoticeKind::IntegrityOrOpenError,
                     title: "Speichern fehlgeschlagen (.hcad)".into(),
                     detail: format!(
-                        "'{}' konnte nicht sicher gespeichert werden (aktuelles Dokument bleibt unveraendert): {e}",
+                        "'{}' konnte nicht sicher gespeichert werden (aktuelles Dokument bleibt unverändert): {localized_err}",
                         path.display()
                     ),
                     recovered_from: None,
                     cleaned_temp_count: 0,
                 });
-                self.status_toast = msg.clone();
+                self.set_status_error(msg.clone());
                 Err(msg)
             }
         }
@@ -3629,28 +4356,31 @@ impl HainbuchCadApp {
                 self.ctrl.commit_transaction();
                 self.ctrl.current_project_file = Some(path.to_path_buf());
                 self.ctrl.dirty = false;
-                autosave::clear_autosave();
+                if !self.is_secondary_instance {
+                    autosave::clear_autosave();
+                }
                 self.project_open_notice = None;
-                self.status_toast = format!(
-                    "Projektpaket gespeichert ({} SHA-256 Eintraege): {}",
+                self.set_status_ok(format!(
+                    "Projektpaket gespeichert ({} SHA-256 Einträge): {}",
                     manifest.sha256_inventory.len(),
                     path.display()
-                );
+                ));
                 Ok(manifest)
             }
             Err(e) => {
-                let msg = format!("Projektpaket-Fehler: {e}");
+                let localized_err = self.localize_ui_error(&e.to_string());
+                let msg = format!("Projektpaket-Fehler: {localized_err}");
                 self.project_open_notice = Some(ProjectOpenNotice {
                     kind: ProjectOpenNoticeKind::IntegrityOrOpenError,
                     title: "Projektpaket speichern fehlgeschlagen (.hcproj)".into(),
                     detail: format!(
-                        "'{}' konnte nicht sicher gespeichert werden (aktuelles Dokument bleibt unveraendert): {e}",
+                        "'{}' konnte nicht sicher gespeichert werden (aktuelles Dokument bleibt unverändert): {localized_err}",
                         path.display()
                     ),
                     recovered_from: None,
                     cleaned_temp_count: 0,
                 });
-                self.status_toast = msg.clone();
+                self.set_status_error(msg.clone());
                 Err(msg)
             }
         }
@@ -7194,20 +7924,31 @@ impl HainbuchCadApp {
                 self.handle_ribbon_action(ctx, RibbonAction::RestoreAutosave);
             }
             DialogAction::DiscardAutosave => {
-                autosave::clear_all_recovery_autosaves();
-                self.status_toast = "Fruehere Autosave-Sicherungen verworfen".into();
+                if !self.is_secondary_instance {
+                    autosave::clear_all_recovery_autosaves();
+                }
+                self.set_status_info("Frühere Autosave-Sicherungen verworfen");
             }
             DialogAction::SaveAndClose => {
-                self.handle_ribbon_action(ctx, RibbonAction::SaveHcad);
-                if !self.ctrl.dirty {
+                self.pending_unsaved_action = None;
+                self.show_unsaved_close_confirm = false;
+                if self.try_save_current_document_for_unsaved_prompt()
+                    && !self.has_unsaved_changes()
+                {
                     self.allow_close_without_save = true;
-                    autosave::clear_autosave();
+                    if !self.is_secondary_instance {
+                        autosave::clear_autosave();
+                    }
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
             DialogAction::DiscardAndClose => {
+                self.pending_unsaved_action = None;
+                self.show_unsaved_close_confirm = false;
                 self.allow_close_without_save = true;
-                autosave::clear_autosave();
+                if !self.is_secondary_instance {
+                    autosave::clear_autosave();
+                }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             DialogAction::HighlightFace(fid) => {
@@ -7485,6 +8226,7 @@ impl HainbuchCadApp {
     /// Task Pane File Explorer, drag-and-drop / Finder open, and CLI startup file opening.
     /// Handles `.hcad`/`.hcpart`, `.hcproj`, `.hcasm`, `.hcdrw`, `.step`/`.stp`, `.iges`/`.igs`,
     /// `.brep`/`.brp`, and `.stl` uniformly with full cross-document state cleanup.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn open_part_or_project_path(&mut self, path: &std::path::Path) {
         match StartupFileKind::from_path(path) {
             StartupFileKind::Project => {
@@ -7492,6 +8234,9 @@ impl HainbuchCadApp {
                 match ProjectPackage::recover_and_open_hcproj(path, &extract_dir) {
                     Ok((mut pkg, report)) => {
                         self.clear_analysis_overlays_keep_temp_dir();
+                        self.awaiting_sketch_plane = false;
+                        self.editing_sketch_plane_for = None;
+                        self.pending_sketch_tool = None;
                         self.center_mode = CenterMode::Viewport3D;
                         self.ribbon_tab = RibbonTab::Features;
                         self.selection.clear();
@@ -7524,17 +8269,17 @@ impl HainbuchCadApp {
                             );
                         }
                         self.bump_motion_job_generation_and_cancel_if_active(
-                            "Bewegungsstudie beim Oeffnen des Projektpakets zurueckgesetzt.",
+                            "Bewegungsstudie beim Öffnen des Projektpakets zurückgesetzt.",
                         );
                         let _ = self.workspaces.assembly.sync_motion_freshness();
                         self.last_published_asm_rev = self.workspaces.assembly.revision;
                         self.ctrl
                             .replace_document(pkg.part, None, Some(path.to_path_buf()), true);
+                        self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
                         self.dimxpert.sync_from_part_doc(&self.ctrl.doc);
                         self.sync_drawing_freshness();
                         self.set_project_temp_dir(extract_dir);
-                        self.camera
-                            .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
+                        Self::frame_camera_for_doc(&mut self.camera, &self.ctrl);
                         if let Some(env) = pkg.evidence_envelope {
                             self.restore_persisted_evidence_envelope(env);
                         }
@@ -7557,51 +8302,50 @@ impl HainbuchCadApp {
                                     title: "Projektpaket aus Sicherung (.bak) wiederhergestellt"
                                         .into(),
                                     detail: format!(
-                                        "'{}' war nach einem abgebrochenen Speichervorgang unvollstaendig und wurde SHA-256-geprueft aus Backup '{}' wiederhergestellt{temp_clause}.",
+                                        "'{}' war nach einem abgebrochenen Speichervorgang unvollständig und wurde SHA-256-geprüft aus Backup '{}' wiederhergestellt{temp_clause}.",
                                         path.display(),
                                         backup_label
                                     ),
                                     recovered_from: report.recovered_from,
                                     cleaned_temp_count,
                                 });
-                                self.status_toast = format!(
-                                    "WARNUNG: Projektpaket '{}' aus Backup '{}' wiederhergestellt (SHA-256 geprueft{temp_clause})",
+                                self.set_status_warning(format!(
+                                    "WARNUNG: Projektpaket '{}' aus Backup '{}' wiederhergestellt (SHA-256 geprüft{temp_clause})",
                                     path.display(),
                                     backup_label
-                                );
+                                ));
                             }
                             ProjectRecoverySource::Primary => {
                                 self.project_open_notice = None;
-                                self.status_toast = if let Some(drift) =
-                                    self.ctrl.linked_source_drift_info()
-                                {
-                                    format!(
-                                        "WARNUNG (NOT_VERIFIED / DRIFT): Projektpaket '{}' geladen — verknuepfte CAD-Quelle abgewichen ({})",
+                                if let Some(drift) = self.ctrl.linked_source_drift_info() {
+                                    self.set_status_warning(format!(
+                                        "WARNUNG (NOT_VERIFIED / DRIFT): Projektpaket '{}' geladen — verknüpfte CAD-Quelle abgewichen ({})",
                                         path.display(),
                                         drift.reason
-                                    )
+                                    ));
                                 } else {
-                                    format!(
-                                        "Projektpaket '{}' (SHA-256 geprueft{temp_clause}) geladen",
+                                    self.set_status_ok(format!(
+                                        "Projektpaket '{}' (SHA-256 geprüft{temp_clause}) geladen",
                                         path.display()
-                                    )
-                                };
+                                    ));
+                                }
                             }
                         }
                     }
                     Err(e) => {
                         let _ = std::fs::remove_dir_all(&extract_dir);
+                        let localized_err = self.localize_ui_error(&e.to_string());
                         self.project_open_notice = Some(ProjectOpenNotice {
                             kind: ProjectOpenNoticeKind::IntegrityOrOpenError,
-                            title: "Projektpaket abgelehnt (Integritaets-/Dateifehler)".into(),
+                            title: "Projektpaket abgelehnt (Integritäts-/Dateifehler)".into(),
                             detail: format!(
-                                "'{}' wurde aus Sicherheits-/Integritaetsgruenden nicht geladen: {e}",
+                                "'{}' wurde aus Sicherheits-/Integritätsgründen nicht geladen: {localized_err}",
                                 path.display()
                             ),
                             recovered_from: None,
                             cleaned_temp_count: 0,
                         });
-                        self.status_toast = format!("Projektpaket-Fehler: {e}");
+                        self.set_status_error(format!("Projektpaket-Fehler: {localized_err}"));
                     }
                 }
             }
@@ -7609,6 +8353,9 @@ impl HainbuchCadApp {
                 Ok((loaded, evidence_env)) => {
                     self.project_open_notice = None;
                     self.clear_analysis_overlays_keep_temp_dir();
+                    self.awaiting_sketch_plane = false;
+                    self.editing_sketch_plane_for = None;
+                    self.pending_sketch_tool = None;
                     self.center_mode = CenterMode::Viewport3D;
                     self.ribbon_tab = RibbonTab::Features;
                     self.selection.clear();
@@ -7617,35 +8364,36 @@ impl HainbuchCadApp {
                     self.appearance_override_pbr = None;
                     self.ctrl
                         .replace_document(loaded, Some(path.to_path_buf()), None, true);
+                    self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
                     self.reset_workspaces_for_standalone_part();
                     self.cleanup_project_temp_dir();
-                    self.camera
-                        .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
-                    self.status_toast = if let Some(drift) = self.ctrl.linked_source_drift_info() {
-                        format!(
-                            "WARNUNG (NOT_VERIFIED / DRIFT): '{}' geladen — verknuepfte CAD-Quelle abgewichen ({})",
+                    Self::frame_camera_for_doc(&mut self.camera, &self.ctrl);
+                    if let Some(drift) = self.ctrl.linked_source_drift_info() {
+                        self.set_status_warning(format!(
+                            "WARNUNG (NOT_VERIFIED / DRIFT): '{}' geladen — verknüpfte CAD-Quelle abgewichen ({})",
                             path.display(),
                             drift.reason
-                        )
+                        ));
                     } else {
-                        format!("Geoeffnet: {}", path.display())
-                    };
+                        self.set_status_ok(format!("Geöffnet: {}", path.display()));
+                    }
                     if let Some(env) = evidence_env {
                         self.restore_persisted_evidence_envelope(env);
                     }
                 }
                 Err(e) => {
+                    let localized_err = self.localize_ui_error(&e.to_string());
                     self.project_open_notice = Some(ProjectOpenNotice {
                         kind: ProjectOpenNoticeKind::IntegrityOrOpenError,
-                        title: "Bauteil-Datei abgelehnt (Integritaets-/Dateifehler)".into(),
+                        title: "Bauteil-Datei abgelehnt (Integritäts-/Dateifehler)".into(),
                         detail: format!(
-                            "'{}' wurde aus Sicherheits-/Integritaetsgruenden nicht geladen (aktuelles Dokument bleibt unveraendert): {e}",
+                            "'{}' wurde aus Sicherheits-/Integritätsgründen nicht geladen (aktuelles Dokument bleibt unverändert): {localized_err}",
                             path.display()
                         ),
                         recovered_from: None,
                         cleaned_temp_count: 0,
                     });
-                    self.status_toast = format!("Oeffnen fehlgeschlagen: {e}");
+                    self.set_status_error(format!("Öffnen fehlgeschlagen: {localized_err}"));
                 }
             },
             StartupFileKind::Assembly => {
@@ -7660,31 +8408,34 @@ impl HainbuchCadApp {
                         let n_comp = asm.components.len();
                         self.workspaces.assembly.load_assembly(asm);
                         self.bump_motion_job_generation_and_cancel_if_active(
-                            "Bewegungsstudie beim Oeffnen der Baugruppe zurueckgesetzt.",
+                            "Bewegungsstudie beim Öffnen der Baugruppe zurückgesetzt.",
                         );
                         let _ = self.workspaces.assembly.sync_motion_freshness();
                         self.last_published_asm_rev = self.workspaces.assembly.revision;
                         self.cleanup_project_temp_dir();
                         self.ribbon_tab = RibbonTab::Assembly;
                         self.center_mode = CenterMode::Assembly;
-                        self.status_toast = format!(
-                            "Baugruppe '{}' ({n_comp} Komp.) geoeffnet: {}",
+                        self.set_status_ok(format!(
+                            "Baugruppe '{}' ({n_comp} Komp.) geöffnet: {}",
                             name,
                             path.display()
-                        );
+                        ));
                     }
                     Err(e) => {
+                        let localized_err = self.localize_ui_error(&e.to_string());
                         self.project_open_notice = Some(ProjectOpenNotice {
                             kind: ProjectOpenNoticeKind::IntegrityOrOpenError,
-                            title: "Baugruppe abgelehnt (Integritaets-/Dateifehler)".into(),
+                            title: "Baugruppe abgelehnt (Integritäts-/Dateifehler)".into(),
                             detail: format!(
-                                "'{}' wurde aus Sicherheits-/Integritaetsgruenden nicht geladen (aktuelles Dokument bleibt unveraendert): {e}",
+                                "'{}' wurde aus Sicherheits-/Integritätsgründen nicht geladen (aktuelles Dokument bleibt unverändert): {localized_err}",
                                 path.display()
                             ),
                             recovered_from: None,
                             cleaned_temp_count: 0,
                         });
-                        self.status_toast = format!("Baugruppe oeffnen fehlgeschlagen: {e}");
+                        self.set_status_error(format!(
+                            "Baugruppe öffnen fehlgeschlagen: {localized_err}"
+                        ));
                     }
                 }
             }
@@ -7702,82 +8453,136 @@ impl HainbuchCadApp {
                         self.sync_drawing_freshness();
                         self.ribbon_tab = RibbonTab::Drawing;
                         self.center_mode = CenterMode::Drawing;
-                        self.status_toast =
-                            format!("Zeichnung '{}' geoeffnet: {}", title, path.display());
+                        self.set_status_ok(format!(
+                            "Zeichnung '{}' geöffnet: {}",
+                            title,
+                            path.display()
+                        ));
                     }
                     Err(e) => {
-                        self.status_toast = format!("Zeichnung oeffnen fehlgeschlagen: {e}");
+                        let localized_err = self.localize_ui_error(&e.to_string());
+                        self.project_open_notice = Some(ProjectOpenNotice {
+                            kind: ProjectOpenNoticeKind::IntegrityOrOpenError,
+                            title: "Zeichnung abgelehnt (Format-/Integritätsfehler)".into(),
+                            detail: format!("'{}': {localized_err}", path.display()),
+                            recovered_from: None,
+                            cleaned_temp_count: 0,
+                        });
+                        self.set_status_error(format!(
+                            "Zeichnung öffnen fehlgeschlagen: {localized_err}"
+                        ));
                     }
                 },
                 Err(e) => {
-                    self.status_toast = format!("Zeichnung lesen fehlgeschlagen: {e}");
+                    let localized_err = self.localize_ui_error(&e.to_string());
+                    self.project_open_notice = Some(ProjectOpenNotice {
+                        kind: ProjectOpenNoticeKind::IntegrityOrOpenError,
+                        title: "Zeichnung konnte nicht gelesen werden".into(),
+                        detail: format!("'{}': {localized_err}", path.display()),
+                        recovered_from: None,
+                        cleaned_temp_count: 0,
+                    });
+                    self.set_status_error(format!(
+                        "Zeichnung lesen fehlgeschlagen: {localized_err}"
+                    ));
                 }
             },
             StartupFileKind::ExternalCad => {
-                if !path.is_file() {
-                    self.status_toast = format!("CAD-Datei nicht gefunden: {}", path.display());
-                    return;
+                // Transactional FAIL-CLOSED validation: NEVER mutate active doc/solid/mesh/undo before validation!
+                let deflection = self.ctrl.mesh_quality_preset.deflection_mm();
+                match crate::document::file_loader::validate_external_cad_import_sync(
+                    path, None, deflection, None,
+                ) {
+                    Ok((validated_doc, validated_out, imported_fid)) => {
+                        let fname = path
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "Import.step".into());
+                        let undo_label = format!("CAD-Import: {}", validated_doc.name);
+                        self.project_open_notice = None;
+                        self.clear_analysis_overlays_keep_temp_dir();
+                        self.awaiting_sketch_plane = false;
+                        self.editing_sketch_plane_for = None;
+                        self.pending_sketch_tool = None;
+                        self.center_mode = CenterMode::Viewport3D;
+                        self.ribbon_tab = RibbonTab::Features;
+                        self.selection.clear();
+                        self.selected_plane = None;
+                        self.appearance_override_rgb = None;
+                        self.appearance_override_pbr = None;
+                        self.ctrl.install_validated_rebuild_output(
+                            validated_doc,
+                            validated_out,
+                            None,
+                            None,
+                            true,
+                            &undo_label,
+                            false,
+                        );
+                        self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
+                        let pmi_note = self.hydrate_step_pmi_if_applicable(path);
+                        self.reset_workspaces_for_standalone_part();
+                        self.sync_fem_and_evidence_freshness();
+                        self.tree_state.selected_feature = Some(imported_fid);
+                        self.cleanup_project_temp_dir();
+                        Self::frame_camera_for_doc(&mut self.camera, &self.ctrl);
+                        let mat_note = Self::material_provenance_toast_note(&self.ctrl.doc);
+                        self.set_status_ok(format!(
+                            "CAD-Modell '{fname}' importiert{pmi_note}{mat_note} (Tipp: als .hcproj speichern)"
+                        ));
+                    }
+                    Err(err) => {
+                        self.report_file_load_error(&err);
+                    }
                 }
-                self.project_open_notice = None;
-                self.clear_analysis_overlays_keep_temp_dir();
-                let stem = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("Import")
-                    .to_string();
-                let fname = path
-                    .file_name()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "Import.step".into());
-                let mut doc = PartDocument::empty(&stem);
-                let id = doc.push_feature(
-                    fname.clone(),
-                    FeatureKind::ImportedStep {
-                        path: path.to_path_buf(),
-                    },
-                );
-                self.center_mode = CenterMode::Viewport3D;
-                self.ribbon_tab = RibbonTab::Features;
-                self.selection.clear();
-                self.selected_plane = None;
-                self.appearance_override_rgb = None;
-                self.appearance_override_pbr = None;
-                self.ctrl.replace_document_from_cad_import(doc, path, true);
-                let pmi_note = self.hydrate_step_pmi_if_applicable(path);
-                self.reset_workspaces_for_standalone_part();
-                self.sync_fem_and_evidence_freshness();
-                self.tree_state.selected_feature = Some(id);
-                self.cleanup_project_temp_dir();
-                self.camera
-                    .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
-                let mat_note = Self::material_provenance_toast_note(&self.ctrl.doc);
-                self.status_toast = format!(
-                    "CAD-Modell '{fname}' importiert{pmi_note}{mat_note} (Tipp: als .hcproj speichern)"
-                );
             }
             StartupFileKind::Unsupported => {
-                self.status_toast = format!("Nicht unterstuetztes Dateiformat: {}", path.display());
+                let detail = format!("Nicht unterstütztes Dateiformat: {}", path.display());
+                self.project_open_notice = Some(ProjectOpenNotice {
+                    kind: ProjectOpenNoticeKind::IntegrityOrOpenError,
+                    title: "Nicht unterstütztes Dateiformat".into(),
+                    detail: detail.clone(),
+                    recovered_from: None,
+                    cleaned_temp_count: 0,
+                });
+                self.set_status_error(detail);
             }
         }
     }
 
-    pub(crate) fn handle_dropped_files(&mut self, dropped_files: &[egui::DroppedFile]) -> bool {
-        if dropped_files.is_empty() {
-            return false;
-        }
-        let chosen = dropped_files
+    fn pick_dropped_file_path(dropped_files: &[egui::DroppedFile]) -> Option<std::path::PathBuf> {
+        dropped_files
             .iter()
             .filter_map(|df| df.path.as_deref())
             .find(|p| StartupFileKind::from_path(p) != StartupFileKind::Unsupported)
-            .or_else(|| dropped_files.iter().find_map(|df| df.path.as_deref()));
-        if let Some(path) = chosen {
-            let p = path.to_path_buf();
-            self.open_part_or_project_path(&p);
-            true
+            .or_else(|| dropped_files.iter().find_map(|df| df.path.as_deref()))
+            .map(std::path::Path::to_path_buf)
+    }
+
+    fn handle_dropped_files_async(&mut self, dropped_files: &[egui::DroppedFile]) -> bool {
+        let Some(p) = Self::pick_dropped_file_path(dropped_files) else {
+            return false;
+        };
+        if self.has_unsaved_changes() {
+            self.pending_unsaved_action = Some(PendingUnsavedAction::OpenPath(p));
         } else {
-            false
+            self.start_async_file_open(p);
         }
+        true
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn handle_dropped_files(&mut self, dropped_files: &[egui::DroppedFile]) -> bool {
+        let Some(p) = Self::pick_dropped_file_path(dropped_files) else {
+            return false;
+        };
+        if self.has_unsaved_changes() {
+            self.pending_unsaved_action = Some(PendingUnsavedAction::OpenPath(p));
+        } else {
+            self.open_part_or_project_path(&p);
+        }
+        true
     }
 
     fn hydrate_step_pmi_if_applicable(&mut self, path: &std::path::Path) -> String {
@@ -8069,34 +8874,55 @@ impl HainbuchCadApp {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn import_step_path(&mut self, p: std::path::PathBuf) {
-        self.awaiting_sketch_plane = false;
-        self.pending_sketch_tool = None;
-        self.ctrl.push_undo_atomic();
-        let fname = p
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "Import.step".into());
-        let step_path_for_pmi = p.clone();
-        let id = self
-            .ctrl
-            .doc
-            .push_feature(fname.clone(), FeatureKind::ImportedStep { path: p });
-        self.tree_state.selected_feature = Some(id);
-        self.ribbon_tab = RibbonTab::Features;
-        self.center_mode = CenterMode::Viewport3D;
-        self.ctrl
-            .rebuild_and_apply_cad_import_provenance(&step_path_for_pmi);
-        self.sync_featureworks_freshness();
-        self.sync_fem_and_evidence_freshness();
-        let pmi_note = self.hydrate_step_pmi_if_applicable(&step_path_for_pmi);
-        self.sync_pmi_from_part_to_drawing();
-        self.camera
-            .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
-        let mat_note = Self::material_provenance_toast_note(&self.ctrl.doc);
-        self.status_toast = format!(
-            "CAD-Modell '{fname}' importiert{pmi_note}{mat_note} (Tipp: als .hcproj speichern fuer portable Einbettung)"
-        );
+        // Transactional FAIL-CLOSED validation: NEVER mutate active doc/solid/mesh/undo before validation!
+        let deflection = self.ctrl.mesh_quality_preset.deflection_mm();
+        match crate::document::file_loader::validate_external_cad_import_sync(
+            &p,
+            Some(&self.ctrl.doc),
+            deflection,
+            None,
+        ) {
+            Ok((validated_doc, validated_out, added_feature_id)) => {
+                let fname = p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Import.step".into());
+                let cur_file = self.ctrl.current_file.clone();
+                let cur_proj = self.ctrl.current_project_file.clone();
+                let undo_label = format!("CAD-Import: {fname}");
+                self.project_open_notice = None;
+                self.awaiting_sketch_plane = false;
+                self.pending_sketch_tool = None;
+                self.ctrl.install_validated_rebuild_output(
+                    validated_doc,
+                    validated_out,
+                    cur_file,
+                    cur_proj,
+                    true,
+                    &undo_label,
+                    true,
+                );
+                self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
+                self.tree_state.selected_feature = Some(added_feature_id);
+                self.ribbon_tab = RibbonTab::Features;
+                self.center_mode = CenterMode::Viewport3D;
+                self.sync_featureworks_freshness();
+                self.sync_fem_and_evidence_freshness();
+                let pmi_note = self.hydrate_step_pmi_if_applicable(&p);
+                self.sync_pmi_from_part_to_drawing();
+                Self::frame_camera_for_doc(&mut self.camera, &self.ctrl);
+                let mat_note = Self::material_provenance_toast_note(&self.ctrl.doc);
+                self.set_status_ok(format!(
+                    "CAD-Modell '{fname}' importiert{pmi_note}{mat_note} (Tipp: als .hcproj speichern für portable Einbettung)"
+                ));
+            }
+            Err(err) => {
+                self.report_file_load_error(&err);
+            }
+        }
     }
 
     fn handle_tree_action(&mut self, tree_act: FeatureTreeAction) {
@@ -8405,62 +9231,13 @@ impl HainbuchCadApp {
             }
             RibbonAction::NewSketchOnFace => self.create_sketch_on_selected_face(),
             RibbonAction::NewEmptyPart => {
-                self.clear_analysis_overlays_keep_temp_dir();
-                self.selection.clear();
-                self.selected_plane = None;
-                self.appearance_override_rgb = None;
-                self.appearance_override_pbr = None;
-                self.show_planes = true;
-                self.show_plane_labels = true;
-                self.awaiting_sketch_plane = true;
-                self.ribbon_tab = RibbonTab::Sketch;
-                self.center_mode = CenterMode::Viewport3D;
-                self.ctrl
-                    .replace_document(Self::default_startup_document(), None, None, true);
-                self.reset_workspaces_for_standalone_part();
-                self.cleanup_project_temp_dir();
-                Self::frame_camera_for_doc(&mut self.camera, &self.ctrl);
-                self.status_toast =
-                    "Start: Bitte zuerst eine Ebene im 3D-Fenster waehlen (Vorne / Oben / Rechts)"
-                        .into();
+                self.request_guarded_document_action(ctx, PendingUnsavedAction::NewEmptyPart);
             }
             RibbonAction::LoadSampleFlange => {
-                self.clear_analysis_overlays_keep_temp_dir();
-                self.center_mode = CenterMode::Viewport3D;
-                self.ribbon_tab = RibbonTab::Features;
-                self.selection.clear();
-                self.selected_plane = None;
-                self.appearance_override_rgb = None;
-                self.appearance_override_pbr = None;
-                self.ctrl.replace_document(
-                    PartDocument::sample_hainbuch_flange(),
-                    None,
-                    None,
-                    true,
-                );
-                self.reset_workspaces_for_standalone_part();
-                self.cleanup_project_temp_dir();
-                self.camera
-                    .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
-                self.status_toast = "HAINBUCH Spannflansch DN110 geladen".into();
+                self.request_guarded_document_action(ctx, PendingUnsavedAction::LoadSampleFlange);
             }
             RibbonAction::OpenHcad => {
-                if let Some(p) = rfd::FileDialog::new()
-                    .add_filter(
-                        "Hainbuch CAD (Teil / Projekt / Baugruppe / Zeichnung / CAD)",
-                        &[
-                            "hcad", "hcpart", "hcproj", "hcasm", "hcdrw", "step", "stp", "iges",
-                            "igs", "brep", "brp", "stl", "json",
-                        ],
-                    )
-                    .add_filter("Hainbuch Teil", &["hcad", "hcpart", "json"])
-                    .add_filter("Hainbuch Projektpaket", &["hcproj"])
-                    .add_filter("Hainbuch Baugruppe", &["hcasm"])
-                    .add_filter("Hainbuch Zeichnung", &["hcdrw"])
-                    .pick_file()
-                {
-                    self.open_part_or_project_path(&p);
-                }
+                self.request_guarded_document_action(ctx, PendingUnsavedAction::OpenFileDialog);
             }
             RibbonAction::SaveHcad => {
                 let target = self.ctrl.current_file.clone().or_else(|| {
@@ -8480,24 +9257,12 @@ impl HainbuchCadApp {
                     .save_file()
                 {
                     if self.save_hcad_to_path(&p).is_ok() {
-                        self.status_toast = format!("Gespeichert unter: {}", p.display());
+                        self.set_status_ok(format!("Gespeichert unter: {}", p.display()));
                     }
                 }
             }
             RibbonAction::OpenProjectPackage => {
-                if let Some(p) = rfd::FileDialog::new()
-                    .add_filter("Hainbuch Projektpaket", &["hcproj"])
-                    .add_filter(
-                        "Hainbuch CAD (Alle Formate)",
-                        &[
-                            "hcproj", "hcad", "hcpart", "hcasm", "hcdrw", "step", "stp", "iges",
-                            "igs", "brep", "brp", "stl", "json",
-                        ],
-                    )
-                    .pick_file()
-                {
-                    self.open_part_or_project_path(&p);
-                }
+                self.request_guarded_document_action(ctx, PendingUnsavedAction::OpenProjectDialog);
             }
             RibbonAction::SaveProjectPackage => {
                 let default_name = format!("{}.hcproj", self.ctrl.doc.name);
@@ -8520,7 +9285,7 @@ impl HainbuchCadApp {
                     )
                     .pick_file()
                 {
-                    self.import_step_path(p);
+                    self.start_async_cad_import(p);
                 }
             }
             RibbonAction::ExportStep => {
@@ -12549,6 +13314,7 @@ impl HainbuchCadApp {
         }
         let mut do_undo = false;
         let mut do_redo = false;
+        let mut do_open = false;
         let mut do_save = false;
         let mut do_delete = false;
         let mut do_esc = false;
@@ -12558,7 +13324,11 @@ impl HainbuchCadApp {
         let mut do_prev_view = false;
 
         ctx.input(|i| {
-            if i.key_pressed(egui::Key::Space) && self.center_mode == CenterMode::Viewport3D {
+            let no_mod = !i.modifiers.command && !i.modifiers.ctrl && !i.modifiers.alt;
+            if no_mod
+                && i.key_pressed(egui::Key::Space)
+                && self.center_mode == CenterMode::Viewport3D
+            {
                 self.show_view_popup = !self.show_view_popup;
             }
             if i.modifiers.alt
@@ -12567,31 +13337,22 @@ impl HainbuchCadApp {
             {
                 do_prev_view = true;
             }
-            if i.key_pressed(egui::Key::X)
-                && !i.modifiers.command
-                && !i.modifiers.ctrl
-                && !i.modifiers.alt
-                && self.center_mode == CenterMode::Viewport3D
-            {
+            if no_mod && i.key_pressed(egui::Key::X) && self.center_mode == CenterMode::Viewport3D {
                 self.section.enabled = !self.section.enabled;
             }
-            if i.key_pressed(egui::Key::F) && self.center_mode == CenterMode::Viewport3D {
+            if no_mod && i.key_pressed(egui::Key::F) && self.center_mode == CenterMode::Viewport3D {
                 Self::frame_camera_for_doc(&mut self.camera, &self.ctrl);
             }
-            if i.key_pressed(egui::Key::O) && self.center_mode == CenterMode::Viewport3D {
+            if no_mod && i.key_pressed(egui::Key::O) && self.center_mode == CenterMode::Viewport3D {
                 self.camera.projection = self.camera.projection.toggle();
             }
-            if i.key_pressed(egui::Key::P) && self.center_mode == CenterMode::Viewport3D {
+            if no_mod && i.key_pressed(egui::Key::P) && self.center_mode == CenterMode::Viewport3D {
                 do_pivot = true;
             }
-            if i.key_pressed(egui::Key::E) && self.center_mode == CenterMode::Viewport3D {
+            if no_mod && i.key_pressed(egui::Key::E) && self.center_mode == CenterMode::Viewport3D {
                 do_toggle_plane_filter = true;
             }
-            if self.center_mode == CenterMode::Viewport3D
-                && !i.modifiers.command
-                && !i.modifiers.ctrl
-                && !i.modifiers.alt
-            {
+            if self.center_mode == CenterMode::Viewport3D && no_mod {
                 if i.key_pressed(egui::Key::Num1) {
                     self.camera.transition_to_standard_view(StandardView::Front);
                 }
@@ -12619,6 +13380,9 @@ impl HainbuchCadApp {
             if i.key_pressed(egui::Key::Escape) {
                 do_esc = true;
             }
+            if (i.modifiers.command || i.modifiers.ctrl) && i.key_pressed(egui::Key::O) {
+                do_open = true;
+            }
             if i.modifiers.command && i.key_pressed(egui::Key::B) {
                 do_rebuild_shortcut = true;
             }
@@ -12643,17 +13407,17 @@ impl HainbuchCadApp {
         });
 
         if do_prev_view && self.camera.pop_previous_view() {
-            self.status_toast = "Vorherige Ansicht wiederhergestellt (Alt+Links)".into();
+            self.set_status_info("Vorherige Ansicht wiederhergestellt (Alt+Links)");
         }
         if do_toggle_plane_filter {
             self.selection.filter = if self.selection.filter == SelectionFilter::PlanesOnly {
-                self.status_toast = "Auswahlfilter: Alle (Flaechen/Kanten/Ebenen)".into();
+                self.set_status_info("Auswahlfilter: Alle (Flächen/Kanten/Ebenen)");
                 SelectionFilter::All
             } else {
                 self.show_planes = true;
-                self.status_toast =
-                    "Auswahlfilter: Nur Ebenen aktiv (Innenflaeche klickbar, Tab wechselt bei Ueberlagerung)"
-                        .into();
+                self.set_status_info(
+                    "Auswahlfilter: Nur Ebenen aktiv (Innenfläche klickbar, Tab wechselt bei Überlagerung)",
+                );
                 SelectionFilter::PlanesOnly
             };
         }
@@ -12665,15 +13429,15 @@ impl HainbuchCadApp {
             if self.editing_sketch_plane_for.is_some() {
                 self.editing_sketch_plane_for = None;
                 self.banner_hover_plane = None;
-                self.status_toast = "Skizzenebene aendern abgebrochen".into();
+                self.set_status_info("Skizzenebene ändern abgebrochen");
             } else if self.awaiting_sketch_plane {
                 self.awaiting_sketch_plane = false;
                 self.pending_sketch_tool = None;
                 self.banner_hover_plane = None;
-                self.status_toast = "Skizzen-Ebenenauswahl abgebrochen".into();
+                self.set_status_info("Skizzen-Ebenenauswahl abgebrochen");
             } else if self.pending_cmd.is_some() {
                 self.cancel_pending_cmd(ctx);
-                self.status_toast = "Befehl abgebrochen".into();
+                self.set_status_info("Befehl abgebrochen");
             } else {
                 self.tool = ViewportTool::Select;
                 self.show_view_popup = false;
@@ -12692,10 +13456,10 @@ impl HainbuchCadApp {
             } else if self.center_mode == CenterMode::Assembly {
                 if self.workspaces.assembly.undo() {
                     self.bump_motion_job_generation_and_cancel_if_active(
-                        "Hintergrund-Bewegungsstudie durch Rueckgaengig abgebrochen.",
+                        "Hintergrund-Bewegungsstudie durch Rückgängig abgebrochen.",
                     );
                     let _ = self.workspaces.assembly.sync_motion_freshness();
-                    self.status_toast = "Baugruppe: Rueckgaengig (Ctrl+Z)".into();
+                    self.set_status_info("Baugruppe: Rückgängig (Ctrl+Z)");
                 }
             } else {
                 self.cancel_pending_cmd(ctx);
@@ -12708,9 +13472,9 @@ impl HainbuchCadApp {
                     self.sync_fem_and_evidence_freshness();
                     let _ = self.sync_linked_assembly_and_motion_if_affected();
                     self.bump_design_table_generation_and_cancel_if_active(
-                        "Hintergrund-Design-Table-Validierung durch Rueckgaengig abgebrochen.",
+                        "Hintergrund-Design-Table-Validierung durch Rückgängig abgebrochen.",
                     );
-                    self.status_toast = "Rueckgaengig (Ctrl+Z)".into();
+                    self.set_status_info("Rückgängig (Ctrl+Z)");
                 }
             }
         }
@@ -12723,7 +13487,7 @@ impl HainbuchCadApp {
                         "Hintergrund-Bewegungsstudie durch Wiederherstellen abgebrochen.",
                     );
                     let _ = self.workspaces.assembly.sync_motion_freshness();
-                    self.status_toast = "Baugruppe: Wiederhergestellt (Ctrl+Y)".into();
+                    self.set_status_info("Baugruppe: Wiederhergestellt (Ctrl+Y)");
                 }
             } else {
                 self.cancel_pending_cmd(ctx);
@@ -12738,9 +13502,17 @@ impl HainbuchCadApp {
                     self.bump_design_table_generation_and_cancel_if_active(
                         "Hintergrund-Design-Table-Validierung durch Wiederherstellen abgebrochen.",
                     );
-                    self.status_toast = "Wiederhergestellt (Ctrl+Y)".into();
+                    self.set_status_info("Wiederhergestellt (Ctrl+Y)");
                 }
             }
+        }
+        if do_open {
+            #[cfg(test)]
+            {
+                self.ctrl_o_open_triggered_count =
+                    self.ctrl_o_open_triggered_count.saturating_add(1);
+            }
+            self.handle_ribbon_action(ctx, RibbonAction::OpenHcad);
         }
         if do_save {
             self.handle_ribbon_action(ctx, RibbonAction::SaveHcad);
@@ -12814,9 +13586,13 @@ impl HainbuchCadApp {
         let worker_status_owned: Option<String> = match self.worker.active_label() {
             Some(lbl) => Some(format!("{lbl} ({worker_threads}T)")),
             None if worker_threads > 0 => Some(format!("Abbruch ({worker_threads}T)...")),
-            None => None,
+            None => self
+                .file_loader
+                .progress()
+                .map(|prog| format!("Lade {}", prog.file_name)),
         };
-        draw_status_bar(
+        let toast_level = self.effective_status_toast_level();
+        draw_status_bar_with_level(
             ctx,
             &self.ctrl,
             &mut self.panels,
@@ -12832,6 +13608,7 @@ impl HainbuchCadApp {
             &self.status_toast,
             &self.gpu_backend_name,
             self.live_sync.sync_count,
+            toast_level,
         );
     }
 
@@ -12860,7 +13637,7 @@ impl HainbuchCadApp {
                                 .color(accent),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Schliessen").clicked() {
+                            if ui.small_button("Schließen").clicked() {
                                 dismiss = true;
                             }
                         });
@@ -12901,8 +13678,8 @@ impl HainbuchCadApp {
     }
 }
 
-impl eframe::App for HainbuchCadApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl HainbuchCadApp {
+    pub(crate) fn update_egui_frame(&mut self, ctx: &egui::Context) {
         // Synchronize active unit system (MMGS / IPS Inch) & language (DE / EN) for all panels & DragValues
         crate::ui::i18n::set_active_unit_system(self.panels.unit_system);
         crate::ui::i18n::set_active_language(self.panels.ui_lang);
@@ -12914,12 +13691,11 @@ impl eframe::App for HainbuchCadApp {
 
         // Intercept window close when there are unsaved changes (crash-safe confirmation)
         if ctx.input(|i| i.viewport().close_requested()) {
-            if (self.ctrl.dirty || self.ctrl.has_modified_transaction())
-                && !self.allow_close_without_save
-            {
+            if self.has_unsaved_changes() && !self.allow_close_without_save {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.show_unsaved_close_confirm = true;
-            } else {
+                self.pending_unsaved_action = Some(PendingUnsavedAction::CloseWindow);
+            } else if !self.is_secondary_instance {
                 autosave::clear_autosave();
             }
         }
@@ -12927,7 +13703,7 @@ impl eframe::App for HainbuchCadApp {
         // Handle files dragged & dropped onto the window (and macOS Finder open events forwarded as dropped files)
         let dropped_files = ctx.input(|i| i.raw.dropped_files.clone());
         if !dropped_files.is_empty() {
-            self.handle_dropped_files(&dropped_files);
+            self.handle_dropped_files_async(&dropped_files);
         }
 
         // Poll live MCP-to-GUI synchronization bridge
@@ -12941,15 +13717,23 @@ impl eframe::App for HainbuchCadApp {
         if self.camera.tick(dt_s) {
             ctx.request_repaint();
         }
-        self.ctrl.tick_autosave_session(
-            Some(&self.workspaces.assembly.assembly),
-            Some(&self.workspaces.drawing.drawing_cfg),
-        );
+        // Isolate secondary instances so Instance 2 NEVER overwrites Instance 1's autosave recovery file!
+        if !self.is_secondary_instance {
+            self.ctrl.tick_autosave_session(
+                Some(&self.workspaces.assembly.assembly),
+                Some(&self.workspaces.drawing.drawing_cfg),
+            );
+        }
 
         // Poll non-blocking background engineering worker (FEM / Drawing / Evidence / Workholding)
         let _ = self.poll_background_worker_once();
         if self.worker.is_busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+
+        // Poll non-blocking desktop file loader (ZERO extra repaints & ZERO OCCT locks when idle!)
+        if self.poll_file_loader_once() {
+            ctx.request_repaint();
         }
 
         // Clear stale RefPlane selection if the plane was deleted, suppressed, or rolled back
@@ -13052,8 +13836,9 @@ impl eframe::App for HainbuchCadApp {
         self.last_pending_active = pending_now;
 
         // 3 & 4. Left Manager & Right Panels (Unified Hainbuch CAD 4-Tab Mode vs Classic Split Mode)
+        let active_err = self.has_active_error();
         if self.panels.unified_left_tabs {
-            let mgr_out = draw_left_manager_panel(
+            let mgr_out = draw_left_manager_panel_with_status(
                 ctx,
                 &mut self.ctrl,
                 &mut self.panels,
@@ -13063,6 +13848,7 @@ impl eframe::App for HainbuchCadApp {
                 &mut self.section,
                 &mut self.config_state,
                 &mut self.dimxpert,
+                active_err,
             );
             self.handle_tree_action(mgr_out.tree_action);
             self.handle_property_action(ctx, mgr_out.prop_action);
@@ -13074,8 +13860,9 @@ impl eframe::App for HainbuchCadApp {
                     self.selection.clear();
                     self.selected_plane = None;
                     self.selection.selected_faces.push(fid);
-                    self.status_toast =
-                        format!("Toleranz-Manager: Flaeche #{fid} im 3D-Viewport markiert");
+                    self.set_status_info(format!(
+                        "Toleranz-Manager: Fläche #{fid} im 3D-Viewport markiert"
+                    ));
                 }
                 DimXpertAction::Toast(msg) => self.status_toast = msg,
             }
@@ -13085,13 +13872,14 @@ impl eframe::App for HainbuchCadApp {
             self.last_pending_active = self.pending_cmd.is_some();
         } else {
             // Classic split left FeatureManager + right PropertyManager
-            let tree_act = draw_feature_manager(
+            let tree_act = draw_feature_manager_with_status(
                 ctx,
                 &mut self.ctrl,
                 &mut self.tree_state,
                 &mut self.panels.show_feature_manager,
                 self.selection.body_selected,
                 &self.selection.selected_faces,
+                active_err,
             );
             self.handle_tree_action(tree_act);
         }
@@ -13157,10 +13945,10 @@ impl eframe::App for HainbuchCadApp {
                 }
             }
             TaskPaneAction::OpenPartFile(path) => {
-                self.open_part_or_project_path(&path);
+                self.request_guarded_document_action(ctx, PendingUnsavedAction::OpenPath(path));
             }
             TaskPaneAction::ImportStepFile(path) => {
-                self.import_step_path(path);
+                self.start_async_cad_import(path);
             }
             TaskPaneAction::ApplyAppearance(preset) => {
                 self.appearance_override_rgb = Some(preset.rgb);
@@ -13544,6 +14332,8 @@ impl eframe::App for HainbuchCadApp {
             last_compute_ms: self.featureworks_last_compute_ms,
             last_error: self.featureworks_last_error.as_deref(),
         };
+        let mut legacy_unsaved_close_confirm =
+            self.show_unsaved_close_confirm && self.pending_unsaved_action.is_none();
         let dlg_act = draw_dialogs(
             ctx,
             &mut self.ctrl,
@@ -13562,9 +14352,42 @@ impl eframe::App for HainbuchCadApp {
             &mut self.show_shortcuts_modal,
             &mut self.show_about_modal,
             &mut self.show_recovery_prompt,
-            &mut self.show_unsaved_close_confirm,
+            &mut legacy_unsaved_close_confirm,
         );
+        if self.pending_unsaved_action.is_none() {
+            self.show_unsaved_close_confirm = legacy_unsaved_close_confirm;
+        }
         self.handle_dialog_action(ctx, dlg_act);
+
+        // Generalized unsaved-changes confirmation modal (Close / New / Load Sample / Open / Drop)
+        self.show_pending_unsaved_changes_modal(ctx);
+
+        // Single-instance startup warning modal when another Hainbuch CAD instance is already active
+        self.show_second_instance_warning_modal_if_needed(ctx);
+
+        // Non-blocking background file loading overlay with cooperative cancel (0 repaints when idle!)
+        if let Some(prog) = self.file_loader.progress() {
+            let elapsed_s = prog.started_at.elapsed().as_secs_f32();
+            let phase_label = if prog.cancel_requested {
+                "Wird abgebrochen..."
+            } else {
+                prog.phase_de.as_str()
+            };
+            if draw_async_file_load_overlay(ctx, &prog.file_name, phase_label, None, elapsed_s) {
+                self.file_loader.cancel_active();
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+
+        // Dynamic window title (ZERO per-frame viewport command overhead when unchanged!)
+        let desired_title = crate::startup::window_title_for_doc(
+            Some(&self.ctrl.doc.name),
+            self.has_unsaved_changes(),
+        );
+        if desired_title != self.last_window_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(desired_title.clone()));
+            self.last_window_title = desired_title;
+        }
 
         // Guarantee FEM freshness & Evidence Graph sync after ANY document/material/feature edit
         // from any panel, dialog, gizmo, sketch, or repair path on this frame.
@@ -13625,10 +14448,17 @@ impl eframe::App for HainbuchCadApp {
     }
 }
 
+impl eframe::App for HainbuchCadApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.update_egui_frame(ctx);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::commands::{SketchEditorState, SketchTool};
+    use crate::ui::manager_tabs::draw_left_manager_panel;
     use hainbuch_sketch::SolveStatus;
 
     /// End-to-end professional CAD workflow regression test:
@@ -14025,9 +14855,7 @@ mod tests {
         std::fs::write(&txt_path, "hello").expect("write txt");
         app.open_part_or_project_path(&txt_path);
         assert_eq!(app.ctrl.doc.name, "kegel");
-        assert!(app
-            .status_toast
-            .contains("Nicht unterstuetztes Dateiformat"));
+        assert!(app.status_toast.contains("Nicht unterstütztes Dateiformat"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -14071,7 +14899,7 @@ mod tests {
             app_clean.project_open_notice.is_none(),
             "clean normal .hcproj must not raise a recovery/error banner"
         );
-        assert!(app_clean.status_toast.contains("SHA-256 geprueft"));
+        assert!(app_clean.status_toast.contains("SHA-256 geprüft"));
 
         // (b1) Crashed 0-byte .hcproj + valid .bak + orphaned .tmp -> MUST recover via normal user path!
         std::fs::write(&backup_path, &valid_bytes).expect("plant valid backup");
@@ -14315,9 +15143,14 @@ mod tests {
         assert!(app.active_sketch_id.is_some());
         assert_eq!(app.center_mode, CenterMode::Sketch2D);
 
-        // Creating a fresh empty part re-enters startup plane selection mode
+        // Creating a fresh empty part prompts when unsaved sketch exists, then re-enters startup plane selection mode
         let ctx = egui::Context::default();
         app.handle_ribbon_action(&ctx, RibbonAction::NewEmptyPart);
+        assert_eq!(
+            app.pending_unsaved_action,
+            Some(PendingUnsavedAction::NewEmptyPart)
+        );
+        app.confirm_discard_pending_unsaved_action(&ctx);
         assert!(app.awaiting_sketch_plane);
         assert_eq!(app.ribbon_tab, RibbonTab::Sketch);
         assert_eq!(app.center_mode, CenterMode::Viewport3D);
@@ -14802,6 +15635,11 @@ mod tests {
         app.tree_state.multi_selected = vec![rp1];
 
         app.handle_ribbon_action(&ctx, RibbonAction::NewEmptyPart);
+        assert_eq!(
+            app.pending_unsaved_action,
+            Some(PendingUnsavedAction::NewEmptyPart)
+        );
+        app.confirm_discard_pending_unsaved_action(&ctx);
         assert!(
             app.workspaces.assembly.assembly.components.is_empty(),
             "NewEmptyPart must reset assembly so SaveProjectPackage never leaks Project A's assembly"
@@ -16724,7 +17562,7 @@ mod tests {
         assert_eq!(app_tamper_env.ctrl.doc.name, "Untouched");
         assert!(app_tamper_env
             .status_toast
-            .contains("Oeffnen fehlgeschlagen"));
+            .contains("Öffnen fehlgeschlagen"));
 
         // 5b. Cold Reopen .hcproj -> restores H20 Valid AND archived H18 ledger entry (Stale)!
         let mut app_hcproj = HainbuchCadApp::new_headless_for_test(PartDocument::empty("Empty"));
@@ -17724,6 +18562,11 @@ mod tests {
         let saved_id_20 = app.live_drawing_identity().expect("saved id 20");
         let saved_out_20 = drw_20.clone();
         app.handle_ribbon_action(&ctx, RibbonAction::NewEmptyPart);
+        assert_eq!(
+            app.pending_unsaved_action,
+            Some(PendingUnsavedAction::NewEmptyPart)
+        );
+        app.confirm_discard_pending_unsaved_action(&ctx);
         assert!(app.drawing_job_generation > saved_gen_20);
         assert!(
             !app.deliver_drawing_generation_result(
@@ -19091,10 +19934,10 @@ mod tests {
         assert!(
             save_err_texts
                 .iter()
-                .any(|t| t.contains("fehlgeschlagen") && t.contains("unveraendert")),
+                .any(|t| t.contains("fehlgeschlagen") && t.contains("unverändert")),
             "failed save must paint prominent human-readable error banner, got: {save_err_texts:?}"
         );
-        let close_btn = find_button_rect(&out_save_err, "Schliessen");
+        let close_btn = find_button_rect(&out_save_err, "Schließen");
         let _ = ctx.run(click_raw_input(close_btn.center()), |ctx| {
             app.show_status_bar(ctx);
             app.show_project_open_notice_banner(ctx);
@@ -20728,7 +21571,7 @@ mod tests {
             err_texts.iter().any(|t| t.contains("abgelehnt")),
             "error banner must render clearly in multi-frame egui"
         );
-        let close_btn = find_button_rect(&out_err, "Schliessen");
+        let close_btn = find_button_rect(&out_err, "Schließen");
         let _ = c14_run_property_manager_frame(
             &ctx,
             &mut app_hcproj,
@@ -35547,6 +36390,998 @@ So
             nbody_disps[0],
             nbody_disps[1],
             nbody_disps[2],
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn c19c3_unique_temp_dir(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "hainbuch_c19c3_{tag}_{}_{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create c19c3 temp dir");
+        dir
+    }
+
+    fn c19c3_raw_input(width: f32, height: f32, time_s: f64) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, height),
+            )),
+            time: Some(time_s),
+            ..Default::default()
+        }
+    }
+
+    fn c19c3_click_raw_input(
+        width: f32,
+        height: f32,
+        time_s: f64,
+        pos: egui::Pos2,
+    ) -> egui::RawInput {
+        let mut raw = c19c3_raw_input(width, height, time_s);
+        raw.events.push(egui::Event::PointerMoved(pos));
+        raw.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        raw.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        raw
+    }
+
+    fn c19c3_key_raw_input(
+        width: f32,
+        height: f32,
+        time_s: f64,
+        key: egui::Key,
+        modifiers: egui::Modifiers,
+    ) -> egui::RawInput {
+        let mut raw = c19c3_raw_input(width, height, time_s);
+        raw.modifiers = modifiers;
+        raw.events.push(egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        });
+        raw
+    }
+
+    fn c19c3_close_requested_raw_input(width: f32, height: f32, time_s: f64) -> egui::RawInput {
+        let mut raw = c19c3_raw_input(width, height, time_s);
+        raw.viewport_id = egui::ViewportId::ROOT;
+        raw.viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(egui::ViewportEvent::Close);
+        raw
+    }
+
+    fn c19c3_examples_dir() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples")
+    }
+
+    fn c19c3_run_modal_frames(
+        ctx: &egui::Context,
+        app: &mut HainbuchCadApp,
+        width: f32,
+        height: f32,
+        time_s: &mut f64,
+    ) -> egui::FullOutput {
+        // egui::Window uses Frame 1 as an auto-sizing layout pass and paints visibly on Frame 2.
+        *time_s += 0.05;
+        let _ = ctx.run(c19c3_raw_input(width, height, *time_s), |ctx| {
+            app.update_egui_frame(ctx);
+        });
+        *time_s += 0.05;
+        ctx.run(c19c3_raw_input(width, height, *time_s), |ctx| {
+            app.update_egui_frame(ctx);
+        })
+    }
+
+    fn c19c3_poll_loader_until_idle(
+        ctx: &egui::Context,
+        app: &mut HainbuchCadApp,
+        time_s: &mut f64,
+        timeout: std::time::Duration,
+    ) {
+        let deadline = std::time::Instant::now() + timeout;
+        while app.file_loader.is_busy() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "async file loader timed out (toast={})",
+                app.status_toast
+            );
+            *time_s += 0.05;
+            let _ = ctx.run(c19c3_raw_input(1280.0, 720.0, *time_s), |ctx| {
+                app.update_egui_frame(ctx);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// Cycle 19C3 E2E #1: Non-blocking async file loading (DN110 `.hcad` & real `.hcasm`),
+    /// Frame-1 loading overlay (`Lade Datei`, `Abbrechen`), cooperative cancel preserving prior
+    /// document, proper umlaut `"Geöffnet:"` toast, and Idle `0` OCCT locks + `0` extra repaints!
+    #[test]
+    fn c19c3_desktop_async_file_open_overlay_cancel_and_idle_zero_occt() {
+        let examples = c19c3_examples_dir();
+        let dn110_hcad = examples.join("spannflansch_dn110.hcad");
+        let toplus_hcasm = examples.join("hainbuch_toplus_mini_65_ap140_10000747.hcasm");
+        assert!(
+            dn110_hcad.is_file(),
+            "missing DN110 example: {dn110_hcad:?}"
+        );
+        assert!(
+            toplus_hcasm.is_file(),
+            "missing assembly example: {toplus_hcasm:?}"
+        );
+
+        let ctx = egui::Context::default();
+        let mut app =
+            HainbuchCadApp::new_headless_for_test(HainbuchCadApp::default_startup_document());
+        let mut t = 0.1_f64;
+
+        // 1. Start async open of real DN110 .hcad -> must return immediately (NO UI freeze / black screen!)
+        let submit_t0 = std::time::Instant::now();
+        app.start_async_file_open(dn110_hcad.clone());
+        let submit_ms = submit_t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            submit_ms < 250.0,
+            "start_async_file_open must be non-blocking, took {submit_ms:.2} ms"
+        );
+        assert!(app.file_loader.is_busy());
+
+        // Frame 1+2 immediately render live non-blocking loading overlay (`Lade Datei`, `Abbrechen`)
+        let out_f1 = c19c3_run_modal_frames(&ctx, &mut app, 1280.0, 720.0, &mut t);
+        let f1_texts = c18_all_texts(&out_f1);
+        if app.file_loader.is_busy() {
+            assert!(
+                f1_texts.iter().any(|s| s.contains("Lade Datei")),
+                "Loading overlay must render 'Lade Datei' while worker runs: {f1_texts:?}"
+            );
+            assert!(
+                f1_texts.iter().any(|s| s == "Abbrechen"),
+                "Loading overlay must offer 'Abbrechen' cancel button: {f1_texts:?}"
+            );
+            assert!(
+                ctx.has_requested_repaint(),
+                "Active async file load must request repaint for live overlay polling"
+            );
+        }
+
+        // Poll to completion cleanly
+        c19c3_poll_loader_until_idle(&ctx, &mut app, &mut t, std::time::Duration::from_secs(30));
+        assert!(!app.file_loader.is_busy());
+        assert_eq!(app.ctrl.current_file.as_deref(), Some(dn110_hcad.as_path()));
+        assert!(!app.ctrl.doc.features.is_empty());
+        assert!(app.ctrl.solid.is_some(), "DN110 solid must be installed");
+        assert!(app.ctrl.mass_props.volume_mm3 > 1000.0);
+        assert!(
+            app.status_toast.contains("Geöffnet:") && !app.status_toast.contains("Geoeffnet:"),
+            "Toast must use true German umlaut 'Geöffnet:', got: {}",
+            app.status_toast
+        );
+        assert_eq!(
+            app.effective_status_toast_level(),
+            StatusToastLevel::Success
+        );
+        assert!(app.camera.distance.is_finite() && app.camera.distance > 10.0);
+        let dn110_name = app.ctrl.doc.name.clone();
+        let dn110_vol = app.ctrl.mass_props.volume_mm3;
+        let dn110_feat_count = app.ctrl.doc.features.len();
+
+        // Settle egui animations & verify Idle frames have ZERO OCCT acquisitions AND ZERO repaints (Idle CPU 0%)
+        for _ in 0..4 {
+            t += 1.0;
+            let _ = ctx.run(c19c3_raw_input(1280.0, 720.0, t), |ctx| {
+                app.update_egui_frame(ctx);
+            });
+        }
+        let occt_before_idle = hainbuch_kernel::occt_thread_mutex_profile().acquisitions;
+        t += 1.0;
+        let out_idle = ctx.run(c19c3_raw_input(1280.0, 720.0, t), |ctx| {
+            app.update_egui_frame(ctx);
+        });
+        let occt_after_idle = hainbuch_kernel::occt_thread_mutex_profile().acquisitions;
+        assert_eq!(
+            occt_after_idle - occt_before_idle,
+            0,
+            "Idle frames after async .hcad load MUST acquire 0 OCCT mutex locks"
+        );
+        assert!(
+            !ctx.has_requested_repaint(),
+            "Idle frame after async load must NOT request extra repaints (delay={:?})",
+            out_idle
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.repaint_delay)
+        );
+
+        // 2. Cancel an active async load -> previous DN110 document remains 100% untouched!
+        let tmp = c19c3_unique_temp_dir("async_cancel");
+        let hcproj_probe = tmp.join("cancel_probe.hcproj");
+        ProjectPackage::from_part(PartDocument::sample_hainbuch_flange(), None, None)
+            .save_hcproj(&hcproj_probe)
+            .expect("save cancel probe hcproj");
+
+        app.ctrl.mesh_quality_preset = crate::document::MeshQualityPreset::Standard;
+        app.start_async_file_open(hcproj_probe);
+        // Immediately render overlay (2-frame egui::Window settle) and click "Abbrechen"
+        let out_cancel_f1 = c19c3_run_modal_frames(&ctx, &mut app, 1280.0, 720.0, &mut t);
+        if app.file_loader.is_busy() {
+            let cancel_texts = c18_all_texts(&out_cancel_f1);
+            assert!(
+                cancel_texts.iter().any(|s| s.contains("Lade Datei"))
+                    && cancel_texts.iter().any(|s| s == "Abbrechen"),
+                "Active cancel probe must paint loading overlay + Abbrechen: {cancel_texts:?}"
+            );
+            let cancel_rect = find_button_rect(&out_cancel_f1, "Abbrechen");
+            t += 0.05;
+            let _ = ctx.run(
+                c19c3_click_raw_input(1280.0, 720.0, t, cancel_rect.center()),
+                |ctx| {
+                    app.update_egui_frame(ctx);
+                },
+            );
+        } else {
+            // Re-run with immediate deterministic cancel_active if the very fast path finished before frame 1
+            let hcproj_probe2 = tmp.join("cancel_probe2.hcproj");
+            ProjectPackage::from_part(PartDocument::sample_hainbuch_flange(), None, None)
+                .save_hcproj(&hcproj_probe2)
+                .expect("save cancel probe 2");
+            app.start_async_file_open(hcproj_probe2);
+            app.file_loader.cancel_active();
+        }
+        c19c3_poll_loader_until_idle(&ctx, &mut app, &mut t, std::time::Duration::from_secs(30));
+        assert_eq!(
+            app.ctrl.doc.name, dn110_name,
+            "Cancelled async load must preserve previous active document name"
+        );
+        assert_eq!(app.ctrl.doc.features.len(), dn110_feat_count);
+        assert!((app.ctrl.mass_props.volume_mm3 - dn110_vol).abs() < 1e-6);
+        assert!(
+            app.status_toast.contains("abgebrochen") && app.status_toast.contains("unverändert"),
+            "Cancelled load must report localized warning toast, got: {}",
+            app.status_toast
+        );
+        assert_eq!(
+            app.effective_status_toast_level(),
+            StatusToastLevel::Warning
+        );
+        assert!(
+            app.project_open_notice.is_none(),
+            "User-initiated cancel must not raise an integrity error banner"
+        );
+
+        // 3. Async open of real .hcasm assembly -> switches to Assembly workspace with umlaut toast + 0 idle OCCT
+        app.ctrl.mesh_quality_preset = crate::document::MeshQualityPreset::Standard;
+        app.start_async_file_open(toplus_hcasm);
+        c19c3_poll_loader_until_idle(&ctx, &mut app, &mut t, std::time::Duration::from_secs(20));
+        assert_eq!(app.center_mode, CenterMode::Assembly);
+        assert_eq!(app.ribbon_tab, RibbonTab::Assembly);
+        assert!(!app.workspaces.assembly.assembly.components.is_empty());
+        assert!(
+            app.status_toast.contains("geöffnet:") && !app.status_toast.contains("geoeffnet:"),
+            "Assembly open toast must use umlaut 'geöffnet:', got: {}",
+            app.status_toast
+        );
+        assert_eq!(
+            app.effective_status_toast_level(),
+            StatusToastLevel::Success
+        );
+        for _ in 0..4 {
+            t += 1.0;
+            let _ = ctx.run(c19c3_raw_input(1280.0, 720.0, t), |ctx| {
+                app.update_egui_frame(ctx);
+            });
+        }
+        let occt_asm_before = hainbuch_kernel::occt_thread_mutex_profile().acquisitions;
+        t += 1.0;
+        let _ = ctx.run(c19c3_raw_input(1280.0, 720.0, t), |ctx| {
+            app.update_egui_frame(ctx);
+        });
+        assert_eq!(
+            hainbuch_kernel::occt_thread_mutex_profile().acquisitions - occt_asm_before,
+            0,
+            "Idle frames after async .hcasm load must acquire 0 OCCT mutex locks"
+        );
+        assert!(!ctx.has_requested_repaint());
+
+        eprintln!(
+            "[c19c3-t1] async_submit_ms={submit_ms:.2} | dn110_vol={dn110_vol:.1}mm3 | cancel_preserved=OK | hcasm_comps={} | idle_occt=0 | idle_repaint=false",
+            app.workspaces.assembly.assembly.components.len()
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Cycle 19C3 E2E #2: Fail-closed corrupt/empty/missing STEP & STL rejection across BOTH sync
+    /// and async paths — active DN110 doc/solid/volume/undo stays 100% untouched, toast NEVER
+    /// says `"importiert"`, pure German red error in StatusBar, NEVER green OK in FeatureManager,
+    /// plus positive STEP/STL/`.hcad` controls with German umlaut filenames!
+    #[test]
+    fn c19c3_desktop_corrupt_step_and_stl_fail_closed_never_replace_doc_or_show_green_ok() {
+        let tmp = c19c3_unique_temp_dir("corrupt_cad");
+        let ctx = egui::Context::default();
+        let mut t = 0.1_f64;
+
+        let mut app = HainbuchCadApp::new_headless_for_test(PartDocument::sample_hainbuch_flange());
+        let base_doc_name = app.ctrl.doc.name.clone();
+        let base_feat_count = app.ctrl.doc.features.len();
+        let base_vol = app.ctrl.mass_props.volume_mm3;
+        let base_sha = app
+            .ctrl
+            .solid
+            .as_ref()
+            .expect("DN110 base solid")
+            .canonical_brep_sha256()
+            .expect("DN110 base sha");
+        let base_undo_len = app.ctrl.undo_labels.len();
+        let base_dirty = app.ctrl.dirty;
+
+        let corrupt_step = tmp.join("kaputt.step");
+        std::fs::write(&corrupt_step, b"NOT_ISO_STEP_GARBAGE_PAYLOAD_$$$")
+            .expect("write corrupt step");
+        let zero_step = tmp.join("leer_0bytes.step");
+        std::fs::write(&zero_step, b"").expect("write 0-byte step");
+        let corrupt_stl = tmp.join("kaputt_bin.stl");
+        std::fs::write(&corrupt_stl, b"not_a_valid_binary_or_ascii_stl_stream")
+            .expect("write corrupt stl");
+        let empty_ascii_stl = tmp.join("leer_ascii.stl");
+        std::fs::write(&empty_ascii_stl, b"solid empty\nendsolid empty\n")
+            .expect("write empty ascii stl");
+        let missing_step = tmp.join("nicht_vorhanden.step");
+
+        let bad_cases: [(&str, &std::path::Path); 5] = [
+            ("corrupt STEP", &corrupt_step),
+            ("0-byte STEP", &zero_step),
+            ("corrupt binary STL", &corrupt_stl),
+            ("empty ASCII STL", &empty_ascii_stl),
+            ("missing STEP", &missing_step),
+        ];
+
+        let assert_fail_closed_state = |app: &HainbuchCadApp, label: &str, mode: &str| {
+            assert_eq!(
+                app.ctrl.doc.name, base_doc_name,
+                "[{label}/{mode}] active doc name must remain untouched"
+            );
+            assert_eq!(
+                app.ctrl.doc.features.len(),
+                base_feat_count,
+                "[{label}/{mode}] active feature count must remain untouched"
+            );
+            assert!(
+                app.ctrl.solid.is_some(),
+                "[{label}/{mode}] active solid must remain present"
+            );
+            assert!(
+                (app.ctrl.mass_props.volume_mm3 - base_vol).abs() < 1e-6,
+                "[{label}/{mode}] active volume must remain untouched"
+            );
+            let live_sha = app
+                .ctrl
+                .solid
+                .as_ref()
+                .expect("solid")
+                .canonical_brep_sha256()
+                .expect("sha");
+            assert_eq!(
+                live_sha, base_sha,
+                "[{label}/{mode}] active B-Rep SHA-256 must remain untouched"
+            );
+            assert_eq!(
+                app.ctrl.undo_labels.len(),
+                base_undo_len,
+                "[{label}/{mode}] undo stack must remain untouched"
+            );
+            assert_eq!(
+                app.ctrl.dirty, base_dirty,
+                "[{label}/{mode}] dirty flag must remain untouched"
+            );
+            assert!(
+                !app.status_toast.to_lowercase().contains("importiert"),
+                "[{label}/{mode}] failed CAD import must NEVER claim 'importiert', got: {}",
+                app.status_toast
+            );
+            assert_eq!(
+                app.status_toast_level,
+                StatusToastLevel::Error,
+                "[{label}/{mode}] status_toast_level must be Error (toast={})",
+                app.status_toast
+            );
+            assert_eq!(
+                app.effective_status_toast_level(),
+                StatusToastLevel::Error,
+                "[{label}/{mode}] effective_status_toast_level must be Error"
+            );
+            assert!(
+                app.has_active_error(),
+                "[{label}/{mode}] has_active_error() must be true"
+            );
+            assert_eq!(
+                app.project_open_notice.as_ref().map(|n| n.kind),
+                Some(ProjectOpenNoticeKind::IntegrityOrOpenError),
+                "[{label}/{mode}] red IntegrityOrOpenError notice must be populated"
+            );
+            for raw_en in [
+                "No such file",
+                "Failed to import",
+                "Empty solid",
+                "Permission denied",
+            ] {
+                assert!(
+                    !app.status_toast.contains(raw_en),
+                    "[{label}/{mode}] error toast must be pure German (found '{raw_en}' in '{}')",
+                    app.status_toast
+                );
+            }
+        };
+
+        for (label, path) in bad_cases {
+            // 1. Sync open_part_or_project_path
+            app.project_open_notice = None;
+            app.open_part_or_project_path(path);
+            assert_fail_closed_state(&app, label, "sync_open");
+
+            // 2. Sync import_step_path
+            app.project_open_notice = None;
+            app.import_step_path(path.to_path_buf());
+            assert_fail_closed_state(&app, label, "sync_import");
+
+            // 3. Async start_async_file_open
+            app.project_open_notice = None;
+            app.start_async_file_open(path.to_path_buf());
+            c19c3_poll_loader_until_idle(
+                &ctx,
+                &mut app,
+                &mut t,
+                std::time::Duration::from_secs(60),
+            );
+            assert_fail_closed_state(&app, label, "async_open");
+
+            // 4. Async start_async_cad_import
+            app.project_open_notice = None;
+            app.start_async_cad_import(path.to_path_buf());
+            c19c3_poll_loader_until_idle(
+                &ctx,
+                &mut app,
+                &mut t,
+                std::time::Duration::from_secs(60),
+            );
+            assert_fail_closed_state(&app, label, "async_import");
+        }
+
+        // Multi-frame UI verification after error:
+        // StatusBar paints RED error toast, and FeatureManager (both unified & classic split)
+        // NEVER renders green "OK: Alle Features ohne Fehler aufgebaut"!
+        for unified in [true, false] {
+            app.panels.unified_left_tabs = unified;
+            app.panels.active_left_tab = LeftManagerTab::FeatureManager;
+            app.panels.show_feature_manager = true;
+            t += 0.1;
+            let out_err = ctx.run(c19c3_raw_input(1480.0, 920.0, t), |ctx| {
+                app.update_egui_frame(ctx);
+            });
+            let err_texts = c18_all_texts(&out_err);
+            assert!(
+                !err_texts
+                    .iter()
+                    .any(|s| s.contains("OK: Alle Features ohne Fehler aufgebaut")),
+                "FeatureManager (unified={unified}) MUST NOT paint green OK banner after failed import: {err_texts:?}"
+            );
+            assert!(
+                c19b4_has_text_with_color(
+                    &out_err,
+                    "[!] Letzte Aktion fehlgeschlagen — Dokument unverändert",
+                    HAINBUCH_RED
+                ),
+                "FeatureManager (unified={unified}) must paint RED failed-action footer: {err_texts:?}"
+            );
+            assert!(
+                c19b4_has_text_with_color(&out_err, "CAD-Datei nicht gefunden", HAINBUCH_RED),
+                "StatusBar (unified={unified}) must paint RED error toast: {err_texts:?}"
+            );
+        }
+
+        // Positive controls: valid STEP, valid STL, and valid .hcad with German umlauts in path!
+        let sample_box = hainbuch_kernel::BrepSolid::make_box([25.0, 20.0, 15.0], [0.0, 0.0, 0.0])
+            .expect("make sample box");
+        let valid_step = tmp.join("Prüfstück_Größe_ÄÖÜ.step");
+        sample_box
+            .export_step(&valid_step)
+            .expect("export umlaut STEP");
+        let valid_stl = tmp.join("Prüfstück_Größe_ÄÖÜ.stl");
+        sample_box
+            .export_stl(&valid_stl, 0.1)
+            .expect("export umlaut STL");
+        let valid_hcad = tmp.join("Prüfstück_Größe_ÄÖÜ.hcad");
+        app.ctrl
+            .doc
+            .save_to_file(&valid_hcad)
+            .expect("save umlaut hcad");
+
+        // Valid STEP (sync + async)
+        app.open_part_or_project_path(&valid_step);
+        assert_eq!(app.status_toast_level, StatusToastLevel::Success);
+        assert!(!app.has_active_error());
+        assert_eq!(app.ctrl.doc.name, "Prüfstück_Größe_ÄÖÜ");
+        assert!(app.ctrl.solid.is_some());
+        assert!((app.ctrl.mass_props.volume_mm3 - 7500.0).abs() < 25.0);
+
+        app.start_async_file_open(valid_step.clone());
+        c19c3_poll_loader_until_idle(&ctx, &mut app, &mut t, std::time::Duration::from_secs(20));
+        assert_eq!(app.status_toast_level, StatusToastLevel::Success);
+        assert!(!app.has_active_error());
+        assert!(app.ctrl.solid.is_some());
+
+        // Valid STL (async)
+        app.start_async_file_open(valid_stl);
+        c19c3_poll_loader_until_idle(&ctx, &mut app, &mut t, std::time::Duration::from_secs(20));
+        assert_eq!(app.status_toast_level, StatusToastLevel::Success);
+        assert!(!app.has_active_error());
+        assert!(app.ctrl.solid.is_some());
+        assert!(!app.ctrl.mesh.indices.is_empty());
+
+        // Valid .hcad with umlauts (async)
+        app.start_async_file_open(valid_hcad);
+        c19c3_poll_loader_until_idle(&ctx, &mut app, &mut t, std::time::Duration::from_secs(20));
+        assert_eq!(app.status_toast_level, StatusToastLevel::Success);
+        assert!(!app.has_active_error());
+        assert!(app.status_toast.contains("Geöffnet:"));
+
+        eprintln!(
+            "[c19c3-t2] bad_cases=5x4=20 FAIL_CLOSED | green_ok_suppressed=YES | positive_umlaut_step_stl_hcad=OK"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Cycle 19C3 E2E #3: `O` vs `Ctrl+O`/`Cmd+O`, generalized `"Ungespeicherte Änderungen"` modal
+    /// across `NewEmptyPart`/`LoadSampleFlange`/`Ctrl+O`/`close_requested()`, second-instance
+    /// warning modal + autosave isolation, dynamic window title, responsive full-chrome layout at
+    /// `1024×640`/`1280×720`/`1480×920` (`19C3`, `19.4.0`, `Öffnen (.hcad)...   Ctrl+O`), and
+    /// PASS baseline regression check (empty startup, LoadSampleFlange, umlaut `.hcad`, corrupt
+    /// `.hcad`, idle `0` OCCT locks).
+    #[test]
+    fn c19c3_desktop_ctrl_o_unsaved_changes_modal_second_instance_version_and_layout() {
+        let tmp = c19c3_unique_temp_dir("ux_shortcuts_modals");
+        let ctx = egui::Context::default();
+        let mut t = 0.1_f64;
+
+        let mut app =
+            HainbuchCadApp::new_headless_for_test(HainbuchCadApp::default_startup_document());
+        app.suppress_native_file_dialogs_for_test = true;
+
+        // ------------------------------------------------------------------
+        // PASS Baseline 1: Clean empty startup
+        // ------------------------------------------------------------------
+        assert!(app.ctrl.doc.features.is_empty());
+        assert!(app.awaiting_sketch_plane);
+        assert_eq!(app.ribbon_tab, RibbonTab::Sketch);
+        assert_eq!(app.center_mode, CenterMode::Viewport3D);
+        t += 0.1;
+        let out_start = ctx.run(c19c3_raw_input(1280.0, 720.0, t), |ctx| {
+            app.update_egui_frame(ctx);
+        });
+        let start_cmds = out_start
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.commands.clone())
+            .unwrap_or_default();
+        assert!(
+            start_cmds.iter().any(|c| matches!(
+                c,
+                egui::ViewportCommand::Title(title)
+                    if title.contains("Hainbuch CAD 19.4.0 (19C3)") && title.contains("Neues_Bauteil")
+            )),
+            "Dynamic window title must emit 19.4.0 (19C3) + doc name, got: {start_cmds:?}"
+        );
+
+        // ------------------------------------------------------------------
+        // (A) Bare `O` toggles camera projection; `Ctrl+O` & `Cmd+O` NEVER toggle projection and fire open!
+        // ------------------------------------------------------------------
+        let proj0 = app.camera.projection;
+        t += 0.1;
+        let _ = ctx.run(
+            c19c3_key_raw_input(1280.0, 720.0, t, egui::Key::O, egui::Modifiers::NONE),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert_ne!(
+            app.camera.projection, proj0,
+            "Bare 'O' must toggle camera projection"
+        );
+        assert_eq!(app.ctrl_o_open_triggered_count, 0);
+
+        let proj_after_o = app.camera.projection;
+        t += 0.1;
+        let _ = ctx.run(
+            c19c3_key_raw_input(1280.0, 720.0, t, egui::Key::O, egui::Modifiers::CTRL),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert_eq!(
+            app.camera.projection, proj_after_o,
+            "Ctrl+O must NEVER toggle camera projection"
+        );
+        assert_eq!(app.ctrl_o_open_triggered_count, 1);
+        assert_eq!(app.pending_open_dialog_triggered_count, 1);
+
+        t += 0.1;
+        let _ = ctx.run(
+            c19c3_key_raw_input(1280.0, 720.0, t, egui::Key::O, egui::Modifiers::COMMAND),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert_eq!(
+            app.camera.projection, proj_after_o,
+            "Cmd+O must NEVER toggle camera projection"
+        );
+        assert_eq!(app.ctrl_o_open_triggered_count, 2);
+        assert_eq!(app.pending_open_dialog_triggered_count, 2);
+
+        // ------------------------------------------------------------------
+        // (B) Generalized "Ungespeicherte Änderungen" modal on dirty doc
+        // ------------------------------------------------------------------
+        // LoadSampleFlange on clean doc executes immediately with ZERO modal
+        app.handle_ribbon_action(&ctx, RibbonAction::LoadSampleFlange);
+        assert!(app.pending_unsaved_action.is_none());
+        assert_eq!(app.ctrl.doc.name, "Hainbuch_Spannflansch_DN110");
+        assert_eq!(app.ctrl.doc.features.len(), 10);
+
+        // Save to umlaut .hcad path, then modify and mark dirty
+        let umlaut_hcad = tmp.join("Spannfutter_ÄÖÜ_ß.hcad");
+        app.save_hcad_to_path(&umlaut_hcad)
+            .expect("save umlaut hcad");
+        assert!(!app.has_unsaved_changes());
+
+        app.ctrl.doc.name = "Modifiziertes_Spannfutter".into();
+        app.ctrl.dirty = true;
+        assert!(app.has_unsaved_changes());
+
+        // Dynamic window title reflects dirty "*"
+        t += 0.1;
+        let out_dirty_title = ctx.run(c19c3_raw_input(1280.0, 720.0, t), |ctx| {
+            app.update_egui_frame(ctx);
+        });
+        let dirty_cmds = out_dirty_title
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.commands.clone())
+            .unwrap_or_default();
+        assert!(
+            dirty_cmds.iter().any(|c| matches!(
+                c,
+                egui::ViewportCommand::Title(title)
+                    if title.contains("Hainbuch CAD 19.4.0 (19C3) — Modifiziertes_Spannfutter *")
+            )),
+            "Dirty document must emit '*' in dynamic window title, got: {dirty_cmds:?}"
+        );
+
+        // B1. NewEmptyPart -> opens modal -> click "Abbrechen" preserves dirty doc
+        app.handle_ribbon_action(&ctx, RibbonAction::NewEmptyPart);
+        assert_eq!(
+            app.pending_unsaved_action,
+            Some(PendingUnsavedAction::NewEmptyPart)
+        );
+        let out_m1 = c19c3_run_modal_frames(&ctx, &mut app, 1280.0, 720.0, &mut t);
+        let m1_texts = c18_all_texts(&out_m1);
+        assert!(
+            m1_texts
+                .iter()
+                .any(|s| s.contains("Ungespeicherte Änderungen")),
+            "Modal title must render on dirty NewEmptyPart: {m1_texts:?}"
+        );
+        let cancel_btn1 = find_button_rect(&out_m1, "Abbrechen");
+        t += 0.1;
+        let _ = ctx.run(
+            c19c3_click_raw_input(1280.0, 720.0, t, cancel_btn1.center()),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert!(app.pending_unsaved_action.is_none());
+        assert_eq!(app.ctrl.doc.name, "Modifiziertes_Spannfutter");
+        assert!(app.ctrl.dirty);
+
+        // B2. LoadSampleFlange -> opens modal -> click "Abbrechen" preserves dirty doc
+        app.handle_ribbon_action(&ctx, RibbonAction::LoadSampleFlange);
+        assert_eq!(
+            app.pending_unsaved_action,
+            Some(PendingUnsavedAction::LoadSampleFlange)
+        );
+        let out_m2 = c19c3_run_modal_frames(&ctx, &mut app, 1280.0, 720.0, &mut t);
+        let cancel_btn2 = find_button_rect(&out_m2, "Abbrechen");
+        t += 0.1;
+        let _ = ctx.run(
+            c19c3_click_raw_input(1280.0, 720.0, t, cancel_btn2.center()),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert!(app.pending_unsaved_action.is_none());
+        assert_eq!(app.ctrl.doc.name, "Modifiziertes_Spannfutter");
+
+        // B3. close_requested() -> CancelClose + opens modal -> click "Abbrechen" preserves dirty doc
+        t += 0.1;
+        let out_close_req = ctx.run(c19c3_close_requested_raw_input(1280.0, 720.0, t), |ctx| {
+            app.update_egui_frame(ctx);
+        });
+        assert_eq!(
+            app.pending_unsaved_action,
+            Some(PendingUnsavedAction::CloseWindow)
+        );
+        assert!(app.show_unsaved_close_confirm);
+        let close_req_cmds = out_close_req
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.commands.clone())
+            .unwrap_or_default();
+        assert!(close_req_cmds
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::CancelClose)));
+        let out_close_modal = c19c3_run_modal_frames(&ctx, &mut app, 1280.0, 720.0, &mut t);
+        let cancel_close_btn = find_button_rect(&out_close_modal, "Abbrechen");
+        t += 0.1;
+        let _ = ctx.run(
+            c19c3_click_raw_input(1280.0, 720.0, t, cancel_close_btn.center()),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert!(app.pending_unsaved_action.is_none());
+        assert!(!app.allow_close_without_save);
+        assert_eq!(app.ctrl.doc.name, "Modifiziertes_Spannfutter");
+
+        // B4. Ctrl+O on dirty doc -> opens modal -> click "Speichern & fortfahren" saves to current_file & opens dialog!
+        let open_count_before = app.pending_open_dialog_triggered_count;
+        t += 0.1;
+        let _ = ctx.run(
+            c19c3_key_raw_input(1280.0, 720.0, t, egui::Key::O, egui::Modifiers::CTRL),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert_eq!(
+            app.pending_unsaved_action,
+            Some(PendingUnsavedAction::OpenFileDialog)
+        );
+        assert_eq!(
+            app.pending_open_dialog_triggered_count, open_count_before,
+            "Dirty Ctrl+O must wait for modal confirmation before opening dialog"
+        );
+        let out_ctrl_o_dirty = c19c3_run_modal_frames(&ctx, &mut app, 1280.0, 720.0, &mut t);
+        let save_continue_btn = find_button_rect(&out_ctrl_o_dirty, "Speichern & fortfahren");
+        t += 0.1;
+        let _ = ctx.run(
+            c19c3_click_raw_input(1280.0, 720.0, t, save_continue_btn.center()),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert!(app.pending_unsaved_action.is_none());
+        assert!(
+            !app.ctrl.dirty,
+            "'Speichern & fortfahren' must save current_file and clear dirty"
+        );
+        assert_eq!(
+            app.pending_open_dialog_triggered_count,
+            open_count_before + 1,
+            "'Speichern & fortfahren' must execute pending OpenFileDialog after saving"
+        );
+        let saved_raw = std::fs::read_to_string(&umlaut_hcad).expect("read saved umlaut hcad");
+        assert!(saved_raw.contains("Modifiziertes_Spannfutter"));
+
+        // B5. "Änderungen verwerfen" on dirty NewEmptyPart executes NewEmptyPart immediately
+        app.ctrl.doc.name = "Verwerfen_Kandidat".into();
+        app.ctrl.dirty = true;
+        app.handle_ribbon_action(&ctx, RibbonAction::NewEmptyPart);
+        let out_discard = c19c3_run_modal_frames(&ctx, &mut app, 1280.0, 720.0, &mut t);
+        let discard_btn = find_button_rect(&out_discard, "Änderungen verwerfen");
+        t += 0.1;
+        let _ = ctx.run(
+            c19c3_click_raw_input(1280.0, 720.0, t, discard_btn.center()),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert!(app.pending_unsaved_action.is_none());
+        assert_eq!(app.ctrl.doc.name, "Neues_Bauteil");
+        assert!(app.ctrl.doc.features.is_empty());
+        assert!(!app.ctrl.dirty);
+
+        // ------------------------------------------------------------------
+        // (C) Second-instance warning modal & autosave isolation
+        // ------------------------------------------------------------------
+        app.is_secondary_instance = true;
+        app.show_second_instance_warning = true;
+        app.second_instance_existing_pid = Some(4242);
+        app.ctrl.mark_autosave_dirty();
+        let out_sec = c19c3_run_modal_frames(&ctx, &mut app, 1280.0, 720.0, &mut t);
+        let sec_texts = c18_all_texts(&out_sec);
+        assert!(
+            sec_texts
+                .iter()
+                .any(|s| s.contains("Zweite Instanz erkannt")),
+            "Secondary instance must render 'Zweite Instanz erkannt' modal: {sec_texts:?}"
+        );
+        assert!(
+            sec_texts.iter().any(|s| s.contains("PID 4242")),
+            "Secondary instance modal must display PID 4242: {sec_texts:?}"
+        );
+        assert!(
+            matches!(
+                app.ctrl.autosave_status,
+                crate::document::AutosaveStatus::Pending
+            ),
+            "Secondary instance must NOT flush autosave over primary instance"
+        );
+        let cont_btn = find_button_rect(&out_sec, "Trotzdem fortfahren");
+        t += 0.1;
+        let _ = ctx.run(
+            c19c3_click_raw_input(1280.0, 720.0, t, cont_btn.center()),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert!(!app.show_second_instance_warning);
+        assert_eq!(
+            app.effective_status_toast_level(),
+            StatusToastLevel::Warning
+        );
+
+        // Test "Diese Instanz schließen" button emits ViewportCommand::Close cleanly
+        app.show_second_instance_warning = true;
+        let out_sec2 = c19c3_run_modal_frames(&ctx, &mut app, 1280.0, 720.0, &mut t);
+        let close_inst_btn = find_button_rect(&out_sec2, "Diese Instanz schließen");
+        t += 0.1;
+        let out_sec_close = ctx.run(
+            c19c3_click_raw_input(1280.0, 720.0, t, close_inst_btn.center()),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert!(!app.show_second_instance_warning);
+        assert!(app.allow_close_without_save);
+        let sec_close_cmds = out_sec_close
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.commands.clone())
+            .unwrap_or_default();
+        assert!(sec_close_cmds
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::Close)));
+        app.is_secondary_instance = false;
+        app.allow_close_without_save = false;
+
+        // ------------------------------------------------------------------
+        // (D) Full chrome render at 1024x640, 1280x720, and 1480x920
+        // ------------------------------------------------------------------
+        app.open_part_or_project_path(&umlaut_hcad);
+        assert_eq!(app.ctrl.doc.name, "Modifiziertes_Spannfutter");
+        assert!(app.status_toast.contains("Geöffnet:"));
+
+        for (w, h) in [(1024.0_f32, 640.0_f32), (1280.0, 720.0), (1480.0, 920.0)] {
+            t += 0.2;
+            let out_res = ctx.run(c19c3_raw_input(w, h, t), |ctx| {
+                app.update_egui_frame(ctx);
+            });
+            let res_texts = c18_all_texts(&out_res);
+            assert!(
+                res_texts.iter().any(|s| s.contains("19C3")),
+                "Full chrome at {w}x{h} must display 19C3 version badge: {res_texts:?}"
+            );
+            if w >= 1200.0 {
+                assert!(
+                    res_texts.iter().any(|s| s.contains("19.4.0")),
+                    "Full chrome at {w}x{h} must display 19.4.0 badge: {res_texts:?}"
+                );
+            }
+        }
+
+        // Open Datei menu at 1480x920 and verify "Öffnen (.hcad)...   Ctrl+O"
+        t += 0.2;
+        let out_1480 = ctx.run(c19c3_raw_input(1480.0, 920.0, t), |ctx| {
+            app.update_egui_frame(ctx);
+        });
+        let datei_btn = find_button_rect(&out_1480, "Datei");
+        t += 0.2;
+        let _ = ctx.run(
+            c19c3_click_raw_input(1480.0, 920.0, t, datei_btn.center()),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        // Popup menu settles on the next frame
+        t += 0.1;
+        let out_menu = ctx.run(c19c3_raw_input(1480.0, 920.0, t), |ctx| {
+            app.update_egui_frame(ctx);
+        });
+        let menu_texts = c18_all_texts(&out_menu);
+        assert!(
+            menu_texts
+                .iter()
+                .any(|s| s.contains("Öffnen (.hcad)...   Ctrl+O")),
+            "Datei menu must show 'Öffnen (.hcad)...   Ctrl+O': {menu_texts:?}"
+        );
+        // Close menu cleanly
+        t += 0.2;
+        let _ = ctx.run(
+            c19c3_key_raw_input(1480.0, 920.0, t, egui::Key::Escape, egui::Modifiers::NONE),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+
+        // Open About dialog and confirm 19.4.0 + 19C3 + v19.25.7-Kandidat
+        app.show_about_modal = true;
+        let out_about = c19c3_run_modal_frames(&ctx, &mut app, 1280.0, 720.0, &mut t);
+        let about_texts = c18_all_texts(&out_about);
+        assert!(
+            about_texts.iter().any(|s| s.contains("19.4.0")
+                && s.contains("19C3")
+                && s.contains("v19.25.7-Kandidat")),
+            "About modal must show 19.4.0 / 19C3 / v19.25.7-Kandidat: {about_texts:?}"
+        );
+        app.show_about_modal = false;
+
+        // ------------------------------------------------------------------
+        // (E) PASS Baseline: Corrupt .hcad rejection without crash/doc loss + Idle 0 OCCT locks
+        // ------------------------------------------------------------------
+        let corrupt_hcad = tmp.join("kaputt.hcad");
+        std::fs::write(&corrupt_hcad, "{invalid_hcad_json").expect("write corrupt hcad");
+        app.open_part_or_project_path(&corrupt_hcad);
+        assert_eq!(app.ctrl.doc.name, "Modifiziertes_Spannfutter");
+        assert_eq!(app.effective_status_toast_level(), StatusToastLevel::Error);
+        assert_eq!(
+            app.project_open_notice.as_ref().map(|n| n.kind),
+            Some(ProjectOpenNoticeKind::IntegrityOrOpenError)
+        );
+        assert!(app.has_active_error());
+        // Dismiss notice & reopen valid umlaut .hcad cleanly
+        app.open_part_or_project_path(&umlaut_hcad);
+        assert!(!app.has_active_error());
+        assert_eq!(
+            app.effective_status_toast_level(),
+            StatusToastLevel::Success
+        );
+
+        for _ in 0..4 {
+            t += 1.0;
+            let _ = ctx.run(c19c3_raw_input(1280.0, 720.0, t), |ctx| {
+                app.update_egui_frame(ctx);
+            });
+        }
+        let occt_idle_before = hainbuch_kernel::occt_thread_mutex_profile().acquisitions;
+        t += 1.0;
+        let _ = ctx.run(c19c3_raw_input(1280.0, 720.0, t), |ctx| {
+            app.update_egui_frame(ctx);
+        });
+        assert_eq!(
+            hainbuch_kernel::occt_thread_mutex_profile().acquisitions - occt_idle_before,
+            0,
+            "Idle chrome frame must acquire 0 OCCT mutex locks"
+        );
+        assert!(!ctx.has_requested_repaint());
+
+        eprintln!(
+            "[c19c3-t3] O_vs_CtrlO=OK | unsaved_modal(New/Sample/CtrlO/Close+Save/Discard/Cancel)=OK | second_instance=OK | chrome(1024/1280/1480)=OK | pass_baseline=OK | idle_occt=0"
         );
         let _ = std::fs::remove_dir_all(&tmp);
     }

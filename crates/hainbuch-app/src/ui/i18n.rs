@@ -6,6 +6,429 @@
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU8, Ordering};
 
+/// Underlying Cargo package version (`env!("CARGO_PKG_VERSION")`).
+pub const UI_CARGO_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Active development cycle tag displayed consistently in Ribbon & About surfaces.
+pub const UI_CYCLE_TAG: &str = "19C3";
+
+/// Active release-candidate label for Cycle 19C3.
+pub const UI_CANDIDATE_VERSION: &str = "v19.25.7-Kandidat";
+
+/// Full top-menubar brand badge (`"HAINBUCH CAD 19.4.0 (19C3)"`).
+pub fn display_version_badge() -> String {
+    format!("HAINBUCH CAD {UI_CARGO_VERSION} ({UI_CYCLE_TAG})")
+}
+
+/// Compact top-menubar brand badge for narrow windows (`< 1120 px`): `"HAINBUCH 19C3"`.
+pub fn display_version_badge_compact() -> String {
+    format!("HAINBUCH {UI_CYCLE_TAG}")
+}
+
+/// Full About-dialog headline (`"HAINBUCH CAD v19.4.0 (Zyklus 19C3 / v19.25.7-Kandidat)"`).
+pub fn display_version_about_title() -> String {
+    format!("HAINBUCH CAD v{UI_CARGO_VERSION} (Zyklus {UI_CYCLE_TAG} / {UI_CANDIDATE_VERSION})")
+}
+
+/// Honest About-dialog Cargo-base & release-state subtitle.
+pub fn display_version_about_subtitle() -> String {
+    format!(
+        "Cargo-Basis: {UI_CARGO_VERSION} | Entwicklungsstand: Zyklus {UI_CYCLE_TAG} (nicht veröffentlicht)"
+    )
+}
+
+fn is_ident_boundary_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+/// Case-insensitive ASCII phrase replacement that preserves UTF-8 non-ASCII characters,
+/// filenames, paths, numbers, and error codes verbatim.
+fn replace_ascii_phrase_ci(
+    input: &str,
+    needle: &str,
+    replacement: &str,
+    check_bounds: bool,
+) -> String {
+    if needle.is_empty() || input.len() < needle.len() {
+        return input.to_string();
+    }
+    let lower_input = input.to_ascii_lowercase();
+    let lower_needle = needle.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len() + 16);
+    let mut cursor = 0usize;
+
+    while let Some(rel) = lower_input[cursor..].find(&lower_needle) {
+        let start = cursor + rel;
+        let end = start + lower_needle.len();
+        let boundary_ok = if check_bounds {
+            let prev_ok = input[..start]
+                .chars()
+                .next_back()
+                .map(|c| !is_ident_boundary_char(c) && c != '/' && c != '\\')
+                .unwrap_or(true);
+            let next_ok = input[end..]
+                .chars()
+                .next()
+                .map(|c| !is_ident_boundary_char(c))
+                .unwrap_or(true);
+            prev_ok && next_ok
+        } else {
+            true
+        };
+        if boundary_ok {
+            out.push_str(&input[cursor..start]);
+            out.push_str(replacement);
+            cursor = end;
+        } else {
+            out.push_str(&input[cursor..end]);
+            cursor = end;
+        }
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+/// Translates serde_json's `"at line <N> column <M>"` location suffix into
+/// `"in Zeile <N>, Spalte <M>"` while keeping exact line/column numbers intact.
+fn localize_line_column_suffix_de(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let Some(rel) = lower.find("at line ") else {
+        return input.to_string();
+    };
+    let after_line = rel + "at line ".len();
+    let line_digits_len = input[after_line..]
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if line_digits_len == 0 {
+        return input.to_string();
+    }
+    let line_num = &input[after_line..after_line + line_digits_len];
+    let after_num = after_line + line_digits_len;
+    let rest_lower = &lower[after_num..];
+    if let Some(after_col_rel) = rest_lower.strip_prefix(" column ") {
+        let col_start = after_num + " column ".len();
+        let col_digits_len = after_col_rel
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if col_digits_len > 0 {
+            let col_num = &input[col_start..col_start + col_digits_len];
+            let tail = &input[col_start + col_digits_len..];
+            return format!(
+                "{}in Zeile {line_num}, Spalte {col_num}{}",
+                &input[..rel],
+                localize_line_column_suffix_de(tail)
+            );
+        }
+    }
+    format!(
+        "{}in Zeile {line_num}{}",
+        &input[..rel],
+        localize_line_column_suffix_de(&input[after_num..])
+    )
+}
+
+/// Translates common raw English Rust I/O, `serde_json`, `zip`, STEP/IGES/BREP/STL, OCCT, and FEM
+/// error phrases cleanly into idiomatic German with proper umlauts while preserving filenames,
+/// file paths, numbers, and OS/error codes verbatim.
+pub fn localize_error_message_de(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    // Ordered from most specific phrases to general fallback clauses so compound English
+    // diagnostics translate cleanly without truncating paths, numbers, or error codes.
+    const PHRASE_MAP: &[(&str, &str, bool)] = &[
+        // --- CAD Import / Export / Kernel / FEM ---
+        ("Failed to import STEP", "STEP-Import fehlgeschlagen", true),
+        ("STEP import failed", "STEP-Import fehlgeschlagen", true),
+        ("Failed to import IGES", "IGES-Import fehlgeschlagen", true),
+        ("IGES import failed", "IGES-Import fehlgeschlagen", true),
+        ("Failed to import BREP", "BREP-Import fehlgeschlagen", true),
+        ("BREP import failed", "BREP-Import fehlgeschlagen", true),
+        ("Failed to import STL", "STL-Import fehlgeschlagen", true),
+        ("STL import failed", "STL-Import fehlgeschlagen", true),
+        ("Failed to export STEP", "STEP-Export fehlgeschlagen", true),
+        ("STEP export failed", "STEP-Export fehlgeschlagen", true),
+        ("Failed to export IGES", "IGES-Export fehlgeschlagen", true),
+        ("IGES export failed", "IGES-Export fehlgeschlagen", true),
+        ("Failed to export BREP", "BREP-Export fehlgeschlagen", true),
+        ("BREP export failed", "BREP-Export fehlgeschlagen", true),
+        ("Failed to export STL", "STL-Export fehlgeschlagen", true),
+        ("STL export failed", "STL-Export fehlgeschlagen", true),
+        (
+            "Failed to parse STEP",
+            "STEP-Datei konnte nicht gelesen werden",
+            true,
+        ),
+        (
+            "Failed to parse IGES",
+            "IGES-Datei konnte nicht gelesen werden",
+            true,
+        ),
+        (
+            "Failed to parse BREP",
+            "BREP-Datei konnte nicht gelesen werden",
+            true,
+        ),
+        (
+            "Failed to parse STL",
+            "STL-Datei konnte nicht gelesen werden",
+            true,
+        ),
+        (
+            "Failed to parse JSON",
+            "JSON-Daten konnten nicht gelesen werden",
+            true,
+        ),
+        (
+            "Failed to read file",
+            "Datei konnte nicht gelesen werden",
+            true,
+        ),
+        (
+            "Failed to open file",
+            "Datei konnte nicht geöffnet werden",
+            true,
+        ),
+        (
+            "Failed to write file",
+            "Datei konnte nicht geschrieben werden",
+            true,
+        ),
+        (
+            "Failed to save file",
+            "Datei konnte nicht gespeichert werden",
+            true,
+        ),
+        (
+            "Failed to create file",
+            "Datei konnte nicht erstellt werden",
+            true,
+        ),
+        (
+            "Failed to deserialize",
+            "Daten konnten nicht deserialisiert werden",
+            true,
+        ),
+        (
+            "Failed to serialize",
+            "Daten konnten nicht serialisiert werden",
+            true,
+        ),
+        (
+            "No valid geometry found",
+            "Keine gültige 3D-Geometrie enthalten",
+            true,
+        ),
+        (
+            "no valid geometry",
+            "Keine gültige 3D-Geometrie enthalten",
+            true,
+        ),
+        ("Empty solid", "Keine gültige 3D-Geometrie enthalten", true),
+        ("Shape is null", "Leere oder ungültige 3D-Geometrie", true),
+        ("Null shape", "Leere oder ungültige 3D-Geometrie", true),
+        (
+            "Boolean operation failed",
+            "Boolesche Operation fehlgeschlagen",
+            true,
+        ),
+        ("Fillet failed", "Verrundung fehlgeschlagen", true),
+        ("Chamfer failed", "Fase fehlgeschlagen", true),
+        ("Tessellation failed", "Triangulierung fehlgeschlagen", true),
+        (
+            "Mesh generation failed",
+            "Netzgenerierung fehlgeschlagen",
+            true,
+        ),
+        (
+            "Solver failed to converge",
+            "Löser ist nicht konvergiert",
+            true,
+        ),
+        ("failed to converge", "Löser ist nicht konvergiert", true),
+        (
+            "Singular stiffness matrix",
+            "Singuläre Steifigkeitsmatrix (Lagerung prüfen)",
+            true,
+        ),
+        (
+            "Unsupported file format",
+            "Nicht unterstütztes Dateiformat",
+            true,
+        ),
+        (
+            "Unsupported file extension",
+            "Nicht unterstützte Dateiendung",
+            true,
+        ),
+        (
+            "unsupported format",
+            "Nicht unterstütztes Dateiformat",
+            true,
+        ),
+        // --- ZIP / Project Archive (`zip` crate) ---
+        (
+            "Could not find central directory end",
+            "ZIP-Verzeichnisende nicht gefunden (beschädigtes Archiv)",
+            true,
+        ),
+        ("Invalid Zip archive", "Ungültiges ZIP-/Projektarchiv", true),
+        (
+            "Unsupported Zip archive",
+            "Nicht unterstütztes ZIP-/Projektarchiv",
+            true,
+        ),
+        (
+            "File not found in archive",
+            "Datei im Projektarchiv nicht gefunden",
+            true,
+        ),
+        // --- JSON (`serde_json`) ---
+        (
+            "EOF while parsing a value",
+            "Unerwartetes Dateiende beim Lesen eines Werts",
+            true,
+        ),
+        (
+            "EOF while parsing a string",
+            "Unerwartetes Dateiende beim Lesen einer Zeichenkette",
+            true,
+        ),
+        (
+            "EOF while parsing an object",
+            "Unerwartetes Dateiende beim Lesen eines Objekts",
+            true,
+        ),
+        (
+            "EOF while parsing a list",
+            "Unerwartetes Dateiende beim Lesen einer Liste",
+            true,
+        ),
+        (
+            "EOF while parsing",
+            "Unerwartetes Dateiende beim Lesen",
+            true,
+        ),
+        ("expected value", "Wert erwartet", true),
+        ("expected ident", "Bezeichner erwartet", true),
+        (
+            "expected `,` or `}`",
+            "Komma oder schließende Klammer erwartet",
+            false,
+        ),
+        (
+            "expected `,` or `]`",
+            "Komma oder schließende eckige Klammer erwartet",
+            false,
+        ),
+        (
+            "trailing characters",
+            "Unerwartete Zeichen am Dateiende",
+            true,
+        ),
+        ("trailing comma", "Überzähliges Komma", true),
+        (
+            "key must be a string",
+            "Schlüssel muss eine Zeichenkette sein",
+            true,
+        ),
+        (
+            "data did not match any variant",
+            "Daten passen zu keinem unterstützten Format",
+            true,
+        ),
+        ("missing field", "Fehlendes Feld", true),
+        ("unknown field", "Unbekanntes Feld", true),
+        ("unknown variant", "Unbekannte Variante", true),
+        ("invalid type:", "Ungültiger Datentyp:", false),
+        ("invalid value:", "Ungültiger Wert:", false),
+        // --- Rust `std::io::Error` / OS Diagnostics ---
+        (
+            "No such file or directory",
+            "Datei oder Verzeichnis nicht gefunden",
+            true,
+        ),
+        (
+            "The system cannot find the file specified",
+            "Datei oder Verzeichnis nicht gefunden",
+            true,
+        ),
+        (
+            "The system cannot find the path specified",
+            "Pfad nicht gefunden",
+            true,
+        ),
+        ("File not found", "Datei nicht gefunden", true),
+        ("Permission denied", "Zugriff verweigert", true),
+        ("Access is denied", "Zugriff verweigert", true),
+        ("Is a directory", "Pfad ist ein Verzeichnis", true),
+        ("Not a directory", "Pfad ist kein Verzeichnis", true),
+        ("File exists", "Datei existiert bereits", true),
+        ("Directory not empty", "Verzeichnis ist nicht leer", true),
+        (
+            "Read-only file system",
+            "Schreibgeschütztes Dateisystem",
+            true,
+        ),
+        (
+            "No space left on device",
+            "Kein Speicherplatz auf dem Datenträger verfügbar",
+            true,
+        ),
+        (
+            "Disk quota exceeded",
+            "Speicherkontingent überschritten",
+            true,
+        ),
+        ("File name too long", "Dateiname zu lang", true),
+        ("Too many open files", "Zu viele geöffnete Dateien", true),
+        ("Broken pipe", "Unterbrochene Datenverbindung", true),
+        ("Connection refused", "Verbindung verweigert", true),
+        ("Connection reset", "Verbindung zurückgesetzt", true),
+        (
+            "unexpected end of file",
+            "Unerwartetes Dateiende beim Lesen",
+            true,
+        ),
+        (
+            "failed to fill whole buffer",
+            "Unerwartetes Dateiende beim Lesen",
+            true,
+        ),
+        (
+            "stream did not contain valid UTF-8",
+            "Datei enthält kein gültiges UTF-8",
+            true,
+        ),
+        ("Operation timed out", "Zeitüberschreitung", true),
+        ("timed out", "Zeitüberschreitung", true),
+        ("Operation interrupted", "Vorgang unterbrochen", true),
+        ("Invalid input", "Ungültige Eingabe", true),
+        ("Invalid data", "Ungültige Daten", true),
+        ("Open failed", "Öffnen fehlgeschlagen", true),
+        ("Load failed", "Laden fehlgeschlagen", true),
+        ("Save failed", "Speichern fehlgeschlagen", true),
+        ("Read failed", "Lesen fehlgeschlagen", true),
+        ("Write failed", "Schreiben fehlgeschlagen", true),
+        ("Import failed", "Import fehlgeschlagen", true),
+        ("Export failed", "Export fehlgeschlagen", true),
+        ("Parse error", "Lesefehler", true),
+        ("I/O error", "E/A-Fehler", true),
+        ("IO error", "E/A-Fehler", true),
+        ("(os error ", "(Systemfehler ", false),
+    ];
+
+    let mut localized = trimmed.to_string();
+    for &(en, de, check_bounds) in PHRASE_MAP {
+        localized = replace_ascii_phrase_ci(&localized, en, de, check_bounds);
+    }
+    localize_line_column_suffix_de(&localized)
+}
+
 /// Active engineering unit system for coordinate readouts and bidirectional length inputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UnitSystem {
@@ -323,25 +746,25 @@ impl LengthParseError {
         match *self {
             LengthParseError::Empty => tr(
                 lang,
-                "Eingabe leer - bitte gueltiges positives Mass eingeben.",
+                "Eingabe leer - bitte gültiges positives Maß eingeben.",
                 "Input is empty - please enter a valid positive dimension.",
             )
             .to_string(),
             LengthParseError::NonFinite => tr(
                 lang,
-                "Ungueltiger Zahlenwert (NaN / Unendlich nicht zulaessig).",
+                "Ungültiger Zahlenwert (NaN / Unendlich nicht zulässig).",
                 "Invalid numeric value (NaN / Infinity is not allowed).",
             )
             .to_string(),
             LengthParseError::InvalidSyntax => tr(
                 lang,
-                "Mass konnte nicht gelesen werden (z. B. 40.000 mm, 0.020, 1.5 in, 3/8 in).",
+                "Maß konnte nicht gelesen werden (z. B. 40.000 mm, 0.020, 1.5 in, 3/8 in).",
                 "Could not parse dimension (e.g. 40.000 mm, 0.020, 1.5 in, 3/8 in).",
             )
             .to_string(),
             LengthParseError::NonPositive(v) => match lang {
                 UiLanguage::De => format!(
-                    "Mass muss groesser als 0 sein (eingegeben: {}).",
+                    "Maß muss größer als 0 sein (eingegeben: {}).",
                     unit.format_sketch_length(v)
                 ),
                 UiLanguage::En => format!(
@@ -351,15 +774,15 @@ impl LengthParseError {
             },
             LengthParseError::BelowMinimum { value_mm, min_mm } => match lang {
                 UiLanguage::De => format!(
-                    "Mass {value_mm:.6} mm liegt unter der Minimalgrenze ({min_mm:.3} mm / 1 um) - nicht still geklemmt.",
+                    "Maß {value_mm:.6} mm liegt unter der Minimalgrenze ({min_mm:.3} mm / 1 µm) - nicht still geklemmt.",
                 ),
                 UiLanguage::En => format!(
-                    "Dimension {value_mm:.6} mm is below the minimum limit ({min_mm:.3} mm / 1 um) - not silently clamped.",
+                    "Dimension {value_mm:.6} mm is below the minimum limit ({min_mm:.3} mm / 1 µm) - not silently clamped.",
                 ),
             },
             LengthParseError::AboveMaximum { value_mm, max_mm } => match lang {
                 UiLanguage::De => format!(
-                    "Mass {value_mm:.3} mm ueberschreitet das Maximum ({max_mm:.0} mm) - nicht still geklemmt.",
+                    "Maß {value_mm:.3} mm überschreitet das Maximum ({max_mm:.0} mm) - nicht still geklemmt.",
                 ),
                 UiLanguage::En => format!(
                     "Dimension {value_mm:.3} mm exceeds the maximum limit ({max_mm:.0} mm) - not silently clamped.",
@@ -850,6 +1273,80 @@ mod tests {
         assert_eq!(
             parse_positive_length_strict_mm("abc", UnitSystem::Mm, min_mm, max_mm),
             Err(LengthParseError::InvalidSyntax)
+        );
+    }
+
+    #[test]
+    fn localize_error_message_de_translates_mixed_rust_io_json_zip_and_cad_errors_preserving_context(
+    ) {
+        let io_err = localize_error_message_de(
+            "Öffnen fehlgeschlagen: /tmp/spannflansch_dn110.hcad: No such file or directory (os error 2)",
+        );
+        assert!(
+            io_err.contains("/tmp/spannflansch_dn110.hcad"),
+            "path must be preserved verbatim: {io_err}"
+        );
+        assert!(
+            io_err.contains("Datei oder Verzeichnis nicht gefunden"),
+            "IO error must be German: {io_err}"
+        );
+        assert!(
+            io_err.contains("(Systemfehler 2)"),
+            "OS error code must stay verbatim: {io_err}"
+        );
+        assert!(!io_err.contains("No such file"));
+
+        let perm_err =
+            localize_error_message_de("/protected/part_42.step: Permission denied (os error 13)");
+        assert!(perm_err.contains("/protected/part_42.step"));
+        assert!(perm_err.contains("Zugriff verweigert"));
+        assert!(perm_err.contains("13"));
+
+        let dir_err = localize_error_message_de("Is a directory: /Users/cad/projekte");
+        assert!(dir_err.contains("Pfad ist ein Verzeichnis"));
+        assert!(dir_err.contains("/Users/cad/projekte"));
+
+        let json_err = localize_error_message_de(
+            "Failed to parse JSON in teil_01.hcad: EOF while parsing a value at line 14 column 7",
+        );
+        assert!(json_err.contains("JSON-Daten konnten nicht gelesen werden"));
+        assert!(json_err.contains("teil_01.hcad"));
+        assert!(json_err.contains("Unerwartetes Dateiende beim Lesen eines Werts"));
+        assert!(json_err.contains("in Zeile 14, Spalte 7"));
+
+        let zip_err = localize_error_message_de(
+            "Projektpaket 'baugruppe.hcproj': invalid zip archive: Could not find central directory end",
+        );
+        assert!(zip_err.contains("baugruppe.hcproj"));
+        assert!(zip_err.contains("Ungültiges ZIP-/Projektarchiv"));
+        assert!(zip_err.contains("ZIP-Verzeichnisende nicht gefunden"));
+
+        let step_err = localize_error_message_de(
+            "Failed to import STEP '/data/broken.step': Empty solid (no valid geometry)",
+        );
+        assert!(step_err.contains("STEP-Import fehlgeschlagen"));
+        assert!(step_err.contains("'/data/broken.step'"));
+        assert!(step_err.contains("Keine gültige 3D-Geometrie enthalten"));
+
+        let stl_err = localize_error_message_de(
+            "STL import failed (defekt.stl): unexpected end of file / Invalid input / timed out",
+        );
+        assert!(stl_err.contains("STL-Import fehlgeschlagen"));
+        assert!(stl_err.contains("defekt.stl"));
+        assert!(stl_err.contains("Unerwartetes Dateiende beim Lesen"));
+        assert!(stl_err.contains("Ungültige Eingabe"));
+        assert!(stl_err.contains("Zeitüberschreitung"));
+
+        assert_eq!(localize_error_message_de("   "), "");
+        assert_eq!(display_version_badge(), "HAINBUCH CAD 19.4.0 (19C3)");
+        assert_eq!(display_version_badge_compact(), "HAINBUCH 19C3");
+        assert_eq!(
+            display_version_about_title(),
+            "HAINBUCH CAD v19.4.0 (Zyklus 19C3 / v19.25.7-Kandidat)"
+        );
+        assert_eq!(
+            display_version_about_subtitle(),
+            "Cargo-Basis: 19.4.0 | Entwicklungsstand: Zyklus 19C3 (nicht veröffentlicht)"
         );
     }
 }

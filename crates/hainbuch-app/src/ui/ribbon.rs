@@ -5,6 +5,9 @@
 
 use crate::commands::{PendingFeatureType, SketchTool};
 use crate::document::{DocumentController, MeshQualityPreset};
+use crate::ui::i18n::{
+    display_version_about_title, display_version_badge, display_version_badge_compact,
+};
 use crate::ui::icons::{cad_icon_for_sketch_tool, draw_icon_button, draw_inline_icon, CadIcon};
 use crate::ui::theme::{
     active_theme_tokens, ThemeMode, CAD_AMBER, CAD_BLUE, CAD_MUTED, CAD_NAVY, HAINBUCH_RED,
@@ -15,7 +18,7 @@ use crate::viewport::{
     DisplayMode, OrbitCamera, PlaneTarget, ProjectionMode, SectionViewManager, SelectionEngine,
     SelectionFilter, StandardView,
 };
-use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
+use egui::{Color32, CornerRadius, Frame, Margin, Pos2, Rect, RichText, Stroke};
 use hainbuch_core::{BasePlane, FeatureId, FeatureKind, MaterialKind};
 
 /// Context snapshot computed from the active document, workspace mode, and 3D selection
@@ -102,7 +105,7 @@ impl RibbonContext {
         self.selected_faces > 0
     }
 
-    /// Returns a crisp German context pill string (strictly ASCII + Latin-1) for the ribbon.
+    /// Returns a crisp German context pill string for the ribbon.
     pub fn context_summary(&self) -> String {
         if self.pending_command_active {
             "Kontext: Befehl aktiv -> Parameter im PropertyManager".to_string()
@@ -118,13 +121,13 @@ impl RibbonContext {
                 self.selected_edges
             )
         } else if self.selected_cylindrical_face {
-            "Kontext: Zylindrische Flaeche -> Gewinde / Raendeln".to_string()
+            "Kontext: Zylindrische Fläche -> Gewinde / Rändeln".to_string()
         } else if self.selected_planar_face {
-            "Kontext: Planare Flaeche gewaehlt -> Skizze / Bohrung".to_string()
+            "Kontext: Planare Fläche gewählt -> Skizze / Bohrung".to_string()
         } else if self.selected_faces > 0 {
-            format!("Kontext: {} Flaeche(n) gewaehlt", self.selected_faces)
+            format!("Kontext: {} Fläche(n) gewählt", self.selected_faces)
         } else if self.selected_plane {
-            "Kontext: Ebene gewaehlt -> Neue Skizze".to_string()
+            "Kontext: Ebene gewählt -> Neue Skizze".to_string()
         } else if !self.has_solid && self.has_sketch {
             "Kontext: Skizze bereit -> Austragen / Rotation".to_string()
         } else if !self.has_solid {
@@ -295,15 +298,29 @@ pub fn draw_command_ribbon(
         .exact_height(29.0)
         .frame(menubar_frame)
         .show(ctx, |ui| {
+            let bar_w = ui.available_width();
+            let compact_badge = bar_w < 1120.0;
+            let compact_controls = bar_w < 1200.0;
+            let bar_full_rect = ui.max_rect();
+
             egui::menu::bar(ui, |ui| {
+                if compact_controls {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                }
                 crate::ui::icons::draw_hainbuch_brand_icon(ui, 19.0);
-                ui.add_space(3.0);
+                ui.add_space(2.0);
+                let badge_txt = if compact_badge {
+                    display_version_badge_compact()
+                } else {
+                    display_version_badge()
+                };
                 ui.label(
-                    RichText::new(format!("HAINBUCH CAD {}", env!("CARGO_PKG_VERSION")))
+                    RichText::new(badge_txt)
                         .strong()
-                        .size(12.5)
+                        .size(if compact_badge { 11.5 } else { 12.5 })
                         .color(HAINBUCH_RED),
-                );
+                )
+                .on_hover_text(display_version_about_title());
                 ui.separator();
 
                 // 1. Datei / File
@@ -318,7 +335,7 @@ pub fn draw_command_ribbon(
                         ui.close_menu();
                     }
                     ui.separator();
-                    if ui.button("Oeffnen (.hcad)...").clicked() {
+                    if ui.button("Öffnen (.hcad)...   Ctrl+O").clicked() {
                         action = RibbonAction::OpenHcad;
                         ui.close_menu();
                     }
@@ -332,7 +349,7 @@ pub fn draw_command_ribbon(
                     }
                     ui.separator();
                     if ui
-                        .button(RichText::new("Projektpaket (.hcproj) oeffnen...").color(CAD_BLUE))
+                        .button(RichText::new("Projektpaket (.hcproj) öffnen...").color(CAD_BLUE))
                         .clicked()
                     {
                         action = RibbonAction::OpenProjectPackage;
@@ -430,7 +447,7 @@ pub fn draw_command_ribbon(
                     if ui
                         .add_enabled(
                             can_undo_now,
-                            egui::Button::new("Rueckgaengig   Ctrl+Z"),
+                            egui::Button::new("Rückgängig   Ctrl+Z"),
                         )
                         .clicked()
                     {
@@ -525,7 +542,7 @@ pub fn draw_command_ribbon(
                         (DisplayMode::Wireframe, "Drahtgitter"),
                         (DisplayMode::Transparent, "Transparent"),
                         (DisplayMode::ZebraStripes, "Zebrastreifen (G1/G2)"),
-                        (DisplayMode::CurvatureAnalysis, "Kruemmungsanalyse"),
+                        (DisplayMode::CurvatureAnalysis, "Krümmungsanalyse"),
                     ] {
                         if ui.selectable_label(*display_mode == mode, lbl).clicked() {
                             action = RibbonAction::SetDisplayMode(mode);
@@ -555,8 +572,8 @@ pub fn draw_command_ribbon(
                     );
                 });
 
-                // 4. Einfuegen / Insert
-                ui.menu_button(tr(lang, "Einfuegen", "Insert"), |ui| {
+                // 4. Einfügen / Insert
+                ui.menu_button(tr(lang, "Einfügen", "Insert"), |ui| {
                     if ui
                         .button(RichText::new("Skizze (Neue Skizze)").strong().color(HAINBUCH_RED))
                         .clicked()
@@ -580,11 +597,11 @@ pub fn draw_command_ribbon(
                             }
                         }
                         ui.separator();
-                        if ui.button("Auf gewaehlter Ref-Ebene").clicked() {
+                        if ui.button("Auf gewählter Ref-Ebene").clicked() {
                             action = RibbonAction::NewSketchOnSelectedRefPlane;
                             ui.close_menu();
                         }
-                        if ui.button("Auf 3D-Planflaeche").clicked() {
+                        if ui.button("Auf 3D-Planfläche").clicked() {
                             action = RibbonAction::NewSketchOnFace;
                             ui.close_menu();
                         }
@@ -598,7 +615,7 @@ pub fn draw_command_ribbon(
                             ("Rotationsschnitt", PendingFeatureType::RevolveCut),
                             ("Bohrung (ISO-Assistent)", PendingFeatureType::HoleWizard),
                             ("Gewinde (ISO / DIN)", PendingFeatureType::Thread),
-                            ("Raendeln (DIN 82)", PendingFeatureType::Knurl),
+                            ("Rändeln (DIN 82)", PendingFeatureType::Knurl),
                             ("Einstich / Freistich", PendingFeatureType::Groove),
                             ("Verrundung (Fillet)", PendingFeatureType::Fillet),
                             ("Fase (Chamfer)", PendingFeatureType::Chamfer),
@@ -608,21 +625,21 @@ pub fn draw_command_ribbon(
                             ("Loft (Ausformung)", PendingFeatureType::LoftConic),
                             ("Sweep (Profil-Sweep)", PendingFeatureType::SweepProfile),
                             ("Rohr-Sweep (3D-Leitkurve)", PendingFeatureType::SweepPipe),
-                            ("Spiegeln (Koerper)", PendingFeatureType::MirrorBody),
-                            ("Formschraege (Draft)", PendingFeatureType::Draft),
+                            ("Spiegeln (Körper)", PendingFeatureType::MirrorBody),
+                            ("Formschräge (Draft)", PendingFeatureType::Draft),
                             ("Boolesche Operation", PendingFeatureType::BooleanCombine),
                             ("Basis-Blech (DIN 6935)", PendingFeatureType::SheetMetal),
-                            ("3D-Gravur / Praegen", PendingFeatureType::TextEngrave),
-                            ("Flaeche aufdicken", PendingFeatureType::ThickenSurface),
-                            ("Flaeche fuellen (3D-Patch)", PendingFeatureType::FillPatch),
-                            ("Flaechen zusammenfuegen (Knit)", PendingFeatureType::SurfaceKnit),
-                            ("Regelflaeche (Ruled Surface)", PendingFeatureType::RuledSurface),
-                            ("Flaeche trimmen (Trim)", PendingFeatureType::SurfaceTrim),
-                            ("Flaeche verlaengern (Extend)", PendingFeatureType::SurfaceExtend),
+                            ("3D-Gravur / Prägen", PendingFeatureType::TextEngrave),
+                            ("Fläche aufdicken", PendingFeatureType::ThickenSurface),
+                            ("Fläche füllen (3D-Patch)", PendingFeatureType::FillPatch),
+                            ("Flächen zusammenfügen (Knit)", PendingFeatureType::SurfaceKnit),
+                            ("Regelfläche (Ruled Surface)", PendingFeatureType::RuledSurface),
+                            ("Fläche trimmen (Trim)", PendingFeatureType::SurfaceTrim),
+                            ("Fläche verlängern (Extend)", PendingFeatureType::SurfaceExtend),
                             ("G2-Grenzflicken (Boundary Patch)", PendingFeatureType::BoundaryPatchG2),
                             ("Leitkurven-Loft (Guide Loft)", PendingFeatureType::GuideLoft),
                             ("Kurvenmuster (Curve Pattern)", PendingFeatureType::CurveDrivenPattern),
-                            ("Schweisskonstruktion (Stahlprofil)", PendingFeatureType::WeldmentFrame),
+                            ("Schweißkonstruktion (Stahlprofil)", PendingFeatureType::WeldmentFrame),
                             ("Rohrleitung (DIN 2605 Routing)", PendingFeatureType::PipeRouting),
                         ] {
                             if ui.button(lbl).clicked() {
@@ -644,7 +661,7 @@ pub fn draw_command_ribbon(
                                     RibbonAction::StartFeatureCmd(PendingFeatureType::LinearPattern);
                                 ui.close_menu();
                             }
-                            if ui.button("Kreismuster (Koerper)").clicked() {
+                            if ui.button("Kreismuster (Körper)").clicked() {
                                 *center_mode = CenterMode::Viewport3D;
                                 action = RibbonAction::StartFeatureCmd(
                                     PendingFeatureType::CircularBodyPattern,
@@ -654,7 +671,7 @@ pub fn draw_command_ribbon(
                         });
                         if ui
                             .button(RichText::new("Norm-Bibliothek").color(CAD_BLUE))
-                            .on_hover_text("Design Library: DIN/ISO Norm-Bausteine einfuegen")
+                            .on_hover_text("Design Library: DIN/ISO Norm-Bausteine einfügen")
                             .clicked()
                         {
                             action = RibbonAction::ToggleLibraryModal;
@@ -679,9 +696,9 @@ pub fn draw_command_ribbon(
                     });
                     ui.menu_button("Direktbearbeitung", |ui| {
                         for (lbl, cmd) in [
-                            ("Flaeche verschieben...", PendingFeatureType::MoveFace),
-                            ("Flaeche loeschen...", PendingFeatureType::DeleteFace),
-                            ("Flaeche teilen...", PendingFeatureType::SplitFace),
+                            ("Fläche verschieben...", PendingFeatureType::MoveFace),
+                            ("Fläche löschen...", PendingFeatureType::DeleteFace),
+                            ("Fläche teilen...", PendingFeatureType::SplitFace),
                             ("Geometrie heilen (Deep Heal)...", PendingFeatureType::DeepHeal),
                         ] {
                             if ui
@@ -723,7 +740,7 @@ pub fn draw_command_ribbon(
                         action = RibbonAction::ToggleProfilerModal;
                         ui.close_menu();
                     }
-                    if ui.button("Geometriepruefung & Feature-Erkennung...").clicked() {
+                    if ui.button("Geometrieprüfung & Feature-Erkennung...").clicked() {
                         action = RibbonAction::ToggleFeatureWorksModal;
                         ui.close_menu();
                     }
@@ -808,26 +825,31 @@ pub fn draw_command_ribbon(
 
                 // 7. Hilfe / Help
                 ui.menu_button(tr(lang, "Hilfe", "Help"), |ui| {
-                    if ui.button("Befehlspalette oeffnen (Ctrl+K)...").clicked() {
+                    if ui.button("Befehlspalette öffnen (Ctrl+K)...").clicked() {
                         action = RibbonAction::OpenCommandPalette;
                         ui.close_menu();
                     }
-                    if ui.button("Tastenkuerzel & Maussteuerung...").clicked() {
+                    if ui.button("Tastenkürzel & Maussteuerung...").clicked() {
                         action = RibbonAction::OpenShortcutsDialog;
                         ui.close_menu();
                     }
-                    if ui.button("Ueber Hainbuch CAD...").clicked() {
+                    if ui.button("Über Hainbuch CAD...").clicked() {
                         action = RibbonAction::OpenAboutDialog;
                         ui.close_menu();
                     }
                 });
 
-                // Compact Ctrl+K Command Palette & Theme Mode controls
+                // Compact Ctrl+K Command Palette & Theme Mode controls (responsive below 1200 px)
                 ui.separator();
+                let search_lbl = if compact_controls {
+                    "Ctrl+K"
+                } else {
+                    tr(lang, "Suche (Ctrl+K)", "Search (Ctrl+K)")
+                };
                 if ui
                     .add(
                         egui::Button::new(
-                            RichText::new(tr(lang, "Suche (Ctrl+K)", "Search (Ctrl+K)"))
+                            RichText::new(search_lbl)
                                 .small()
                                 .color(tk.text_secondary),
                         )
@@ -837,100 +859,176 @@ pub fn draw_command_ribbon(
                     )
                     .on_hover_text(tr(
                         lang,
-                        "Globale Befehlspalette mit Fuzzy-Suche oeffnen (Ctrl+K)",
+                        "Globale Befehlspalette mit Fuzzy-Suche öffnen (Ctrl+K)",
                         "Open global Command Palette with fuzzy search (Ctrl+K)",
                     ))
                     .clicked()
                 {
                     action = RibbonAction::OpenCommandPalette;
                 }
-                let theme_lbl = match lang {
-                    crate::ui::UiLanguage::De => format!("Theme: {}", panels.theme_mode.label_de()),
-                    crate::ui::UiLanguage::En => format!("Theme: {}", panels.theme_mode.label_en()),
+                let theme_lbl = if compact_controls {
+                    match lang {
+                        crate::ui::UiLanguage::De => panels.theme_mode.label_de().to_string(),
+                        crate::ui::UiLanguage::En => panels.theme_mode.label_en().to_string(),
+                    }
+                } else {
+                    match lang {
+                        crate::ui::UiLanguage::De => {
+                            format!("Theme: {}", panels.theme_mode.label_de())
+                        }
+                        crate::ui::UiLanguage::En => {
+                            format!("Theme: {}", panels.theme_mode.label_en())
+                        }
+                    }
                 };
-                if ui
+                let theme_resp = ui
                     .small_button(theme_lbl)
                     .on_hover_text(tr(
                         lang,
                         "Designmodus umschalten: Hell / Dunkel / Hoher Kontrast",
                         "Cycle theme: Light / Dark / High Contrast",
-                    ))
-                    .clicked()
-                {
+                    ));
+                if theme_resp.clicked() {
                     action = RibbonAction::SetThemeMode(panels.theme_mode.next());
                 }
 
-                // Right-aligned Quick Access Toolbar (Hainbuch CAD standard: Neu aufbauen / Wiederholen / Rueckgaengig + Part Title)
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if draw_icon_button(ui, CadIcon::Rebuild, "Neu aufbauen", false, false, true)
-                        .on_hover_text("Bauteil neu aufbauen (Ctrl+B)")
-                        .clicked()
-                    {
-                        action = RibbonAction::Rebuild;
-                    }
-                    if draw_icon_button(
-                        ui,
-                        CadIcon::Redo,
-                        "Wiederholen",
-                        false,
-                        false,
-                        can_redo_now,
-                    )
-                    .on_hover_text("Wiederholen (Ctrl+Y)")
-                    .clicked()
-                    {
-                        action = RibbonAction::Redo;
-                    }
-                    if draw_icon_button(
-                        ui,
-                        CadIcon::Undo,
-                        "Rueckgaengig",
-                        false,
-                        false,
-                        can_undo_now,
-                    )
-                    .on_hover_text("Rueckgaengig (Ctrl+Z)")
-                    .clicked()
-                    {
-                        action = RibbonAction::Undo;
-                    }
-                    if !ctrl.undo_labels.is_empty() {
-                        ui.menu_button(
-                            RichText::new(format!("Verlauf ({})", ctrl.undo_labels.len()))
-                                .small()
-                                .color(CAD_BLUE),
-                            |ui| {
-                                ui.label(
-                                    RichText::new("Visueller Undo-Verlauf (Klick springt N Schritte zurueck):")
-                                        .small()
-                                        .strong(),
+                // Right-aligned Quick Access Toolbar strictly bounded to the remaining space right
+                // of the left menu controls; the document title renders in its own dedicated
+                // Left-to-Right slot between left menus and QAT so `Label::truncate()` never
+                // overflows rightward over QAT buttons!
+                let left_end_x = theme_resp.rect.right();
+                let right_min_x = (left_end_x + 6.0).min(bar_full_rect.right());
+                let right_rect = Rect::from_min_max(
+                    Pos2::new(right_min_x, bar_full_rect.top()),
+                    bar_full_rect.right_bottom(),
+                );
+                if right_rect.width() > 24.0 {
+                    let qat_inner = ui.allocate_new_ui(
+                        egui::UiBuilder::new()
+                            .max_rect(right_rect)
+                            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                        |ui| {
+                            ui.set_clip_rect(right_rect);
+                            if compact_controls {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                            }
+                            let rebuild_lbl = if compact_controls {
+                                "Aufbau"
+                            } else {
+                                "Neu aufbauen"
+                            };
+                            let redo_lbl = if compact_controls {
+                                "Wdh."
+                            } else {
+                                "Wiederholen"
+                            };
+                            let undo_lbl = if compact_controls {
+                                "Zurück"
+                            } else {
+                                "Rückgängig"
+                            };
+                            if draw_icon_button(ui, CadIcon::Rebuild, rebuild_lbl, false, false, true)
+                                .on_hover_text("Bauteil neu aufbauen (Ctrl+B)")
+                                .clicked()
+                            {
+                                action = RibbonAction::Rebuild;
+                            }
+                            if draw_icon_button(
+                                ui,
+                                CadIcon::Redo,
+                                redo_lbl,
+                                false,
+                                false,
+                                can_redo_now,
+                            )
+                            .on_hover_text("Wiederholen (Ctrl+Y)")
+                            .clicked()
+                            {
+                                action = RibbonAction::Redo;
+                            }
+                            if draw_icon_button(
+                                ui,
+                                CadIcon::Undo,
+                                undo_lbl,
+                                false,
+                                false,
+                                can_undo_now,
+                            )
+                            .on_hover_text("Rückgängig (Ctrl+Z)")
+                            .clicked()
+                            {
+                                action = RibbonAction::Undo;
+                            }
+                            if !ctrl.undo_labels.is_empty() && ui.available_width() > 60.0 {
+                                let hist_lbl = if compact_controls {
+                                    format!("({})", ctrl.undo_labels.len())
+                                } else {
+                                    format!("Verlauf ({})", ctrl.undo_labels.len())
+                                };
+                                ui.menu_button(
+                                    RichText::new(hist_lbl).small().color(CAD_BLUE),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(
+                                                "Visueller Undo-Verlauf (Klick springt N Schritte zurück):",
+                                            )
+                                            .small()
+                                            .strong(),
+                                        );
+                                        ui.separator();
+                                        for (rev_idx, lbl) in
+                                            ctrl.undo_labels.iter().rev().take(15).enumerate()
+                                        {
+                                            let steps = rev_idx + 1;
+                                            if ui.button(format!("-{steps}: {lbl}")).clicked() {
+                                                action = RibbonAction::UndoSteps(steps);
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    },
                                 );
+                            }
+                            ui.min_rect().left().min(ui.cursor().right())
+                        },
+                    );
+
+                    // Dedicated Left-to-Right middle slot for truncated document title + dirty '*'
+                    let qat_left_x = qat_inner.inner.max(right_min_x);
+                    let doc_max_x = (qat_left_x - 6.0).max(right_min_x);
+                    let doc_slot = Rect::from_min_max(
+                        Pos2::new(right_min_x, bar_full_rect.top()),
+                        Pos2::new(doc_max_x, bar_full_rect.bottom()),
+                    );
+                    if doc_slot.width() > 42.0 {
+                        ui.allocate_new_ui(
+                            egui::UiBuilder::new()
+                                .max_rect(doc_slot)
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            |ui| {
+                                ui.set_clip_rect(doc_slot);
                                 ui.separator();
-                                for (rev_idx, lbl) in ctrl.undo_labels.iter().rev().take(15).enumerate() {
-                                    let steps = rev_idx + 1;
-                                    if ui.button(format!("-{steps}: {lbl}")).clicked() {
-                                        action = RibbonAction::UndoSteps(steps);
-                                        ui.close_menu();
-                                    }
-                                }
+                                let dirty_mark = if ctrl.dirty { " *" } else { "" };
+                                let doc_title = format!("{}{dirty_mark}", ctrl.doc.name);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&doc_title)
+                                            .small()
+                                            .strong()
+                                            .color(CAD_NAVY),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&doc_title);
                             },
                         );
                     }
-                    ui.separator();
-                    let dirty_mark = if ctrl.dirty { " *" } else { "" };
-                    ui.label(
-                        RichText::new(format!("{}{dirty_mark}", ctrl.doc.name))
-                            .small()
-                            .strong()
-                            .color(CAD_NAVY),
-                    );
-                });
+                }
             });
         });
 
     // -------------------------------------------------------------------------
     // ZONE 1B: Hainbuch CAD CommandManager Tabs & Grouped Toolbar
-    // Tabs: Features | Skizze | Auswerten | Ansicht | Baugruppe | Zeichnung | Engineering
+    // Tabs: Features | Skizze | Blech | Auswerten | Ansicht | Baugruppe | Zeichnung | Engineering
     // -------------------------------------------------------------------------
     let ribbon_frame = Frame::NONE
         .fill(tk.ribbon_bg)
@@ -938,13 +1036,16 @@ pub fn draw_command_ribbon(
         .inner_margin(Margin::symmetric(8, 4));
 
     egui::TopBottomPanel::top("command_manager_v4")
-        .exact_height(72.0)
+        .exact_height(78.0)
         .frame(ribbon_frame)
         .show(ctx, |ui| {
-            // Tab strip row
+            // Tab strip row with non-overlapping right-aligned context pill
             let lang = panels.ui_lang;
+            let tab_row_w = ui.available_width();
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
+                let row_max_rect = ui.max_rect();
+                let mut tabs_end_x = row_max_rect.left();
                 for (tab, label, target_mode) in [
                     (RibbonTab::Features, tr(lang, "Features", "Features"), Some(CenterMode::Viewport3D)),
                     (RibbonTab::Sketch, tr(lang, "Skizze", "Sketch"), None),
@@ -977,6 +1078,7 @@ pub fn draw_command_ribbon(
                         })
                         .corner_radius(CornerRadius::same(3));
                     let resp = ui.add(btn);
+                    tabs_end_x = tabs_end_x.max(resp.rect.right());
                     if is_active {
                         // Crisp Hainbuch CAD Red active tab bottom accent line
                         let r = resp.rect;
@@ -1021,8 +1123,11 @@ pub fn draw_command_ribbon(
                     }
                 }
 
-                // Right-aligned compact Hainbuch CAD context hint pill
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // Right-aligned compact Hainbuch CAD context hint pill strictly bounded to the
+                // space right of the tabs in a Left-to-Right box so `Label::truncate()` never
+                // overflows rightward!
+                let avail_pill_w = (row_max_rect.right() - (tabs_end_x + 8.0)).max(0.0);
+                if tab_row_w >= 760.0 && avail_pill_w > 90.0 {
                     let summary = ctx_info.context_summary();
                     let is_actionable = ctx_info.highlight_fillet_chamfer()
                         || ctx_info.highlight_thread_knurl()
@@ -1042,23 +1147,56 @@ pub fn draw_command_ribbon(
                             CAD_MUTED,
                         )
                     };
-                    Frame::NONE
-                        .fill(pill_bg)
-                        .stroke(pill_stroke)
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::symmetric(8, 1))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(summary).size(10.5).strong().color(pill_fg));
-                        });
-                });
+                    let desired_pill_w = ui
+                        .painter()
+                        .layout_no_wrap(
+                            summary.clone(),
+                            egui::FontId::proportional(10.5),
+                            pill_fg,
+                        )
+                        .size()
+                        .x
+                        + 22.0;
+                    let pill_w = desired_pill_w.min(avail_pill_w);
+                    let pill_rect = Rect::from_min_max(
+                        Pos2::new(row_max_rect.right() - pill_w, row_max_rect.top()),
+                        Pos2::new(row_max_rect.right(), row_max_rect.top() + 22.0),
+                    );
+                    ui.allocate_new_ui(
+                        egui::UiBuilder::new()
+                            .max_rect(pill_rect)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        |ui| {
+                            ui.set_clip_rect(pill_rect);
+                            Frame::NONE
+                                .fill(pill_bg)
+                                .stroke(pill_stroke)
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::symmetric(8, 1))
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&summary)
+                                                .size(10.5)
+                                                .strong()
+                                                .color(pill_fg),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&summary);
+                                });
+                        },
+                    );
+                }
             });
 
             ui.add_space(2.0);
             ui.separator();
 
-            // Active CommandManager command row with crisp group separators
+            // Active CommandManager command row inside a horizontal ScrollArea so no button is ever
+            // clipped or cut off at 1024x640 or 1280x720.
             egui::ScrollArea::horizontal()
-                .id_salt("ribbon_cmd_row_scroll")
+                .id_salt("cmd_mgr_toolbar_hscroll")
                 .auto_shrink([false, true])
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                 .show(ui, |ui| {
@@ -1067,7 +1205,7 @@ pub fn draw_command_ribbon(
                 match *ribbon_tab {
                     RibbonTab::Features => {
                         let no_solid_tip =
-                            "Benoetigt zuerst einen 3D-Volumenkoerper (Skizze -> Austragen)";
+                            "Benötigt zuerst einen 3D-Volumenkörper (Skizze -> Austragen)";
                         // Group 1: Base / Cut / Revolve
                         ui.label(RichText::new("Basis:").small().color(CAD_MUTED));
                         let hl_extrude = !ctx_info.has_solid && ctx_info.can_extrude();
@@ -1078,7 +1216,7 @@ pub fn draw_command_ribbon(
                             true,
                             hl_extrude,
                             "",
-                            Some("Aktive Skizze als 3D-Volumenkoerper austragen"),
+                            Some("Aktive Skizze als 3D-Volumenkörper austragen"),
                         )
                         .clicked()
                         {
@@ -1106,7 +1244,7 @@ pub fn draw_command_ribbon(
                             true,
                             hl_extrude,
                             "",
-                            Some("Aktive Skizze als Rotationskoerper erzeugen"),
+                            Some("Aktive Skizze als Rotationskörper erzeugen"),
                         )
                         .clicked()
                         {
@@ -1138,7 +1276,7 @@ pub fn draw_command_ribbon(
                             ctx_info.has_solid,
                             ctx_info.highlight_sketch_on_face(),
                             no_solid_tip,
-                            Some("Planare Flaeche gewaehlt -> ISO-Bohrung direkt setzen"),
+                            Some("Planare Fläche gewählt -> ISO-Bohrung direkt setzen"),
                         )
                         .clicked()
                         {
@@ -1152,7 +1290,7 @@ pub fn draw_command_ribbon(
                             ctx_info.has_solid,
                             ctx_info.highlight_thread_knurl(),
                             no_solid_tip,
-                            Some("Zylindrische Flaeche gewaehlt -> ISO/DIN Gewinde anbringen"),
+                            Some("Zylindrische Fläche gewählt -> ISO/DIN Gewinde anbringen"),
                         )
                         .clicked()
                         {
@@ -1166,7 +1304,7 @@ pub fn draw_command_ribbon(
                             ctx_info.can_fillet_chamfer(),
                             ctx_info.highlight_fillet_chamfer(),
                             no_solid_tip,
-                            Some("Kante(n) gewaehlt -> Verrundung (Fillet) anwenden"),
+                            Some("Kante(n) gewählt -> Verrundung (Fillet) anwenden"),
                         )
                         .clicked()
                         {
@@ -1180,7 +1318,7 @@ pub fn draw_command_ribbon(
                             ctx_info.can_fillet_chamfer(),
                             ctx_info.highlight_fillet_chamfer(),
                             no_solid_tip,
-                            Some("Kante(n) gewaehlt -> Fase (Chamfer) anwenden"),
+                            Some("Kante(n) gewählt -> Fase (Chamfer) anwenden"),
                         )
                         .clicked()
                         {
@@ -1271,7 +1409,7 @@ pub fn draw_command_ribbon(
                             if ui
                                 .add_enabled(
                                     ctx_info.has_solid,
-                                    egui::Button::new("Kreismuster (Koerper)"),
+                                    egui::Button::new("Kreismuster (Körper)"),
                                 )
                                 .on_disabled_hover_text(no_solid_tip)
                                 .clicked()
@@ -1291,11 +1429,11 @@ pub fn draw_command_ribbon(
                         if draw_context_cmd_button(
                             ui,
                             CadIcon::MoveFace,
-                            "Flaeche verschieben",
+                            "Fläche verschieben",
                             ctx_info.has_solid,
                             hl_direct,
                             no_solid_tip,
-                            Some("Ausgewaehlte 3D-Flaeche entlang ihrer Normalen verschieben"),
+                            Some("Ausgewählte 3D-Fläche entlang ihrer Normalen verschieben"),
                         )
                         .clicked()
                         {
@@ -1305,11 +1443,11 @@ pub fn draw_command_ribbon(
                         if draw_context_cmd_button(
                             ui,
                             CadIcon::DeleteFace,
-                            "Flaeche loeschen",
+                            "Fläche löschen",
                             ctx_info.has_solid,
                             hl_direct,
                             no_solid_tip,
-                            Some("Ausgewaehlte Flaeche(n) per B-Rep Defeaturing entfernen & schliessen"),
+                            Some("Ausgewählte Fläche(n) per B-Rep Defeaturing entfernen & schließen"),
                         )
                         .clicked()
                         {
@@ -1319,11 +1457,11 @@ pub fn draw_command_ribbon(
                         if draw_context_cmd_button(
                             ui,
                             CadIcon::SplitFace,
-                            "Flaeche teilen",
+                            "Fläche teilen",
                             ctx_info.has_solid,
                             hl_direct,
                             no_solid_tip,
-                            Some("Ausgewaehlte 3D-Flaeche entlang einer Referenzebene teilen"),
+                            Some("Ausgewählte 3D-Fläche entlang einer Referenzebene teilen"),
                         )
                         .clicked()
                         {
@@ -1347,7 +1485,7 @@ pub fn draw_command_ribbon(
                         ui.separator();
 
                         // Group 5: 3D Engraving & Surface Tools (Block 5)
-                        ui.label(RichText::new("Gravur & Flaechen:").small().color(CAD_MUTED));
+                        ui.label(RichText::new("Gravur & Flächen:").small().color(CAD_MUTED));
                         if draw_context_cmd_button(
                             ui,
                             CadIcon::TextEngrave,
@@ -1355,7 +1493,7 @@ pub fn draw_command_ribbon(
                             ctx_info.has_solid,
                             ctx_info.highlight_sketch_on_face(),
                             no_solid_tip,
-                            Some("Planare Flaeche gewaehlt -> 3D-Text gravieren oder praegen"),
+                            Some("Planare Fläche gewählt -> 3D-Text gravieren oder prägen"),
                         )
                         .clicked()
                         {
@@ -1365,11 +1503,11 @@ pub fn draw_command_ribbon(
                         if draw_context_cmd_button(
                             ui,
                             CadIcon::Thicken,
-                            "Flaeche aufdicken",
+                            "Fläche aufdicken",
                             ctx_info.has_solid,
                             hl_direct,
                             no_solid_tip,
-                            Some("Ausgewaehlte 3D-Flaeche zu einem Volumenkoerper aufdicken"),
+                            Some("Ausgewählte 3D-Fläche zu einem Volumenkörper aufdicken"),
                         )
                         .clicked()
                         {
@@ -1380,11 +1518,11 @@ pub fn draw_command_ribbon(
                         if draw_context_cmd_button(
                             ui,
                             CadIcon::FillPatch,
-                            "Flaeche fuellen",
+                            "Fläche füllen",
                             true,
                             false,
                             "",
-                            Some("3D-Randkurve als Flaechen-Patch fuellen und aufdicken"),
+                            Some("3D-Randkurve als Flächen-Patch füllen und aufdicken"),
                         )
                         .clicked()
                         {
@@ -1397,8 +1535,8 @@ pub fn draw_command_ribbon(
                             "Knit",
                             ctx_info.has_solid,
                             false,
-                            "Kein Grundkoerper",
-                            Some("Flaechen mit BRepBuilderAPI_Sewing zu wasserdichtem Koerper naehen"),
+                            "Kein Grundkörper",
+                            Some("Flächen mit BRepBuilderAPI_Sewing zu wasserdichtem Körper nähen"),
                         )
                         .clicked()
                         {
@@ -1408,11 +1546,11 @@ pub fn draw_command_ribbon(
                         if draw_context_cmd_button(
                             ui,
                             CadIcon::Loft,
-                            "Regelflaeche",
+                            "Regelfläche",
                             true,
                             false,
                             "",
-                            Some("Abwickelbare Regelflaeche zwischen zwei 3D-Profilen erzeugen"),
+                            Some("Abwickelbare Regelfläche zwischen zwei 3D-Profilen erzeugen"),
                         )
                         .clicked()
                         {
@@ -1426,7 +1564,7 @@ pub fn draw_command_ribbon(
                             true,
                             false,
                             "",
-                            Some("DIN/EN Schweisskonstruktion (IPE/HEA/SHS/RHS/L-Profil) mit Gehrung & Zuschnittliste"),
+                            Some("DIN/EN Schweißkonstruktion (IPE/HEA/SHS/RHS/L-Profil) mit Gehrung & Zuschnittliste"),
                         )
                         .clicked()
                         {
@@ -1441,7 +1579,7 @@ pub fn draw_command_ribbon(
                             true,
                             false,
                             "",
-                            Some("DIN 2605 / EN 10255 3D-Rohrleitungs-Routing mit Boegen & CNC-YBC-Biegeliste"),
+                            Some("DIN 2605 / EN 10255 3D-Rohrleitungs-Routing mit Bögen & CNC-YBC-Biegeliste"),
                         )
                         .clicked()
                         {
@@ -1478,7 +1616,7 @@ pub fn draw_command_ribbon(
                         ui.menu_button(weitere_lbl, |ui| {
                             for (lbl, cmd, needs_solid, hl) in [
                                 (
-                                    "Raendeln (DIN 82)",
+                                    "Rändeln (DIN 82)",
                                     PendingFeatureType::Knurl,
                                     true,
                                     ctx_info.highlight_thread_knurl(),
@@ -1490,7 +1628,7 @@ pub fn draw_command_ribbon(
                                     true,
                                     ctx_info.highlight_fillet_chamfer(),
                                 ),
-                                ("Formschraege (Draft)", PendingFeatureType::Draft, true, false),
+                                ("Formschräge (Draft)", PendingFeatureType::Draft, true, false),
                                 (
                                     "Rohr-Sweep (3D-Leitkurve)",
                                     PendingFeatureType::SweepPipe,
@@ -1531,7 +1669,7 @@ pub fn draw_command_ribbon(
                             false,
                             true,
                         )
-                        .on_hover_text("Design Library: DIN/ISO Norm-Bausteine einfuegen")
+                        .on_hover_text("Design Library: DIN/ISO Norm-Bausteine einfügen")
                         .clicked()
                         {
                             action = RibbonAction::ToggleLibraryModal;
@@ -1551,7 +1689,7 @@ pub fn draw_command_ribbon(
                                 true,
                                 true,
                             )
-                            .on_hover_text("Aktive Skizze uebernehmen und schliessen")
+                            .on_hover_text("Aktive Skizze übernehmen und schließen")
                             .clicked()
                             {
                                 action = RibbonAction::FinishActiveSketch;
@@ -1572,7 +1710,7 @@ pub fn draw_command_ribbon(
                             if draw_icon_button(
                                 ui,
                                 CadIcon::EditPlane,
-                                "Ebene aendern",
+                                "Ebene ändern",
                                 false,
                                 false,
                                 true,
@@ -1590,7 +1728,7 @@ pub fn draw_command_ribbon(
                                 true,
                                 true,
                             )
-                            .on_hover_text("Skizze beenden und sofort als 3D-Koerper austragen")
+                            .on_hover_text("Skizze beenden und sofort als 3D-Körper austragen")
                             .clicked()
                             {
                                 action = RibbonAction::FinishSketchAndFeature(
@@ -1627,13 +1765,13 @@ pub fn draw_command_ribbon(
                                 if draw_icon_button(
                                     ui,
                                     CadIcon::NewSketch,
-                                    "Ebene waehlen...",
+                                    "Ebene wählen...",
                                     true,
                                     false,
                                     true,
                                 )
                                 .on_hover_text(
-                                    "Klicke eine Ebene oder Planflaeche im 3D-Viewport",
+                                    "Klicke eine Ebene oder Planfläche im 3D-Viewport",
                                 )
                                 .clicked()
                                 {
@@ -1677,7 +1815,7 @@ pub fn draw_command_ribbon(
                                     true,
                                 )
                                 .on_hover_text(
-                                    "Startet die interaktive 3D-Ebenenauswahl (Vorne / Oben / Rechts, Ref-Ebene oder Planflaeche)",
+                                    "Startet die interaktive 3D-Ebenenauswahl (Vorne / Oben / Rechts, Ref-Ebene oder Planfläche)",
                                 )
                                 .clicked()
                                 {
@@ -1686,7 +1824,7 @@ pub fn draw_command_ribbon(
                             }
 
                             draw_inline_icon(ui, CadIcon::RefPlane, 14.0, None);
-                            ui.menu_button("Ebene waehlen", |ui| {
+                            ui.menu_button("Ebene wählen", |ui| {
                                 for plane in BasePlane::ALL_SIX {
                                     if ui.button(plane.label()).clicked() {
                                         action = RibbonAction::NewSketchOnPlane(plane);
@@ -1698,7 +1836,7 @@ pub fn draw_command_ribbon(
                                     action = RibbonAction::NewSketchOnSelectedRefPlane;
                                     ui.close_menu();
                                 }
-                                if ui.button("Auf 3D-Planflaeche").clicked() {
+                                if ui.button("Auf 3D-Planfläche").clicked() {
                                     action = RibbonAction::NewSketchOnFace;
                                     ui.close_menu();
                                 }
@@ -1706,15 +1844,15 @@ pub fn draw_command_ribbon(
                             if draw_icon_button(
                                 ui,
                                 CadIcon::EditPlane,
-                                "Ebene aendern",
+                                "Ebene ändern",
                                 false,
                                 false,
                                 selected_sketch_id.is_some(),
                             )
                             .on_hover_text(if selected_sketch_id.is_some() {
-                                "Skizzenebene der gewaehlten Skizze im 3D-Viewport aendern"
+                                "Skizzenebene der gewählten Skizze im 3D-Viewport ändern"
                             } else {
-                                "Waehle zuerst eine Skizze im Modellbaum"
+                                "Wähle zuerst eine Skizze im Modellbaum"
                             })
                             .clicked()
                             {
@@ -1763,7 +1901,7 @@ pub fn draw_command_ribbon(
                             true,
                         )
                         .on_hover_text(
-                            "3D-Skizze (3D-Helix / Feder, 3D-B-Spline, 3D-Linienzug) fuer Sweep-Leitkurven erstellen",
+                            "3D-Skizze (3D-Helix / Feder, 3D-B-Spline, 3D-Linienzug) für Sweep-Leitkurven erstellen",
                         )
                         .clicked()
                         {
@@ -1801,9 +1939,9 @@ pub fn draw_command_ribbon(
                             in_active_sketch,
                         )
                         .on_hover_text(if in_active_sketch {
-                            "Gewaehlte Elemente zwischen Konstruktions- und Profilgeometrie umschalten"
+                            "Gewählte Elemente zwischen Konstruktions- und Profilgeometrie umschalten"
                         } else {
-                            "Verfuegbar in geoeffneter 2D-Skizze"
+                            "Verfügbar in geöffneter 2D-Skizze"
                         })
                         .clicked()
                         {
@@ -1862,10 +2000,10 @@ pub fn draw_command_ribbon(
                     }
 
                     RibbonTab::Evaluate => {
-                        ui.label(RichText::new("Pruefen:").small().color(CAD_MUTED));
+                        ui.label(RichText::new("Prüfen:").small().color(CAD_MUTED));
                         let measuring = tool == ViewportTool::Measure;
                         if draw_icon_button(ui, CadIcon::Measure, "Messen", measuring, false, true)
-                            .on_hover_text("Abstand, Durchmesser und Flaeche messen (MMGS)")
+                            .on_hover_text("Abstand, Durchmesser und Fläche messen (MMGS)")
                             .clicked()
                         {
                             action = RibbonAction::ToggleMeasure;
@@ -1903,7 +2041,7 @@ pub fn draw_command_ribbon(
                             true,
                             true,
                         )
-                        .on_hover_text("B-Rep Geometriepruefung & automatische Feature-Erkennung")
+                        .on_hover_text("B-Rep Geometrieprüfung & automatische Feature-Erkennung")
                         .clicked()
                         {
                             action = RibbonAction::ToggleFeatureWorksModal;
@@ -1916,7 +2054,7 @@ pub fn draw_command_ribbon(
                             false,
                             true,
                         )
-                        .on_hover_text("Visueller 3D-Revisionsvergleich gegen .hcad / .step (Gruen=Neu, Rot=Entfernt)")
+                        .on_hover_text("Visueller 3D-Revisionsvergleich gegen .hcad / .step (Grün=Neu, Rot=Entfernt)")
                         .clicked()
                         {
                             action = RibbonAction::OpenVisualDiff;
@@ -1943,7 +2081,7 @@ pub fn draw_command_ribbon(
                             true,
                         )
                         .on_hover_text(
-                            "Oeffnet das separate Messlabor (ISO 1940-1 Wuchten, 3D-TIR, Mesh-Audit, ISO 2768 & Toleranzkette)",
+                            "Öffnet das separate Messlabor (ISO 1940-1 Wuchten, 3D-TIR, Mesh-Audit, ISO 2768 & Toleranzkette)",
                         )
                         .clicked()
                         {
@@ -2078,7 +2216,7 @@ pub fn draw_command_ribbon(
                             (CadIcon::DisplayWireframe, DisplayMode::Wireframe, "Draht"),
                             (CadIcon::Visibility, DisplayMode::Transparent, "Transp."),
                             (CadIcon::FlatPattern, DisplayMode::ZebraStripes, "Zebra"),
-                            (CadIcon::GeometryAudit, DisplayMode::CurvatureAnalysis, "Kruemm."),
+                            (CadIcon::GeometryAudit, DisplayMode::CurvatureAnalysis, "Krümm."),
                         ] {
                             if draw_icon_button(ui, icon, lbl, *display_mode == mode, false, true)
                                 .clicked()
@@ -2124,7 +2262,7 @@ pub fn draw_command_ribbon(
                             false,
                             true,
                         )
-                        .on_hover_text("Dreiecks-Netz (Mesh-Wireframe) ueber dem Koerper anzeigen")
+                        .on_hover_text("Dreiecks-Netz (Mesh-Wireframe) über dem Körper anzeigen")
                         .clicked()
                         {
                             action = RibbonAction::ToggleMeshWireframe;
@@ -2160,7 +2298,7 @@ pub fn draw_command_ribbon(
                         if draw_icon_button(
                             ui,
                             CadIcon::PartRoot,
-                            "Zurueck zum 3D-Viewport",
+                            "Zurück zum 3D-Viewport",
                             false,
                             false,
                             true,
@@ -2175,7 +2313,7 @@ pub fn draw_command_ribbon(
                     RibbonTab::Drawing => {
                         draw_inline_icon(ui, CadIcon::Drawing, 15.0, None);
                         ui.label(
-                            RichText::new("Zeichnung: 2D-Ableitung (HLR, Schnitt A-A, ISO-Masse, SVG/PDF/DXF)")
+                            RichText::new("Zeichnung: 2D-Ableitung (HLR, Schnitt A-A, ISO-Maße, SVG/PDF/DXF)")
                                 .small()
                                 .color(CAD_NAVY),
                         );
@@ -2183,7 +2321,7 @@ pub fn draw_command_ribbon(
                         if draw_icon_button(
                             ui,
                             CadIcon::PartRoot,
-                            "Zurueck zum 3D-Viewport",
+                            "Zurück zum 3D-Viewport",
                             false,
                             false,
                             true,
@@ -2205,7 +2343,7 @@ pub fn draw_command_ribbon(
                             false,
                             true,
                         )
-                        .on_hover_text("Interne 3D-FEM: Statik, Modal, Thermik, J2-Plastizitaet, NLGEOM & Beulen")
+                        .on_hover_text("Interne 3D-FEM: Statik, Modal, Thermik, J2-Plastizität, NLGEOM & Beulen")
                         .clicked()
                         {
                             *center_mode = CenterMode::Fem;
@@ -2218,7 +2356,7 @@ pub fn draw_command_ribbon(
                             false,
                             true,
                         )
-                        .on_hover_text("Wuchtguete ISO 1940-1, Traegheitstensor, 3D-Rundlauf (TIR), Mesh-Audit & ISO 2768")
+                        .on_hover_text("Wuchtgüte ISO 1940-1, Trägheitstensor, 3D-Rundlauf (TIR), Mesh-Audit & ISO 2768")
                         .clicked()
                         {
                             *center_mode = CenterMode::Metrology;
@@ -2244,7 +2382,7 @@ pub fn draw_command_ribbon(
                             false,
                             true,
                         )
-                        .on_hover_text("KSS-Spuelanalyse, Poiseuille Spalt-Leckage (h^3), Windage & OpenFOAM Case-Export")
+                        .on_hover_text("KSS-Spülanalyse, Poiseuille Spalt-Leckage (h^3), Windage & OpenFOAM Case-Export")
                         .clicked()
                         {
                             *center_mode = CenterMode::OpenFoamLab;
@@ -2257,7 +2395,7 @@ pub fn draw_command_ribbon(
                             false,
                             true,
                         )
-                        .on_hover_text("Closed-Loop Bauteil aendern & verbessern: Auto-Wuchtbohrung, PMI, KSS-Kanaele, Werkstoff & Parameter")
+                        .on_hover_text("Closed-Loop Bauteil ändern & verbessern: Auto-Wuchtbohrung, PMI, KSS-Kanäle, Werkstoff & Parameter")
                         .clicked()
                         {
                             *center_mode = CenterMode::Optimize;
@@ -2299,7 +2437,7 @@ pub fn draw_command_ribbon(
                             false,
                             true,
                         )
-                        .on_hover_text("Zurueck zum 3D-Viewport")
+                        .on_hover_text("Zurück zum 3D-Viewport")
                         .clicked()
                         {
                             *center_mode = CenterMode::Viewport3D;
@@ -2364,7 +2502,7 @@ mod tests {
         assert!(with_cyl.highlight_thread_knurl());
         assert_eq!(
             with_cyl.context_summary(),
-            "Kontext: Zylindrische Flaeche -> Gewinde / Raendeln"
+            "Kontext: Zylindrische Fläche -> Gewinde / Rändeln"
         );
 
         let with_plane_face = RibbonContext {
@@ -2379,7 +2517,7 @@ mod tests {
         assert!(!with_edges.highlight_direct_edit());
         assert_eq!(
             with_plane_face.context_summary(),
-            "Kontext: Planare Flaeche gewaehlt -> Skizze / Bohrung"
+            "Kontext: Planare Fläche gewählt -> Skizze / Bohrung"
         );
 
         let in_sketch = RibbonContext {
@@ -2424,7 +2562,7 @@ mod tests {
             );
             assert!(ctx_pf.selected_planar_face);
             assert!(ctx_pf.highlight_sketch_on_face());
-            assert!(ctx_pf.context_summary().contains("Planare Flaeche"));
+            assert!(ctx_pf.context_summary().contains("Planare Fläche"));
         }
 
         // Select a cylindrical face from the mesh
@@ -2440,7 +2578,7 @@ mod tests {
             );
             assert!(ctx_cf.selected_cylindrical_face);
             assert!(ctx_cf.highlight_thread_knurl());
-            assert!(ctx_cf.context_summary().contains("Zylindrische Flaeche"));
+            assert!(ctx_cf.context_summary().contains("Zylindrische Fläche"));
         }
 
         // Empty document has no solid
@@ -2459,7 +2597,212 @@ mod tests {
         assert!(ctx_empty.selected_plane);
         assert_eq!(
             ctx_empty.context_summary(),
-            "Kontext: Ebene gewaehlt -> Neue Skizze"
+            "Kontext: Ebene gewählt -> Neue Skizze"
         );
+    }
+
+    #[test]
+    fn ribbon_and_menubar_layout_has_zero_overlap_19c3_badge_and_ctrl_o_menu_at_1024_and_1280() {
+        use egui::Vec2;
+
+        fn collect_texts(out: &egui::FullOutput) -> Vec<(String, Rect)> {
+            fn walk(shape: &egui::Shape, acc: &mut Vec<(String, Rect)>) {
+                match shape {
+                    egui::Shape::Text(ts) => {
+                        let rect = ts.galley.rect.translate(ts.pos.to_vec2());
+                        acc.push((ts.galley.text().to_string(), rect));
+                    }
+                    egui::Shape::Vec(list) => {
+                        for s in list {
+                            walk(s, acc);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut acc = Vec::new();
+            for clipped in &out.shapes {
+                walk(&clipped.shape, &mut acc);
+            }
+            acc
+        }
+
+        let mut doc = PartDocument::empty(
+            "Sehr_Langer_Spannflansch_DN110_Produktionsrevision_2026_Mit_Sonderkontur",
+        );
+        doc.name.push_str("_ExtraLang");
+        let mut ctrl = DocumentController::new(doc);
+        ctrl.dirty = true;
+
+        for (w, h, expected_badge) in [
+            (1024.0_f32, 640.0_f32, "HAINBUCH 19C3"),
+            (1280.0_f32, 720.0_f32, "HAINBUCH CAD 19.4.0 (19C3)"),
+        ] {
+            let ctx = egui::Context::default();
+            let mut ribbon_tab = RibbonTab::Features;
+            let mut center_mode = CenterMode::Viewport3D;
+            let mut panels = PanelVisibility::default();
+            let camera = OrbitCamera::default();
+            let mut display_mode = DisplayMode::ShadedWithEdges;
+            let mut show_mesh_wf = false;
+            let mut show_planes = true;
+            let mut show_plane_labels = true;
+            let mut show_grid = true;
+            let mut selection = SelectionEngine::default();
+            let mut section = SectionViewManager::default();
+
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                ..Default::default()
+            };
+            let out = ctx.run(raw.clone(), |ctx| {
+                let _ = draw_command_ribbon(
+                    ctx,
+                    &mut ctrl,
+                    &mut ribbon_tab,
+                    &mut center_mode,
+                    &mut panels,
+                    &camera,
+                    &mut display_mode,
+                    &mut show_mesh_wf,
+                    &mut show_planes,
+                    &mut show_plane_labels,
+                    &mut show_grid,
+                    None,
+                    SketchTool::Line,
+                    None,
+                    None,
+                    false,
+                    None,
+                    ViewportTool::Select,
+                    &mut selection,
+                    &mut section,
+                    false,
+                    false,
+                );
+            });
+
+            let texts = collect_texts(&out);
+            assert!(
+                texts.iter().any(|(t, _)| t == expected_badge),
+                "Expected version badge '{expected_badge}' at {w}x{h}, got: {texts:?}"
+            );
+            assert!(
+                texts.iter().any(|(t, _)| t == "Einfügen"),
+                "Expected umlaut menu 'Einfügen' at {w}x{h}"
+            );
+
+            // Verify QAT rendered and zero pairwise overlap among all texts in top menubar (y < 30 px)
+            let menubar_texts: Vec<&(String, Rect)> =
+                texts.iter().filter(|(_, r)| r.center().y < 30.0).collect();
+            assert!(
+                menubar_texts
+                    .iter()
+                    .any(|(t, _)| t == "Aufbau" || t == "Neu aufbauen"),
+                "Expected QAT Rebuild button in menubar at {w}x{h}, got: {menubar_texts:?}"
+            );
+            assert!(
+                menubar_texts
+                    .iter()
+                    .any(|(t, _)| t.starts_with("Sehr_Langer")),
+                "Expected truncated document name in menubar at {w}x{h}, got: {menubar_texts:?}"
+            );
+            for i in 0..menubar_texts.len() {
+                for j in (i + 1)..menubar_texts.len() {
+                    let a = menubar_texts[i].1;
+                    let b = menubar_texts[j].1;
+                    let inter = a.intersect(b);
+                    let ow = (inter.max.x - inter.min.x).max(0.0);
+                    let oh = (inter.max.y - inter.min.y).max(0.0);
+                    assert!(
+                        ow <= 0.5 || oh <= 0.5,
+                        "Menubar overlap at {w}x{h} between '{}' ({a:?}) and '{}' ({b:?})",
+                        menubar_texts[i].0,
+                        menubar_texts[j].0
+                    );
+                }
+            }
+
+            // Click "Datei" menu and verify "Öffnen (.hcad)...   Ctrl+O" renders
+            let datei_rect = menubar_texts
+                .iter()
+                .find(|(t, _)| t == "Datei")
+                .expect("Datei menu")
+                .1;
+            let pos = datei_rect.center();
+            let mut click_raw = raw.clone();
+            click_raw.events.push(egui::Event::PointerMoved(pos));
+            click_raw.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            click_raw.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = ctx.run(click_raw, |ctx| {
+                let _ = draw_command_ribbon(
+                    ctx,
+                    &mut ctrl,
+                    &mut ribbon_tab,
+                    &mut center_mode,
+                    &mut panels,
+                    &camera,
+                    &mut display_mode,
+                    &mut show_mesh_wf,
+                    &mut show_planes,
+                    &mut show_plane_labels,
+                    &mut show_grid,
+                    None,
+                    SketchTool::Line,
+                    None,
+                    None,
+                    false,
+                    None,
+                    ViewportTool::Select,
+                    &mut selection,
+                    &mut section,
+                    false,
+                    false,
+                );
+            });
+            let out_menu = ctx.run(raw, |ctx| {
+                let _ = draw_command_ribbon(
+                    ctx,
+                    &mut ctrl,
+                    &mut ribbon_tab,
+                    &mut center_mode,
+                    &mut panels,
+                    &camera,
+                    &mut display_mode,
+                    &mut show_mesh_wf,
+                    &mut show_planes,
+                    &mut show_plane_labels,
+                    &mut show_grid,
+                    None,
+                    SketchTool::Line,
+                    None,
+                    None,
+                    false,
+                    None,
+                    ViewportTool::Select,
+                    &mut selection,
+                    &mut section,
+                    false,
+                    false,
+                );
+            });
+            let menu_texts = collect_texts(&out_menu);
+            assert!(
+                menu_texts
+                    .iter()
+                    .any(|(t, _)| t == "Öffnen (.hcad)...   Ctrl+O"),
+                "Datei menu must display 'Öffnen (.hcad)...   Ctrl+O' at {w}x{h}, got: {menu_texts:?}"
+            );
+        }
     }
 }
