@@ -183,6 +183,12 @@ fn cleanup_dropped_payload(result: &Result<FileLoadPayload, FileLoadError>) {
     }
 }
 
+/// Cleans up temporary resources (such as unpacked `.hcproj` extract directories) held by a
+/// discarded or superseded [`FileLoadPayload`] result.
+pub fn cleanup_payload_result(result: &Result<FileLoadPayload, FileLoadError>) {
+    cleanup_dropped_payload(result);
+}
+
 /// Translates common English Rust/OCCT/ZIP/JSON error phrases into clean idiomatic German
 /// while preserving filenames, paths, numbers, and error codes.
 fn localize_file_error_de(raw: &str) -> String {
@@ -895,6 +901,26 @@ impl BackgroundFileLoader {
         }
     }
 
+    /// Silently cancels and detaches any currently active background load without emitting a
+    /// cancellation toast or error.
+    ///
+    /// Immediately clears `is_busy()` and `progress()` so the loading overlay vanishes on the
+    /// same frame. Any late `FileLoadCompleted` (whether `Ok` or `Err`) from superseded worker
+    /// generations is drained and cleaned up (including `.hcproj` temp dirs) without delivery.
+    pub fn invalidate_active_silently(&mut self) {
+        self.cancel_previous_silently();
+        self.reap_finished_handles();
+        while let Ok(stale) = self.rx.try_recv() {
+            cleanup_dropped_payload(&stale.result);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn has_running_worker_threads(&mut self) -> bool {
+        self.reap_finished_handles();
+        !self.handles.is_empty()
+    }
+
     /// Returns `true` while an asynchronous file load is currently in flight.
     pub fn is_busy(&self) -> bool {
         self.active.is_some()
@@ -1272,6 +1298,94 @@ mod tests {
             done_fresh.result,
             Ok(FileLoadPayload::Drawing { .. })
         ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalidate_active_silently_drops_late_ok_err_and_cleans_hcproj_extract_dir() {
+        let dir = unique_test_dir("silent_invalidate");
+        let hcproj_path = dir.join("silent_drop.hcproj");
+        let pkg = hainbuch_core::project::ProjectPackage::from_part(
+            PartDocument::sample_hainbuch_flange(),
+            None,
+            None,
+        );
+        pkg.save_hcproj(&hcproj_path).expect("save hcproj");
+
+        // 1. Silent invalidation of in-flight .hcproj load clears busy/progress immediately
+        //    and drains any late worker result without delivery.
+        let mut loader = BackgroundFileLoader::new();
+        let _gen_ok = loader.start_open(hcproj_path, 0.08);
+        assert!(loader.is_busy());
+        assert!(loader.progress().is_some());
+
+        loader.invalidate_active_silently();
+        assert!(
+            !loader.is_busy(),
+            "invalidate_active_silently must clear is_busy immediately"
+        );
+        assert!(
+            loader.progress().is_none(),
+            "invalidate_active_silently must clear progress immediately"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while loader.has_running_worker_threads() {
+            assert!(
+                Instant::now() < deadline,
+                "worker thread did not exit after invalidate_active_silently"
+            );
+            assert!(
+                loader.poll().is_none(),
+                "silently invalidated Ok/Cancelled completion must NEVER be delivered"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            loader.poll().is_none(),
+            "post-exit poll must silently drain stale completion and return None"
+        );
+
+        // 2. Silent invalidation of in-flight failing (corrupt/missing) load also drops late Err!
+        let missing_step = dir.join("nicht_vorhanden.step");
+        let _gen_err = loader.start_open(missing_step, 0.15);
+        loader.invalidate_active_silently();
+        assert!(!loader.is_busy());
+        let deadline_err = Instant::now() + Duration::from_secs(10);
+        while loader.has_running_worker_threads() {
+            assert!(Instant::now() < deadline_err);
+            assert!(
+                loader.poll().is_none(),
+                "silently invalidated Err completion must NEVER be delivered"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(loader.poll().is_none());
+
+        // 3. cleanup_payload_result deletes unpacked .hcproj extract_dir from disk
+        let extract_dir = dir.join("stale_extract_dir");
+        std::fs::create_dir_all(&extract_dir).expect("create fake extract_dir");
+        std::fs::write(extract_dir.join("part.hcad"), b"{}").expect("write marker");
+        assert!(extract_dir.exists());
+        let stale_project_res: Result<FileLoadPayload, FileLoadError> =
+            Ok(FileLoadPayload::Project {
+                path: dir.join("stale.hcproj"),
+                package: Box::new(pkg),
+                report: hainbuch_core::project::ProjectRecoveryReport {
+                    source: hainbuch_core::project::ProjectRecoverySource::Primary,
+                    recovered_from: None,
+                    cleaned_temp_files: Vec::new(),
+                    removed_stale_backup: false,
+                },
+                extract_dir: extract_dir.clone(),
+                out: PartDocument::empty("Stale").rebuild(0.35),
+            });
+        cleanup_payload_result(&stale_project_res);
+        assert!(
+            !extract_dir.exists(),
+            "cleanup_payload_result must remove stale .hcproj extract_dir from disk"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

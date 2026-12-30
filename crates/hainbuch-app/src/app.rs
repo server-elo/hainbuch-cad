@@ -117,6 +117,9 @@ pub struct HainbuchCadApp {
     measure_picks: Vec<MeasurePick>,
     worker: BackgroundWorker,
     file_loader: BackgroundFileLoader,
+    document_mutation_epoch: u64,
+    active_file_load_origin: Option<ActiveFileLoadOrigin>,
+    live_sync_applied_seq: u64,
     fem_job_generation: u64,
     in_flight_fem_job: Option<InFlightFemJob>,
     last_fem_identity_key: Option<FemWorkspaceIdentity>,
@@ -183,6 +186,27 @@ pub struct HainbuchCadApp {
     ctrl_o_open_triggered_count: usize,
     #[cfg(test)]
     pending_open_dialog_triggered_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActiveFileLoadOrigin {
+    generation: u64,
+    is_append_import: bool,
+    started_epoch: u64,
+    started_mesh_revision: u64,
+    started_dirty: bool,
+    started_has_modified_tx: bool,
+    started_undo_len: usize,
+    started_redo_len: usize,
+    started_current_file: Option<std::path::PathBuf>,
+    started_current_project_file: Option<std::path::PathBuf>,
+    started_active_sketch_id: Option<FeatureId>,
+    started_pending_cmd_active: bool,
+    started_asm_revision: u64,
+    started_asm_doc_generation: u64,
+    started_live_sync_seq: u64,
+    started_part_doc_sha256: String,
+    started_drawing_cfg_sha256: String,
 }
 
 #[derive(Debug, Clone)]
@@ -941,6 +965,9 @@ impl HainbuchCadApp {
             measure_picks: Vec::new(),
             worker: BackgroundWorker::default(),
             file_loader: BackgroundFileLoader::new(),
+            document_mutation_epoch: 0,
+            active_file_load_origin: None,
+            live_sync_applied_seq: 0,
             fem_job_generation: 0,
             in_flight_fem_job: None,
             last_fem_identity_key: None,
@@ -1083,6 +1110,9 @@ impl HainbuchCadApp {
             measure_picks: Vec::new(),
             worker: BackgroundWorker::default(),
             file_loader: BackgroundFileLoader::new(),
+            document_mutation_epoch: 0,
+            active_file_load_origin: None,
+            live_sync_applied_seq: 0,
             fem_job_generation: 0,
             in_flight_fem_job: None,
             last_fem_identity_key: None,
@@ -1240,6 +1270,88 @@ impl HainbuchCadApp {
         self.set_status_error(format!("{title}: {detail}"));
     }
 
+    fn canonical_json_sha256<T: serde::Serialize>(value: &T) -> String {
+        match serde_json::to_vec(value) {
+            Ok(bytes) => hainbuch_core::drawing::sha256_hex(&bytes),
+            Err(_) => String::new(),
+        }
+    }
+
+    fn current_live_sync_seq(&self) -> u64 {
+        self.live_sync
+            .sync_count
+            .wrapping_mul(1_000_003)
+            .wrapping_add(self.live_sync_applied_seq)
+    }
+
+    fn ctrl_mutation_fingerprint(&self) -> (u64, usize, usize, bool, bool) {
+        (
+            self.ctrl.mesh_revision,
+            self.ctrl.undo_labels.len(),
+            self.ctrl.redo_labels.len(),
+            self.ctrl.dirty,
+            self.ctrl.has_modified_transaction(),
+        )
+    }
+
+    fn capture_file_load_origin(
+        &self,
+        generation: u64,
+        is_append_import: bool,
+    ) -> ActiveFileLoadOrigin {
+        ActiveFileLoadOrigin {
+            generation,
+            is_append_import,
+            started_epoch: self.document_mutation_epoch,
+            started_mesh_revision: self.ctrl.mesh_revision,
+            started_dirty: self.ctrl.dirty,
+            started_has_modified_tx: self.ctrl.has_modified_transaction(),
+            started_undo_len: self.ctrl.undo_labels.len(),
+            started_redo_len: self.ctrl.redo_labels.len(),
+            started_current_file: self.ctrl.current_file.clone(),
+            started_current_project_file: self.ctrl.current_project_file.clone(),
+            started_active_sketch_id: self.active_sketch_id,
+            started_pending_cmd_active: self.pending_cmd.is_some(),
+            started_asm_revision: self.workspaces.assembly.revision,
+            started_asm_doc_generation: self.workspaces.assembly.doc_generation(),
+            started_live_sync_seq: self.current_live_sync_seq(),
+            started_part_doc_sha256: Self::canonical_json_sha256(&self.ctrl.doc),
+            started_drawing_cfg_sha256: Self::canonical_json_sha256(
+                &self.workspaces.drawing.drawing_cfg,
+            ),
+        }
+    }
+
+    fn file_load_origin_matches_current(&self, origin: &ActiveFileLoadOrigin) -> bool {
+        if !origin.started_dirty && self.has_unsaved_changes() {
+            return false;
+        }
+        origin.started_epoch == self.document_mutation_epoch
+            && origin.started_mesh_revision == self.ctrl.mesh_revision
+            && origin.started_dirty == self.ctrl.dirty
+            && origin.started_has_modified_tx == self.ctrl.has_modified_transaction()
+            && origin.started_undo_len == self.ctrl.undo_labels.len()
+            && origin.started_redo_len == self.ctrl.redo_labels.len()
+            && origin.started_current_file == self.ctrl.current_file
+            && origin.started_current_project_file == self.ctrl.current_project_file
+            && origin.started_active_sketch_id == self.active_sketch_id
+            && origin.started_pending_cmd_active == self.pending_cmd.is_some()
+            && origin.started_asm_revision == self.workspaces.assembly.revision
+            && origin.started_asm_doc_generation == self.workspaces.assembly.doc_generation()
+            && origin.started_live_sync_seq == self.current_live_sync_seq()
+            && !origin.started_part_doc_sha256.is_empty()
+            && origin.started_part_doc_sha256 == Self::canonical_json_sha256(&self.ctrl.doc)
+            && !origin.started_drawing_cfg_sha256.is_empty()
+            && origin.started_drawing_cfg_sha256
+                == Self::canonical_json_sha256(&self.workspaces.drawing.drawing_cfg)
+    }
+
+    fn bump_document_epoch_and_invalidate_file_load(&mut self) {
+        self.document_mutation_epoch = self.document_mutation_epoch.wrapping_add(1);
+        self.active_file_load_origin = None;
+        self.file_loader.invalidate_active_silently();
+    }
+
     pub(crate) fn start_async_file_open(&mut self, path: std::path::PathBuf) {
         let deflection = self.ctrl.mesh_quality_preset.deflection_mm();
         let display_name = path
@@ -1247,7 +1359,8 @@ impl HainbuchCadApp {
             .map(|n| n.to_string_lossy().to_string())
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| path.display().to_string());
-        self.file_loader.start_open(path, deflection);
+        let generation = self.file_loader.start_open(path, deflection);
+        self.active_file_load_origin = Some(self.capture_file_load_origin(generation, false));
         self.set_status_info(format!("Lade '{display_name}' im Hintergrund..."));
     }
 
@@ -1259,8 +1372,10 @@ impl HainbuchCadApp {
             .map(|n| n.to_string_lossy().to_string())
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| path.display().to_string());
-        self.file_loader
+        let generation = self
+            .file_loader
             .start_import_into_doc(path, base_doc, deflection);
+        self.active_file_load_origin = Some(self.capture_file_load_origin(generation, true));
         self.set_status_info(format!("Importiere '{display_name}' im Hintergrund..."));
     }
 
@@ -1273,6 +1388,34 @@ impl HainbuchCadApp {
     }
 
     fn apply_file_load_completed(&mut self, completed: FileLoadCompleted) {
+        let origin_valid = match self.active_file_load_origin.as_ref() {
+            Some(origin)
+                if origin.generation == completed.generation
+                    && self.file_load_origin_matches_current(origin) =>
+            {
+                match &completed.result {
+                    Ok(FileLoadPayload::ExternalCadAppend { .. }) => origin.is_append_import,
+                    Ok(_) => !origin.is_append_import,
+                    Err(_) => true,
+                }
+            }
+            _ => false,
+        };
+
+        if self
+            .active_file_load_origin
+            .as_ref()
+            .is_some_and(|origin| origin.generation == completed.generation)
+        {
+            self.active_file_load_origin = None;
+        }
+
+        if !origin_valid {
+            crate::document::file_loader::cleanup_payload_result(&completed.result);
+            return;
+        }
+
+        let succeeded = completed.result.is_ok();
         match completed.result {
             Ok(FileLoadPayload::Part {
                 path,
@@ -1565,9 +1708,13 @@ impl HainbuchCadApp {
                 self.report_file_load_error(&err);
             }
         }
+        if succeeded {
+            self.document_mutation_epoch = self.document_mutation_epoch.wrapping_add(1);
+        }
     }
 
     fn execute_new_empty_part_now(&mut self) {
+        self.bump_document_epoch_and_invalidate_file_load();
         self.project_open_notice = None;
         self.clear_analysis_overlays_keep_temp_dir();
         self.selection.clear();
@@ -1591,6 +1738,7 @@ impl HainbuchCadApp {
     }
 
     fn execute_load_sample_flange_now(&mut self) {
+        self.bump_document_epoch_and_invalidate_file_load();
         self.project_open_notice = None;
         self.clear_analysis_overlays_keep_temp_dir();
         self.awaiting_sketch_plane = false;
@@ -2243,6 +2391,7 @@ impl HainbuchCadApp {
     ) -> Result<String, String> {
         match self.ctrl.save_new_configuration_with_undo(custom_name) {
             Ok(name) => {
+                self.bump_document_epoch_and_invalidate_file_load();
                 if custom_name.is_some() {
                     self.config_state.new_config_name.clear();
                 }
@@ -2268,6 +2417,7 @@ impl HainbuchCadApp {
     ) -> Result<String, String> {
         match self.ctrl.duplicate_configuration_with_undo(src_name) {
             Ok(copy_name) => {
+                self.bump_document_epoch_and_invalidate_file_load();
                 self.config_state.design_table.last_error = None;
                 let _ = self.sync_design_table_freshness();
                 self.sync_tolerance_scan_freshness();
@@ -2285,6 +2435,7 @@ impl HainbuchCadApp {
     /// Authoritative entry point for deleting a configuration (1 Undo on deletion, 0 on missing).
     pub(crate) fn delete_configuration_checked(&mut self, cname: &str) -> bool {
         if self.ctrl.delete_configuration_with_undo(cname) {
+            self.bump_document_epoch_and_invalidate_file_load();
             self.config_state.design_table.last_error = None;
             let _ = self.sync_design_table_freshness();
             self.sync_tolerance_scan_freshness();
@@ -2312,6 +2463,7 @@ impl HainbuchCadApp {
                     );
                     return Ok(outcome);
                 }
+                self.bump_document_epoch_and_invalidate_file_load();
                 if outcome.geometry_changed {
                     self.sync_after_configuration_geometry_change();
                 } else {
@@ -2625,6 +2777,9 @@ impl HainbuchCadApp {
         };
         match commit_res {
             Ok(outcome) => {
+                if outcome.changed {
+                    self.bump_document_epoch_and_invalidate_file_load();
+                }
                 self.config_state.design_table.discard_preview();
                 if outcome.active_geometry_changed {
                     self.sync_after_configuration_geometry_change();
@@ -3182,6 +3337,7 @@ impl HainbuchCadApp {
             .confirm_linked_source_refresh_with_undo(explicit_material_override)
         {
             Ok(report) => {
+                self.bump_document_epoch_and_invalidate_file_load();
                 self.appearance_override_rgb = None;
                 self.appearance_override_pbr = None;
                 self.workspaces.fem.last_validation_error = None;
@@ -3228,6 +3384,7 @@ impl HainbuchCadApp {
         {
             return false;
         }
+        self.bump_document_epoch_and_invalidate_file_load();
         if clear_appearance_override {
             self.appearance_override_rgb = None;
             self.appearance_override_pbr = None;
@@ -4023,6 +4180,9 @@ impl HainbuchCadApp {
         if outcome.regenerated {
             self.bump_drawing_job_generation_and_cancel_if_active();
         }
+        if outcome.cfg_mutated || outcome.pmi_mutated {
+            self.bump_document_epoch_and_invalidate_file_load();
+        }
         if outcome.cfg_mutated || outcome.pmi_mutated || outcome.regenerated {
             self.sync_drawing_freshness();
         }
@@ -4238,6 +4398,7 @@ impl HainbuchCadApp {
                 false
             }
             Ok(Some(commit)) => {
+                self.bump_document_epoch_and_invalidate_file_load();
                 let pre_snapshot = self.ctrl.doc.clone();
                 self.ctrl
                     .push_undo_snapshot_labeled(pre_snapshot, commit.undo_label);
@@ -4298,6 +4459,7 @@ impl HainbuchCadApp {
             .save_to_file_with_evidence(path, envelope.as_ref())
         {
             Ok(()) => {
+                self.bump_document_epoch_and_invalidate_file_load();
                 self.ctrl.commit_transaction();
                 self.ctrl.current_file = Some(path.to_path_buf());
                 self.ctrl.dirty = false;
@@ -4355,6 +4517,7 @@ impl HainbuchCadApp {
         );
         match pkg.save_hcproj(path) {
             Ok(manifest) => {
+                self.bump_document_epoch_and_invalidate_file_load();
                 self.workspaces.drawing.drawing_cfg.datum_tags = drawing_cfg.datum_tags;
                 self.workspaces.drawing.drawing_cfg.gdt_callouts = drawing_cfg.gdt_callouts;
                 self.ctrl.commit_transaction();
@@ -5324,6 +5487,7 @@ impl HainbuchCadApp {
         }
 
         // Atomic 1-Undo adoption of verified off-live staged candidate
+        self.bump_document_epoch_and_invalidate_file_load();
         self.cancel_pending_cmd_headless();
         let pre_snap = self.ctrl.doc.clone();
         self.ctrl.push_undo_snapshot_labeled(
@@ -5724,9 +5888,13 @@ impl HainbuchCadApp {
             });
         });
         let _ = self.sync_motion_study_freshness();
-        let asm_mutated = self.workspaces.assembly.revision != asm_rev_before
-            || self.workspaces.assembly.doc_generation() != asm_doc_before
-            || self.workspaces.assembly.solved_generation() != asm_solved_before;
+        let asm_doc_mutated = self.workspaces.assembly.revision != asm_rev_before
+            || self.workspaces.assembly.doc_generation() != asm_doc_before;
+        if asm_doc_mutated {
+            self.bump_document_epoch_and_invalidate_file_load();
+        }
+        let asm_mutated =
+            asm_doc_mutated || self.workspaces.assembly.solved_generation() != asm_solved_before;
         if asm_mutated
             && self.workspaces.drawing.source_mode == DrawingSourceMode::ActiveAssembly
             && !matches!(asm_act, AssemblyUiAction::OpenAssemblyDrawing)
@@ -5752,6 +5920,7 @@ impl HainbuchCadApp {
                 );
             }
             AssemblyUiAction::OpenAssemblyDrawing => {
+                self.bump_document_epoch_and_invalidate_file_load();
                 if !self.workspaces.assembly.has_solved_output() {
                     let _ = self.workspaces.assembly.resolve_and_sync();
                 }
@@ -6304,6 +6473,7 @@ impl HainbuchCadApp {
         res: hainbuch_core::optimizer::OptimizationActionResult,
     ) {
         if res.applied {
+            self.bump_document_epoch_and_invalidate_file_load();
             if let Some(ref mut cmd) = self.pending_cmd {
                 cmd.invalidate_for_external_change();
             }
@@ -6713,6 +6883,7 @@ impl HainbuchCadApp {
             })
             .unwrap_or(false);
         if undone {
+            self.bump_document_epoch_and_invalidate_file_load();
             self.workspaces.sketch.invalidate_solve_cache();
             if self.ctrl.in_transaction() {
                 self.ctrl.mark_tx_modified_and_rebuild();
@@ -6745,6 +6916,7 @@ impl HainbuchCadApp {
             })
             .unwrap_or(false);
         if redone {
+            self.bump_document_epoch_and_invalidate_file_load();
             self.workspaces.sketch.invalidate_solve_cache();
             if self.ctrl.in_transaction() {
                 self.ctrl.mark_tx_modified_and_rebuild();
@@ -6773,6 +6945,7 @@ impl HainbuchCadApp {
             }
         }
         if done > 0 {
+            self.bump_document_epoch_and_invalidate_file_load();
             self.workspaces.sketch.invalidate_solve_cache();
             if self.ctrl.in_transaction() {
                 self.ctrl.mark_tx_modified_and_rebuild();
@@ -6790,6 +6963,7 @@ impl HainbuchCadApp {
         let Some(name) = self.ctrl.doc.feature(fid).map(|f| f.name.clone()) else {
             return;
         };
+        self.bump_document_epoch_and_invalidate_file_load();
         self.awaiting_sketch_plane = false;
         self.banner_hover_plane = None;
         self.cancel_pending_cmd_headless();
@@ -6810,6 +6984,7 @@ impl HainbuchCadApp {
 
     fn finish_active_sketch(&mut self) -> Option<FeatureId> {
         let sid = self.active_sketch_id.take()?;
+        self.bump_document_epoch_and_invalidate_file_load();
         let was_new = self.active_sketch_is_new;
         self.active_sketch_is_new = false;
         let sketch_conflict_summary =
@@ -6873,6 +7048,7 @@ impl HainbuchCadApp {
         let Some(sid) = self.active_sketch_id.take() else {
             return;
         };
+        self.bump_document_epoch_and_invalidate_file_load();
         let was_new = self.active_sketch_is_new;
         self.active_sketch_is_new = false;
         if let Some(f) = self.ctrl.doc.feature_mut(sid) {
@@ -7074,6 +7250,7 @@ impl HainbuchCadApp {
     }
 
     fn create_new_sketch_on_plane(&mut self, plane: BasePlane) {
+        self.bump_document_epoch_and_invalidate_file_load();
         self.awaiting_sketch_plane = false;
         self.editing_sketch_plane_for = None;
         self.banner_hover_plane = None;
@@ -7130,6 +7307,7 @@ impl HainbuchCadApp {
                 "Keine aktive Benutzer-Referenzebene ausgewaehlt (unterdrueckte/zurueckgerollte Ebenen nicht waehlbar)".into();
             return;
         };
+        self.bump_document_epoch_and_invalidate_file_load();
         self.awaiting_sketch_plane = false;
         self.editing_sketch_plane_for = None;
         self.banner_hover_plane = None;
@@ -7246,6 +7424,7 @@ impl HainbuchCadApp {
     }
 
     fn set_plane_visibility(&mut self, target: PlaneTarget, vis: bool) {
+        self.bump_document_epoch_and_invalidate_file_load();
         if self.is_plane_persistently_visible(target) != vis {
             self.ctrl.push_undo_atomic();
         }
@@ -7296,6 +7475,7 @@ impl HainbuchCadApp {
     }
 
     fn start_offset_plane_from_target(&mut self, target: PlaneTarget) {
+        self.bump_document_epoch_and_invalidate_file_load();
         self.awaiting_sketch_plane = false;
         self.banner_hover_plane = None;
         self.ctrl.commit_transaction();
@@ -7424,6 +7604,7 @@ impl HainbuchCadApp {
         if let Some(frame) = self.plane_frame_for_face(fid_num) {
             self.camera.align_normal_to_frame(&frame);
         }
+        self.bump_document_epoch_and_invalidate_file_load();
         self.awaiting_sketch_plane = false;
         self.editing_sketch_plane_for = None;
         self.banner_hover_plane = None;
@@ -7654,6 +7835,7 @@ impl HainbuchCadApp {
 
         self.ctrl
             .push_undo_snapshot_labeled(pre_snapshot, format!("Skizzenebene aendern (#{fid})"));
+        self.bump_document_epoch_and_invalidate_file_load();
         if let Some(ref mut cmd) = self.pending_cmd {
             cmd.invalidate_for_external_change();
         }
@@ -7780,6 +7962,7 @@ impl HainbuchCadApp {
         }
         self.cancel_pending_cmd_headless();
         self.pending_cmd = Some(cmd);
+        self.bump_document_epoch_and_invalidate_file_load();
     }
 
     fn live_featureworks_scan_identity(&self) -> Option<FeatureWorksScanIdentity> {
@@ -7931,6 +8114,7 @@ impl HainbuchCadApp {
         }
         self.cancel_pending_cmd_headless();
         self.pending_cmd = Some(cmd);
+        self.bump_document_epoch_and_invalidate_file_load();
         self.status_toast =
             "Bohrungsbearbeitung im PropertyManager geoeffnet — Zielwerte einstellen & frische Vorschau mit OK bestaetigen"
                 .into();
@@ -8026,6 +8210,7 @@ impl HainbuchCadApp {
                     self.status_toast =
                         "Geometrie heilen benoetigt einen 3D-Volumenkoerper.".into();
                 } else {
+                    self.bump_document_epoch_and_invalidate_file_load();
                     self.ctrl.push_undo_labeled("Geometrie heilen (Deep Heal)");
                     let fid = self.ctrl.doc.add_deep_heal("Geometrie heilen");
                     self.tree_state.selected_feature = Some(fid);
@@ -8068,6 +8253,7 @@ impl HainbuchCadApp {
         let is_deep_heal = matches!(cmd.kind, FeatureKind::DeepHeal);
         match cmd.commit_cancellable(&mut self.ctrl, cancel) {
             Ok(fid) => {
+                self.bump_document_epoch_and_invalidate_file_load();
                 self.tree_state.selected_feature = Some(fid);
                 self.sync_featureworks_freshness();
                 self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
@@ -8216,6 +8402,7 @@ impl HainbuchCadApp {
             sel_face,
         ) {
             Ok(fids) => {
+                self.bump_document_epoch_and_invalidate_file_load();
                 self.awaiting_sketch_plane = false;
                 self.pending_sketch_tool = None;
                 self.ctrl
@@ -8252,6 +8439,7 @@ impl HainbuchCadApp {
                 let extract_dir = create_unique_project_extract_dir();
                 match ProjectPackage::recover_and_open_hcproj(path, &extract_dir) {
                     Ok((mut pkg, report)) => {
+                        self.bump_document_epoch_and_invalidate_file_load();
                         self.clear_analysis_overlays_keep_temp_dir();
                         self.awaiting_sketch_plane = false;
                         self.editing_sketch_plane_for = None;
@@ -8370,6 +8558,7 @@ impl HainbuchCadApp {
             }
             StartupFileKind::Part => match PartDocument::load_from_file_with_evidence(path) {
                 Ok((loaded, evidence_env)) => {
+                    self.bump_document_epoch_and_invalidate_file_load();
                     self.project_open_notice = None;
                     self.clear_analysis_overlays_keep_temp_dir();
                     self.awaiting_sketch_plane = false;
@@ -8418,6 +8607,7 @@ impl HainbuchCadApp {
             StartupFileKind::Assembly => {
                 match hainbuch_core::assembly::AssemblyDocument::load_from_file(path) {
                     Ok(asm) => {
+                        self.bump_document_epoch_and_invalidate_file_load();
                         self.project_open_notice = None;
                         self.clear_analysis_overlays_keep_temp_dir();
                         self.dimxpert.sync_from_part_doc(&self.ctrl.doc);
@@ -8466,6 +8656,7 @@ impl HainbuchCadApp {
             StartupFileKind::Drawing => match std::fs::read_to_string(path) {
                 Ok(raw) => match hainbuch_core::drawing::DrawingDocument::from_json_str(&raw) {
                     Ok(drw) => {
+                        self.bump_document_epoch_and_invalidate_file_load();
                         self.project_open_notice = None;
                         self.clear_analysis_overlays_keep_temp_dir();
                         let title = drw.title.clone();
@@ -8518,6 +8709,7 @@ impl HainbuchCadApp {
                     path, None, deflection, None,
                 ) {
                     Ok((validated_doc, validated_out, imported_fid)) => {
+                        self.bump_document_epoch_and_invalidate_file_load();
                         let fname = path
                             .file_name()
                             .map(|s| s.to_string_lossy().to_string())
@@ -8909,6 +9101,7 @@ impl HainbuchCadApp {
             None,
         ) {
             Ok((validated_doc, validated_out, added_feature_id)) => {
+                self.bump_document_epoch_and_invalidate_file_load();
                 let fname = p
                     .file_name()
                     .map(|s| s.to_string_lossy().to_string())
@@ -9195,6 +9388,7 @@ impl HainbuchCadApp {
                             })
                             .unwrap_or(0);
                         if toggled > 0 {
+                            self.bump_document_epoch_and_invalidate_file_load();
                             if self.ctrl.in_transaction() {
                                 self.ctrl.mark_tx_modified_and_rebuild();
                             } else {
@@ -9418,6 +9612,7 @@ impl HainbuchCadApp {
             }
             RibbonAction::RestoreAutosave => {
                 if let Some(sess) = autosave::load_autosave_session() {
+                    self.bump_document_epoch_and_invalidate_file_load();
                     self.clear_analysis_overlays_keep_temp_dir();
                     self.center_mode = CenterMode::Viewport3D;
                     self.ribbon_tab = RibbonTab::Features;
@@ -9493,6 +9688,7 @@ impl HainbuchCadApp {
                 }
             }
             RibbonAction::MaterialChanged => {
+                self.bump_document_epoch_and_invalidate_file_load();
                 self.appearance_override_rgb = None;
                 self.appearance_override_pbr = None;
                 if self.ctrl.doc.has_verified_material() {
@@ -9612,6 +9808,7 @@ impl HainbuchCadApp {
                     self.undo_active_sketch();
                 } else if self.center_mode == CenterMode::Assembly {
                     if self.workspaces.assembly.undo() {
+                        self.bump_document_epoch_and_invalidate_file_load();
                         self.bump_motion_job_generation_and_cancel_if_active(
                             "Hintergrund-Bewegungsstudie durch Rueckgaengig abgebrochen.",
                         );
@@ -9625,6 +9822,7 @@ impl HainbuchCadApp {
                 } else {
                     self.cancel_pending_cmd(ctx);
                     if self.ctrl.undo_step() {
+                        self.bump_document_epoch_and_invalidate_file_load();
                         self.cam_invalidation_epoch = self.cam_invalidation_epoch.wrapping_add(1);
                         self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
                         self.sync_featureworks_freshness();
@@ -9653,6 +9851,7 @@ impl HainbuchCadApp {
                         }
                     }
                     if done > 0 {
+                        self.bump_document_epoch_and_invalidate_file_load();
                         self.bump_motion_job_generation_and_cancel_if_active(
                             "Hintergrund-Bewegungsstudie durch Rueckgaengig abgebrochen.",
                         );
@@ -9668,6 +9867,7 @@ impl HainbuchCadApp {
                     self.cancel_pending_cmd(ctx);
                     let done = self.ctrl.undo_steps(n);
                     if done > 0 {
+                        self.bump_document_epoch_and_invalidate_file_load();
                         self.cam_invalidation_epoch = self.cam_invalidation_epoch.wrapping_add(1);
                         self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
                         self.sync_featureworks_freshness();
@@ -9688,6 +9888,7 @@ impl HainbuchCadApp {
                     self.redo_active_sketch();
                 } else if self.center_mode == CenterMode::Assembly {
                     if self.workspaces.assembly.redo() {
+                        self.bump_document_epoch_and_invalidate_file_load();
                         self.bump_motion_job_generation_and_cancel_if_active(
                             "Hintergrund-Bewegungsstudie durch Wiederherstellen abgebrochen.",
                         );
@@ -9701,6 +9902,7 @@ impl HainbuchCadApp {
                 } else {
                     self.cancel_pending_cmd(ctx);
                     if self.ctrl.redo_step() {
+                        self.bump_document_epoch_and_invalidate_file_load();
                         self.cam_invalidation_epoch = self.cam_invalidation_epoch.wrapping_add(1);
                         self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
                         self.sync_featureworks_freshness();
@@ -11726,6 +11928,7 @@ impl HainbuchCadApp {
                                         }
                                         self.ctrl.mark_tx_modified_and_rebuild();
                                         self.triad_dragging_refpoint = true;
+                                        self.bump_document_epoch_and_invalidate_file_load();
                                     }
                                 }
                                 _ => {
@@ -13200,6 +13403,7 @@ impl HainbuchCadApp {
         }
         match self.ctrl.delete_features_checked_with_undo(&targets) {
             Ok((deleted, errors)) => {
+                self.bump_document_epoch_and_invalidate_file_load();
                 self.tree_state
                     .multi_selected
                     .retain(|id| !deleted.contains(id));
@@ -13491,6 +13695,7 @@ impl HainbuchCadApp {
                 self.undo_active_sketch();
             } else if self.center_mode == CenterMode::Assembly {
                 if self.workspaces.assembly.undo() {
+                    self.bump_document_epoch_and_invalidate_file_load();
                     self.bump_motion_job_generation_and_cancel_if_active(
                         "Hintergrund-Bewegungsstudie durch Rückgängig abgebrochen.",
                     );
@@ -13503,6 +13708,7 @@ impl HainbuchCadApp {
             } else {
                 self.cancel_pending_cmd(ctx);
                 if self.ctrl.undo_step() {
+                    self.bump_document_epoch_and_invalidate_file_load();
                     self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
                     self.sync_featureworks_freshness();
                     self.sync_pmi_from_part_to_drawing();
@@ -13522,6 +13728,7 @@ impl HainbuchCadApp {
                 self.redo_active_sketch();
             } else if self.center_mode == CenterMode::Assembly {
                 if self.workspaces.assembly.redo() {
+                    self.bump_document_epoch_and_invalidate_file_load();
                     self.bump_motion_job_generation_and_cancel_if_active(
                         "Hintergrund-Bewegungsstudie durch Wiederherstellen abgebrochen.",
                     );
@@ -13534,6 +13741,7 @@ impl HainbuchCadApp {
             } else {
                 self.cancel_pending_cmd(ctx);
                 if self.ctrl.redo_step() {
+                    self.bump_document_epoch_and_invalidate_file_load();
                     self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
                     self.sync_featureworks_freshness();
                     self.sync_pmi_from_part_to_drawing();
@@ -13564,6 +13772,8 @@ impl HainbuchCadApp {
         }
     }
     fn apply_live_sync_envelope(&mut self, env: hainbuch_core::live_sync::LiveSyncEnvelope) {
+        self.live_sync_applied_seq = self.live_sync_applied_seq.wrapping_add(1).max(env.seq);
+        self.bump_document_epoch_and_invalidate_file_load();
         self.clear_analysis_overlays_keep_temp_dir();
         self.selection.clear();
         self.selected_plane = None;
@@ -13733,6 +13943,7 @@ impl HainbuchCadApp {
         if self.triad_dragging_refpoint && !ctx.input(|i| i.pointer.any_down()) {
             self.triad_dragging_refpoint = false;
             self.ctrl.commit_transaction();
+            self.bump_document_epoch_and_invalidate_file_load();
         }
 
         // Intercept window close when there are unsaved changes (crash-safe confirmation)
@@ -13884,6 +14095,7 @@ impl HainbuchCadApp {
         // 3 & 4. Left Manager & Right Panels (Unified Hainbuch CAD 4-Tab Mode vs Classic Split Mode)
         let active_err = self.has_active_error();
         if self.panels.unified_left_tabs {
+            let fp_before = self.ctrl_mutation_fingerprint();
             let mgr_out = draw_left_manager_panel_with_status(
                 ctx,
                 &mut self.ctrl,
@@ -13896,6 +14108,9 @@ impl HainbuchCadApp {
                 &mut self.dimxpert,
                 active_err,
             );
+            if self.ctrl_mutation_fingerprint() != fp_before {
+                self.bump_document_epoch_and_invalidate_file_load();
+            }
             self.handle_tree_action(mgr_out.tree_action);
             self.handle_property_action(ctx, mgr_out.prop_action);
             self.handle_config_manager_action(mgr_out.config_action);
@@ -13913,11 +14128,13 @@ impl HainbuchCadApp {
                 DimXpertAction::Toast(msg) => self.status_toast = msg,
             }
             if self.dimxpert.take_pmi_changed() {
+                self.bump_document_epoch_and_invalidate_file_load();
                 self.sync_pmi_from_part_to_drawing();
             }
             self.last_pending_active = self.pending_cmd.is_some();
         } else {
             // Classic split left FeatureManager + right PropertyManager
+            let fp_before = self.ctrl_mutation_fingerprint();
             let tree_act = draw_feature_manager_with_status(
                 ctx,
                 &mut self.ctrl,
@@ -13927,6 +14144,9 @@ impl HainbuchCadApp {
                 &self.selection.selected_faces,
                 active_err,
             );
+            if self.ctrl_mutation_fingerprint() != fp_before {
+                self.bump_document_epoch_and_invalidate_file_load();
+            }
             self.handle_tree_action(tree_act);
         }
 
@@ -13952,6 +14172,7 @@ impl HainbuchCadApp {
             TaskPaneAction::CreateToolboxPart(spec) => {
                 match hainbuch_core::generate_toolbox_part_document(&spec) {
                     Ok(part_doc) => {
+                        self.bump_document_epoch_and_invalidate_file_load();
                         let label = spec.display_name();
                         self.clear_analysis_overlays_keep_temp_dir();
                         self.center_mode = CenterMode::Viewport3D;
@@ -13977,6 +14198,7 @@ impl HainbuchCadApp {
                 let label = spec.display_name();
                 match self.workspaces.assembly.insert_toolbox_component(&spec) {
                     Ok(cid) => {
+                        self.bump_document_epoch_and_invalidate_file_load();
                         let _ = self.sync_motion_study_freshness();
                         if self.workspaces.drawing.source_mode == DrawingSourceMode::ActiveAssembly
                         {
@@ -14062,6 +14284,7 @@ impl HainbuchCadApp {
                     {
                         self.status_toast = format!("Speichern fehlgeschlagen: {e}");
                     } else {
+                        self.bump_document_epoch_and_invalidate_file_load();
                         self.ctrl.commit_transaction();
                         self.ctrl.dirty = false;
                         let tag_opt = if tag.trim().is_empty() {
@@ -14135,6 +14358,7 @@ impl HainbuchCadApp {
                 CenterMode::Viewport3D | CenterMode::Sketch2D
             )
         {
+            let fp_before = self.ctrl_mutation_fingerprint();
             let prop_act = draw_property_manager_panel(
                 ctx,
                 &mut self.ctrl,
@@ -14144,12 +14368,21 @@ impl HainbuchCadApp {
                 &mut self.section,
                 &mut self.panels.show_property_manager,
             );
+            if self.ctrl_mutation_fingerprint() != fp_before {
+                self.bump_document_epoch_and_invalidate_file_load();
+            }
             self.handle_property_action(ctx, prop_act);
         }
 
         // 5. Center Workspace / 3D Viewport
         match self.center_mode {
-            CenterMode::Viewport3D => self.draw_viewport(ctx),
+            CenterMode::Viewport3D => {
+                let fp_before = self.ctrl_mutation_fingerprint();
+                self.draw_viewport(ctx);
+                if self.ctrl_mutation_fingerprint() != fp_before {
+                    self.bump_document_epoch_and_invalidate_file_load();
+                }
+            }
             CenterMode::Sketch2D => {
                 let mut changed = false;
                 egui::CentralPanel::default().show(ctx, |ui| {
@@ -14166,6 +14399,7 @@ impl HainbuchCadApp {
                     );
                 });
                 if changed {
+                    self.bump_document_epoch_and_invalidate_file_load();
                     if self.ctrl.in_transaction() {
                         self.ctrl.mark_tx_modified_and_rebuild();
                     } else {
@@ -38438,6 +38672,843 @@ So
 
         eprintln!(
             "[c19c4-desktop] CaseA=Alu({cleared_mass_a:.3}g)->Steel({steel_mass_a:.3}g)->Undo/Redo->UIClear({cleared_mass_a:.3}g,drw_invalid,hcasm_ok,{fem_a_summary}) | CaseB=UNBEKANNT->Steel(bound_sha)->Undo/Redo->UIClear(RED_UNBEKANNT,drw_invalid_NA,sentinel_untouched,fem_fail_closed+editable,hcasm_ok,idle_occt={idle_occt_locks})"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn c19c5_drain_loader_and_workers_until_settled(
+        ctx: &egui::Context,
+        app: &mut HainbuchCadApp,
+        time_s: &mut f64,
+        timeout: std::time::Duration,
+    ) {
+        c19c3_poll_loader_until_idle(ctx, app, time_s, timeout);
+        let deadline = std::time::Instant::now() + timeout;
+        while app.file_loader.has_running_worker_threads() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "background file loader worker threads did not settle in time"
+            );
+            *time_s += 0.05;
+            let _ = ctx.run(c19c3_raw_input(1280.0, 720.0, *time_s), |ctx| {
+                app.update_egui_frame(ctx);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        *time_s += 0.05;
+        let _ = ctx.run(c19c3_raw_input(1280.0, 720.0, *time_s), |ctx| {
+            app.update_egui_frame(ctx);
+        });
+    }
+
+    /// Cycle 19C5 Repro Case A:
+    /// Async open of `examples/spannflansch_dn110.hcad` (~207,070.11 mm³) superseded by
+    /// `RibbonAction::LoadSampleFlange` (~208,317.35 mm³) before completion.
+    #[test]
+    fn c19c5_repro_a_async_open_superseded_by_load_sample_flange() {
+        let ctx = egui::Context::default();
+        let mut t = 0.1_f64;
+        let dn110_hcad = c19c3_examples_dir().join("spannflansch_dn110.hcad");
+        assert!(
+            dn110_hcad.is_file(),
+            "missing DN110 example: {dn110_hcad:?}"
+        );
+
+        let mut app =
+            HainbuchCadApp::new_headless_for_test(HainbuchCadApp::default_startup_document());
+        app.start_async_file_open(dn110_hcad);
+
+        app.handle_ribbon_action(&ctx, RibbonAction::LoadSampleFlange);
+        if app.pending_unsaved_action.is_some() {
+            app.confirm_discard_pending_unsaved_action(&ctx);
+        }
+        assert!(
+            !app.file_loader.is_busy(),
+            "Case A: LoadSampleFlange must immediately invalidate in-flight async open"
+        );
+        assert!(app.file_loader.progress().is_none());
+
+        let expected_vol = app.ctrl.mass_props.volume_mm3;
+        let expected_doc_json = serde_json::to_string(&app.ctrl.doc).expect("serialize sample doc");
+        assert!(
+            (expected_vol - 208_317.35).abs() < 25.0,
+            "expected LoadSampleFlange volume ~208,317.35 mm³, got {expected_vol:.2} mm³"
+        );
+
+        c19c5_drain_loader_and_workers_until_settled(
+            &ctx,
+            &mut app,
+            &mut t,
+            std::time::Duration::from_secs(60),
+        );
+
+        let after_vol = app.ctrl.mass_props.volume_mm3;
+        let after_doc_json = serde_json::to_string(&app.ctrl.doc).expect("serialize doc after");
+        assert!(
+            (after_vol - expected_vol).abs() < 1e-3,
+            "Case A stale async open overwrote LoadSampleFlange volume: expected {expected_vol:.2} mm³, got {after_vol:.2} mm³"
+        );
+        assert_eq!(
+            after_doc_json, expected_doc_json,
+            "Case A serialized active doc must remain 100% identical after superseded async open completes"
+        );
+    }
+
+    /// Cycle 19C5 Repro Case B:
+    /// Async CAD import (`start_async_cad_import`) superseded by `RibbonAction::NewEmptyPart`
+    /// before completion.
+    #[test]
+    fn c19c5_repro_b_async_cad_import_superseded_by_new_empty_part() {
+        let tmp = c19c3_unique_temp_dir("c19c5_repro_b");
+        let valid_append_step = tmp.join("valid_append.step");
+        PartDocument::sample_hainbuch_flange()
+            .rebuild(0.35)
+            .solid
+            .expect("rebuild sample flange solid")
+            .export_step(&valid_append_step)
+            .expect("export valid_append.step");
+
+        let ctx = egui::Context::default();
+        let mut t = 0.1_f64;
+        let mut app = HainbuchCadApp::new_headless_for_test(PartDocument::sample_hainbuch_flange());
+        app.start_async_cad_import(valid_append_step);
+
+        app.handle_ribbon_action(&ctx, RibbonAction::NewEmptyPart);
+        if app.pending_unsaved_action.is_some() {
+            app.confirm_discard_pending_unsaved_action(&ctx);
+        }
+        assert!(
+            !app.file_loader.is_busy(),
+            "Case B: NewEmptyPart must immediately invalidate in-flight async CAD import"
+        );
+
+        assert!(
+            app.ctrl.doc.features.is_empty(),
+            "NewEmptyPart must yield an empty document before poll"
+        );
+        let expected_doc_json = serde_json::to_string(&app.ctrl.doc).expect("serialize empty doc");
+
+        c19c5_drain_loader_and_workers_until_settled(
+            &ctx,
+            &mut app,
+            &mut t,
+            std::time::Duration::from_secs(60),
+        );
+
+        let after_doc_json = serde_json::to_string(&app.ctrl.doc).expect("serialize doc after");
+        assert!(
+            app.ctrl.doc.features.is_empty(),
+            "Case B stale async CAD import overwrote NewEmptyPart with {} feature(s)",
+            app.ctrl.doc.features.len()
+        );
+        assert_eq!(
+            after_doc_json, expected_doc_json,
+            "Case B serialized empty doc must remain 100% identical after superseded async CAD import"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Cycle 19C5 Repro Case C:
+    /// Async open (`start_async_file_open`) superseded by `ParameterAction::CommitExpr`
+    /// (`Flansch_H = 20`, `dirty = true`) before completion.
+    #[test]
+    fn c19c5_repro_c_async_open_superseded_by_parameter_commit() {
+        let ctx = egui::Context::default();
+        let mut t = 0.1_f64;
+        let dn110_hcad = c19c3_examples_dir().join("spannflansch_dn110.hcad");
+        assert!(
+            dn110_hcad.is_file(),
+            "missing DN110 example: {dn110_hcad:?}"
+        );
+
+        let mut app = HainbuchCadApp::new_headless_for_test(PartDocument::sample_hainbuch_flange());
+        app.start_async_file_open(dn110_hcad);
+
+        let committed = app.apply_parameter_action(ParameterAction::CommitExpr {
+            name: "Flansch_H".into(),
+            new_expr: "20".into(),
+        });
+        assert!(committed, "Flansch_H=20 parameter commit must succeed");
+        assert!(
+            !app.file_loader.is_busy(),
+            "Case C: parameter commit must immediately invalidate in-flight async open"
+        );
+        let flansch_h_before = app
+            .ctrl
+            .doc
+            .parameters
+            .iter()
+            .find(|p| p.name == "Flansch_H")
+            .map(|p| p.expr.clone());
+        assert_eq!(flansch_h_before.as_deref(), Some("20"));
+        assert!(app.ctrl.dirty, "parameter commit must mark document dirty");
+        let expected_doc_json = serde_json::to_string(&app.ctrl.doc).expect("serialize doc");
+
+        c19c5_drain_loader_and_workers_until_settled(
+            &ctx,
+            &mut app,
+            &mut t,
+            std::time::Duration::from_secs(60),
+        );
+
+        let flansch_h_after = app
+            .ctrl
+            .doc
+            .parameters
+            .iter()
+            .find(|p| p.name == "Flansch_H")
+            .map(|p| p.expr.clone());
+        let after_doc_json = serde_json::to_string(&app.ctrl.doc).expect("serialize doc after");
+        assert_eq!(
+            flansch_h_after.as_deref(),
+            Some("20"),
+            "Case C stale async open overwrote Flansch_H from '20' to {flansch_h_after:?}"
+        );
+        assert!(
+            app.ctrl.dirty,
+            "Case C stale async open reset dirty flag to false"
+        );
+        assert_eq!(
+            after_doc_json, expected_doc_json,
+            "Case C serialized doc must remain 100% identical after superseded async open"
+        );
+    }
+
+    /// Cycle 19C5 Repro Case D:
+    /// Async CAD import (`start_async_cad_import`) superseded by `RibbonAction::MaterialChanged`
+    /// (`AlloySteel42CrMo4` -> `Aluminum6061`, keeping `mesh_revision == 1`) before completion.
+    #[test]
+    fn c19c5_repro_d_async_cad_import_superseded_by_material_change() {
+        let tmp = c19c3_unique_temp_dir("c19c5_repro_d");
+        let valid_append_step = tmp.join("valid_append.step");
+        PartDocument::sample_hainbuch_flange()
+            .rebuild(0.35)
+            .solid
+            .expect("rebuild sample flange solid")
+            .export_step(&valid_append_step)
+            .expect("export valid_append.step");
+
+        let ctx = egui::Context::default();
+        let mut t = 0.1_f64;
+        let mut app = HainbuchCadApp::new_headless_for_test(PartDocument::sample_hainbuch_flange());
+        assert_eq!(app.ctrl.mesh_revision, 1);
+        assert_eq!(
+            app.ctrl.doc.material,
+            hainbuch_core::MaterialKind::AlloySteel42CrMo4
+        );
+
+        app.start_async_cad_import(valid_append_step);
+
+        app.ctrl.doc.material = hainbuch_core::MaterialKind::Aluminum6061;
+        app.handle_ribbon_action(&ctx, RibbonAction::MaterialChanged);
+        assert!(
+            !app.file_loader.is_busy(),
+            "Case D: MaterialChanged must immediately invalidate in-flight async CAD import"
+        );
+        assert_eq!(
+            app.ctrl.mesh_revision, 1,
+            "MaterialChanged must keep mesh_revision == 1"
+        );
+        assert_eq!(
+            app.ctrl.doc.material,
+            hainbuch_core::MaterialKind::Aluminum6061
+        );
+        let expected_doc_json = serde_json::to_string(&app.ctrl.doc).expect("serialize doc");
+
+        c19c5_drain_loader_and_workers_until_settled(
+            &ctx,
+            &mut app,
+            &mut t,
+            std::time::Duration::from_secs(60),
+        );
+
+        let after_doc_json = serde_json::to_string(&app.ctrl.doc).expect("serialize doc after");
+        assert_eq!(
+            app.ctrl.doc.material,
+            hainbuch_core::MaterialKind::Aluminum6061,
+            "Case D stale async CAD import reset material from Aluminum6061 back to {:?}",
+            app.ctrl.doc.material
+        );
+        assert_eq!(
+            after_doc_json, expected_doc_json,
+            "Case D serialized doc must remain 100% identical after superseded async CAD import"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Cycle 19C5 Comprehensive Race, Invalidation, Origin-Guard, Cleanup & Positive Control Matrix:
+    /// Covers Undo/Redo, Active Sketch, Preview Transaction (`pending_cmd`), Save/Path/Project switch +
+    /// `.hcproj` temp `extract_dir` cleanup, Assembly & Drawing mutations, Live-Sync apply, direct
+    /// unnotified `ctrl.doc` mutation (rejecting both stale `Ok` and stale `Err` without overwriting
+    /// toast/level/notice), superseding Load 1 -> Load 2, unsaved-changes modal guard after mid-flight
+    /// edit, and full positive controls (`.hcad`, `.hcproj`, `.hcasm`, `.hcdrw`, `.step`/`.stl` append,
+    /// explicit `"Abbrechen"`, corrupt CAD fail-closed, idle `0` OCCT locks & `!has_requested_repaint()`).
+    #[test]
+    fn c19c5_desktop_async_loader_comprehensive_epoch_invalidation_matrix() {
+        let tmp = c19c3_unique_temp_dir("c19c5_matrix");
+        let examples = c19c3_examples_dir();
+        let dn110_hcad = examples.join("spannflansch_dn110.hcad");
+        let toplus_hcasm = examples.join("hainbuch_toplus_mini_65_ap140_10000747.hcasm");
+        assert!(dn110_hcad.is_file(), "missing DN110 example");
+        assert!(toplus_hcasm.is_file(), "missing assembly example");
+
+        // Build test fixtures on disk
+        let sample_box = hainbuch_kernel::BrepSolid::make_box([24.0, 18.0, 12.0], [0.0, 0.0, 0.0])
+            .expect("make sample box");
+        let valid_append_step = tmp.join("valid_append_box.step");
+        sample_box
+            .export_step(&valid_append_step)
+            .expect("export valid STEP");
+        let valid_append_stl = tmp.join("valid_append_box.stl");
+        sample_box
+            .export_stl(&valid_append_stl, 0.1)
+            .expect("export valid STL");
+        let corrupt_step = tmp.join("kaputt_c19c5.step");
+        std::fs::write(&corrupt_step, b"CORRUPT_STEP_PAYLOAD_$$$").expect("write corrupt step");
+        let corrupt_stl = tmp.join("kaputt_c19c5.stl");
+        std::fs::write(&corrupt_stl, b"CORRUPT_STL_PAYLOAD_$$$").expect("write corrupt stl");
+
+        let mut load2_doc = PartDocument::sample_hainbuch_flange();
+        load2_doc.name = "Load2_Winner_C19C5".to_string();
+        let load2_hcad = tmp.join("load2_winner.hcad");
+        load2_doc
+            .save_to_file(&load2_hcad)
+            .expect("save load2 hcad");
+
+        let sample_hcproj = tmp.join("projekt_c19c5.hcproj");
+        ProjectPackage::from_part(PartDocument::sample_hainbuch_flange(), None, None)
+            .save_hcproj(&sample_hcproj)
+            .expect("save sample hcproj");
+
+        let sample_hcdrw = tmp.join("zeichnung_c19c5.hcdrw");
+        let drw_doc = hainbuch_core::drawing::DrawingDocument {
+            title: "C19C5_Positive_Drawing".to_string(),
+            ..Default::default()
+        };
+        std::fs::write(
+            &sample_hcdrw,
+            serde_json::to_string_pretty(&drw_doc).expect("serialize hcdrw"),
+        )
+        .expect("write hcdrw");
+
+        let ctx = egui::Context::default();
+        let mut t = 0.1_f64;
+        let param_expr = |a: &HainbuchCadApp, name: &str| {
+            a.ctrl
+                .doc
+                .parameters
+                .iter()
+                .find(|p| p.name == name)
+                .map(|p| p.expr.clone())
+        };
+
+        // ------------------------------------------------------------------
+        // 1. Undo & Redo during in-flight async open and CAD import
+        // ------------------------------------------------------------------
+        let mut app = HainbuchCadApp::new_headless_for_test(PartDocument::sample_hainbuch_flange());
+        assert!(app.apply_parameter_action(ParameterAction::CommitExpr {
+            name: "Flansch_H".into(),
+            new_expr: "22".into(),
+        }));
+        assert_eq!(param_expr(&app, "Flansch_H").as_deref(), Some("22"));
+
+        app.start_async_file_open(dn110_hcad.clone());
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert!(!app.file_loader.is_busy());
+        assert_eq!(param_expr(&app, "Flansch_H").as_deref(), Some("18"));
+        assert_eq!(app.ctrl.redo_labels.len(), 1);
+        let snap_after_undo = serde_json::to_string(&app.ctrl.doc).expect("serialize after undo");
+        c19c5_drain_loader_and_workers_until_settled(
+            &ctx,
+            &mut app,
+            &mut t,
+            std::time::Duration::from_secs(60),
+        );
+        assert_eq!(
+            serde_json::to_string(&app.ctrl.doc).expect("serialize"),
+            snap_after_undo,
+            "Undo state must survive superseded async open"
+        );
+        assert_eq!(app.ctrl.redo_labels.len(), 1);
+
+        app.start_async_cad_import(valid_append_step.clone());
+        app.handle_ribbon_action(&ctx, RibbonAction::Redo);
+        assert!(!app.file_loader.is_busy());
+        assert_eq!(param_expr(&app, "Flansch_H").as_deref(), Some("22"));
+        assert_eq!(app.ctrl.undo_labels.len(), 1);
+        let snap_after_redo = serde_json::to_string(&app.ctrl.doc).expect("serialize after redo");
+        c19c5_drain_loader_and_workers_until_settled(
+            &ctx,
+            &mut app,
+            &mut t,
+            std::time::Duration::from_secs(60),
+        );
+        assert_eq!(
+            serde_json::to_string(&app.ctrl.doc).expect("serialize"),
+            snap_after_redo,
+            "Redo state must survive superseded async CAD import"
+        );
+        assert_eq!(app.ctrl.undo_labels.len(), 1);
+
+        // ------------------------------------------------------------------
+        // 2. Active Sketch & Preview Transaction (`pending_cmd`) during in-flight load
+        // ------------------------------------------------------------------
+        app.start_async_file_open(dn110_hcad.clone());
+        app.handle_ribbon_action(&ctx, RibbonAction::NewSketchOnPlane(BasePlane::Top));
+        assert!(!app.file_loader.is_busy());
+        let active_sk = app.active_sketch_id.expect("new sketch must be active");
+        assert_eq!(app.center_mode, CenterMode::Sketch2D);
+        let snap_sketch = serde_json::to_string(&app.ctrl.doc).expect("serialize sketch");
+        c19c5_drain_loader_and_workers_until_settled(
+            &ctx,
+            &mut app,
+            &mut t,
+            std::time::Duration::from_secs(60),
+        );
+        assert_eq!(app.active_sketch_id, Some(active_sk));
+        assert_eq!(app.center_mode, CenterMode::Sketch2D);
+        assert_eq!(
+            serde_json::to_string(&app.ctrl.doc).expect("serialize"),
+            snap_sketch
+        );
+        app.cancel_active_sketch();
+
+        app.start_async_file_open(dn110_hcad.clone());
+        app.start_offset_plane_from_target(PlaneTarget::Standard(BasePlane::Top));
+        assert!(!app.file_loader.is_busy());
+        assert!(app.pending_cmd.is_some());
+        let snap_pending = serde_json::to_string(&app.ctrl.doc).expect("serialize pending");
+        c19c5_drain_loader_and_workers_until_settled(
+            &ctx,
+            &mut app,
+            &mut t,
+            std::time::Duration::from_secs(60),
+        );
+        assert!(
+            app.pending_cmd.is_some(),
+            "Active preview command must survive superseded async open"
+        );
+        assert_eq!(
+            serde_json::to_string(&app.ctrl.doc).expect("serialize"),
+            snap_pending
+        );
+        app.cancel_pending_cmd_headless();
+
+        // ------------------------------------------------------------------
+        // 3. Save / Path / Project Switch + `.hcproj` temp `extract_dir` cleanup
+        // ------------------------------------------------------------------
+        let saved_hcad = tmp.join("user_saved_c19c5.hcad");
+        app.start_async_file_open(sample_hcproj.clone());
+        app.save_hcad_to_path(&saved_hcad)
+            .expect("save_hcad_to_path must succeed");
+        assert!(!app.file_loader.is_busy());
+        assert_eq!(app.ctrl.current_file.as_deref(), Some(saved_hcad.as_path()));
+        assert!(!app.ctrl.dirty);
+        let snap_saved = serde_json::to_string(&app.ctrl.doc).expect("serialize saved");
+        c19c5_drain_loader_and_workers_until_settled(
+            &ctx,
+            &mut app,
+            &mut t,
+            std::time::Duration::from_secs(60),
+        );
+        assert_eq!(app.ctrl.current_file.as_deref(), Some(saved_hcad.as_path()));
+        assert!(!app.ctrl.dirty);
+        assert_eq!(
+            serde_json::to_string(&app.ctrl.doc).expect("serialize"),
+            snap_saved
+        );
+
+        // Direct Layer-2 verification of `.hcproj` `extract_dir` cleanup on stale completion:
+        let stale_extract_dir = tmp.join("layer2_stale_hcproj_extract");
+        std::fs::create_dir_all(&stale_extract_dir).expect("create stale extract dir");
+        std::fs::write(stale_extract_dir.join("part.hcad"), b"{}").expect("write marker");
+        assert!(stale_extract_dir.exists());
+        let stale_gen = 999_001;
+        app.active_file_load_origin = Some(app.capture_file_load_origin(stale_gen, false));
+        app.set_status_info("Sentinel-Before-Stale-Hcproj");
+        app.project_open_notice = None;
+        // Bypass handlers by mutating doc directly
+        app.ctrl.doc.name = "Mutated_Before_Stale_Hcproj".to_string();
+        let snap_before_stale_hcproj =
+            serde_json::to_string(&app.ctrl.doc).expect("serialize before stale hcproj");
+        app.apply_file_load_completed(FileLoadCompleted {
+            generation: stale_gen,
+            path: sample_hcproj.clone(),
+            elapsed_ms: 1.0,
+            result: Ok(FileLoadPayload::Project {
+                path: sample_hcproj.clone(),
+                package: Box::new(ProjectPackage::from_part(
+                    PartDocument::sample_hainbuch_flange(),
+                    None,
+                    None,
+                )),
+                report: hainbuch_core::project::ProjectRecoveryReport {
+                    source: ProjectRecoverySource::Primary,
+                    recovered_from: None,
+                    cleaned_temp_files: Vec::new(),
+                    removed_stale_backup: false,
+                },
+                extract_dir: stale_extract_dir.clone(),
+                out: PartDocument::empty("Stale").rebuild(0.35),
+            }),
+        });
+        assert!(
+            !stale_extract_dir.exists(),
+            "Rejected stale .hcproj completion MUST delete extract_dir from disk!"
+        );
+        assert_eq!(
+            serde_json::to_string(&app.ctrl.doc).expect("serialize"),
+            snap_before_stale_hcproj
+        );
+        assert_eq!(app.ctrl.current_file.as_deref(), Some(saved_hcad.as_path()));
+        assert!(!app.ctrl.dirty);
+        assert_eq!(app.status_toast, "Sentinel-Before-Stale-Hcproj");
+        assert!(app.project_open_notice.is_none());
+
+        // ------------------------------------------------------------------
+        // 4. Assembly & Drawing Mutations during in-flight load
+        // ------------------------------------------------------------------
+        let loaded_asm = hainbuch_core::assembly::AssemblyDocument::load_from_file(&toplus_hcasm)
+            .expect("load real hcasm");
+        app.workspaces.assembly.load_assembly(loaded_asm);
+        app.start_async_file_open(dn110_hcad.clone());
+        let first_cid = app.workspaces.assembly.assembly.components[0].id;
+        assert!(app
+            .workspaces
+            .assembly
+            .set_component_pose(first_cid, [12.5, 0.0, 0.0], [0.0; 3]));
+        let expected_asm_rev = app.workspaces.assembly.revision;
+        let expected_doc_asm = serde_json::to_string(&app.ctrl.doc).expect("serialize");
+        c19c5_drain_loader_and_workers_until_settled(
+            &ctx,
+            &mut app,
+            &mut t,
+            std::time::Duration::from_secs(60),
+        );
+        assert_eq!(app.workspaces.assembly.revision, expected_asm_rev);
+        assert_eq!(
+            serde_json::to_string(&app.ctrl.doc).expect("serialize"),
+            expected_doc_asm,
+            "Assembly mutation during in-flight load must reject stale part open"
+        );
+
+        app.start_async_file_open(dn110_hcad.clone());
+        app.set_status_info("Sentinel-Drawing-Edit");
+        app.workspaces.drawing.drawing_cfg.title = "Benutzer_Zeichnung_Edit_C19C5".to_string();
+        let expected_doc_drw = serde_json::to_string(&app.ctrl.doc).expect("serialize");
+        c19c5_drain_loader_and_workers_until_settled(
+            &ctx,
+            &mut app,
+            &mut t,
+            std::time::Duration::from_secs(60),
+        );
+        assert_eq!(
+            app.workspaces.drawing.drawing_cfg.title,
+            "Benutzer_Zeichnung_Edit_C19C5"
+        );
+        assert_eq!(
+            serde_json::to_string(&app.ctrl.doc).expect("serialize"),
+            expected_doc_drw
+        );
+        assert_eq!(app.status_toast, "Sentinel-Drawing-Edit");
+
+        // ------------------------------------------------------------------
+        // 5. Live-Sync Apply during in-flight load
+        // ------------------------------------------------------------------
+        app.start_async_file_open(dn110_hcad.clone());
+        let mut live_sync_doc = PartDocument::empty("MCP_LiveSync_Winner_C19C5");
+        live_sync_doc.material = hainbuch_core::MaterialKind::TitaniumTi6Al4V;
+        app.apply_live_sync_envelope(hainbuch_core::live_sync::LiveSyncEnvelope {
+            schema_version: hainbuch_core::live_sync::LIVE_SYNC_SCHEMA_VERSION,
+            seq: 42,
+            timestamp_ms: hainbuch_core::live_sync::now_unix_ms(),
+            source: hainbuch_core::live_sync::LiveSyncSource::Mcp,
+            source_pid: std::process::id(),
+            event: "mcp_c19c5_override".to_string(),
+            fit_camera: false,
+            doc: live_sync_doc,
+            assembly: None,
+        });
+        assert!(!app.file_loader.is_busy());
+        let snap_live_sync = serde_json::to_string(&app.ctrl.doc).expect("serialize");
+        c19c5_drain_loader_and_workers_until_settled(
+            &ctx,
+            &mut app,
+            &mut t,
+            std::time::Duration::from_secs(60),
+        );
+        assert_eq!(app.ctrl.doc.name, "MCP_LiveSync_Winner_C19C5");
+        assert_eq!(
+            serde_json::to_string(&app.ctrl.doc).expect("serialize"),
+            snap_live_sync
+        );
+
+        // ------------------------------------------------------------------
+        // 6. Direct unnotified `ctrl.doc` mutation (bypassing handlers!)
+        //    -> completion-time SHA-256 origin check rejects BOTH stale Ok AND stale Err
+        //    WITHOUT overwriting status_toast, status_toast_level, or project_open_notice!
+        // ------------------------------------------------------------------
+        let mut app_bypass =
+            HainbuchCadApp::new_headless_for_test(PartDocument::sample_hainbuch_flange());
+        app_bypass.start_async_file_open(dn110_hcad.clone());
+        app_bypass.set_status_with_level(
+            "Benutzer-Sentinel-Bypass-Ok".to_string(),
+            StatusToastLevel::Info,
+        );
+        app_bypass.project_open_notice = None;
+        app_bypass.ctrl.doc.name = "DirectUnnotifiedOkEdit".to_string();
+        let snap_bypass_ok = serde_json::to_string(&app_bypass.ctrl.doc).expect("serialize");
+        c19c5_drain_loader_and_workers_until_settled(
+            &ctx,
+            &mut app_bypass,
+            &mut t,
+            std::time::Duration::from_secs(60),
+        );
+        assert_eq!(app_bypass.ctrl.doc.name, "DirectUnnotifiedOkEdit");
+        assert_eq!(
+            serde_json::to_string(&app_bypass.ctrl.doc).expect("serialize"),
+            snap_bypass_ok
+        );
+        assert_eq!(app_bypass.status_toast, "Benutzer-Sentinel-Bypass-Ok");
+        assert_eq!(app_bypass.status_toast_level, StatusToastLevel::Info);
+        assert!(app_bypass.project_open_notice.is_none());
+
+        // Same bypass with a CORRUPT STEP file (stale late Err must NOT overwrite toast/notice!)
+        app_bypass.start_async_file_open(corrupt_step.clone());
+        app_bypass.set_status_with_level(
+            "Benutzer-Sentinel-Bypass-Err".to_string(),
+            StatusToastLevel::Success,
+        );
+        app_bypass.project_open_notice = None;
+        app_bypass.ctrl.doc.name = "DirectUnnotifiedErrEdit".to_string();
+        let snap_bypass_err = serde_json::to_string(&app_bypass.ctrl.doc).expect("serialize");
+        c19c5_drain_loader_and_workers_until_settled(
+            &ctx,
+            &mut app_bypass,
+            &mut t,
+            std::time::Duration::from_secs(60),
+        );
+        assert_eq!(app_bypass.ctrl.doc.name, "DirectUnnotifiedErrEdit");
+        assert_eq!(
+            serde_json::to_string(&app_bypass.ctrl.doc).expect("serialize"),
+            snap_bypass_err
+        );
+        assert_eq!(app_bypass.status_toast, "Benutzer-Sentinel-Bypass-Err");
+        assert_eq!(app_bypass.status_toast_level, StatusToastLevel::Success);
+        assert!(app_bypass.project_open_notice.is_none());
+
+        // ------------------------------------------------------------------
+        // 7. Superseding newer request (Load 1 -> Load 2): Load 2 wins cleanly!
+        // ------------------------------------------------------------------
+        let mut app_sup =
+            HainbuchCadApp::new_headless_for_test(HainbuchCadApp::default_startup_document());
+        app_sup.start_async_file_open(dn110_hcad.clone());
+        app_sup.start_async_file_open(load2_hcad.clone());
+        c19c5_drain_loader_and_workers_until_settled(
+            &ctx,
+            &mut app_sup,
+            &mut t,
+            std::time::Duration::from_secs(60),
+        );
+        assert_eq!(
+            app_sup.ctrl.doc.name, "Load2_Winner_C19C5",
+            "Load 2 must win cleanly and never be clobbered by Load 1"
+        );
+        assert_eq!(
+            app_sup.ctrl.current_file.as_deref(),
+            Some(load2_hcad.as_path())
+        );
+        assert_eq!(app_sup.status_toast_level, StatusToastLevel::Success);
+
+        // ------------------------------------------------------------------
+        // 8. Unsaved guard during mid-flight edit
+        // ------------------------------------------------------------------
+        let mut app_unsaved =
+            HainbuchCadApp::new_headless_for_test(PartDocument::sample_hainbuch_flange());
+        assert!(!app_unsaved.has_unsaved_changes());
+        app_unsaved.start_async_file_open(dn110_hcad.clone());
+        assert!(
+            app_unsaved.apply_parameter_action(ParameterAction::CommitExpr {
+                name: "Flansch_H".into(),
+                new_expr: "21".into(),
+            })
+        );
+        assert!(!app_unsaved.file_loader.is_busy());
+        assert!(app_unsaved.has_unsaved_changes());
+        app_unsaved.handle_ribbon_action(&ctx, RibbonAction::NewEmptyPart);
+        assert!(
+            matches!(
+                app_unsaved.pending_unsaved_action,
+                Some(PendingUnsavedAction::NewEmptyPart)
+            ),
+            "NewEmptyPart after mid-flight edit must trigger unsaved-changes modal"
+        );
+        let out_modal = c19c3_run_modal_frames(&ctx, &mut app_unsaved, 1280.0, 720.0, &mut t);
+        let modal_texts = c18_all_texts(&out_modal);
+        assert!(
+            modal_texts
+                .iter()
+                .any(|s| s.contains("Ungespeicherte Änderungen")),
+            "Unsaved changes modal must be visible: {modal_texts:?}"
+        );
+        c19c5_drain_loader_and_workers_until_settled(
+            &ctx,
+            &mut app_unsaved,
+            &mut t,
+            std::time::Duration::from_secs(60),
+        );
+        assert_eq!(param_expr(&app_unsaved, "Flansch_H").as_deref(), Some("21"));
+        assert!(app_unsaved.ctrl.dirty);
+        assert!(matches!(
+            app_unsaved.pending_unsaved_action,
+            Some(PendingUnsavedAction::NewEmptyPart)
+        ));
+
+        // ------------------------------------------------------------------
+        // 9. Positive controls: .hcad, .hcproj, .hcasm, .hcdrw, .step/.stl append,
+        //    explicit user cancel, corrupt STEP/STL fail-closed, idle 0 OCCT & 0 repaints!
+        // ------------------------------------------------------------------
+        let mut app_pos =
+            HainbuchCadApp::new_headless_for_test(HainbuchCadApp::default_startup_document());
+
+        // 9a. Normal async .hcad open
+        app_pos.start_async_file_open(dn110_hcad);
+        c19c5_drain_loader_and_workers_until_settled(
+            &ctx,
+            &mut app_pos,
+            &mut t,
+            std::time::Duration::from_secs(60),
+        );
+        assert_eq!(app_pos.status_toast_level, StatusToastLevel::Success);
+        assert!(app_pos.ctrl.solid.is_some());
+
+        // 9b. Normal async .hcproj open
+        app_pos.start_async_file_open(sample_hcproj.clone());
+        c19c5_drain_loader_and_workers_until_settled(
+            &ctx,
+            &mut app_pos,
+            &mut t,
+            std::time::Duration::from_secs(60),
+        );
+        assert_eq!(app_pos.status_toast_level, StatusToastLevel::Success);
+        assert_eq!(
+            app_pos.ctrl.current_project_file.as_deref(),
+            Some(sample_hcproj.as_path())
+        );
+
+        // 9c. Normal async .hcasm open
+        app_pos.start_async_file_open(toplus_hcasm);
+        c19c5_drain_loader_and_workers_until_settled(
+            &ctx,
+            &mut app_pos,
+            &mut t,
+            std::time::Duration::from_secs(60),
+        );
+        assert_eq!(app_pos.center_mode, CenterMode::Assembly);
+        assert_eq!(app_pos.status_toast_level, StatusToastLevel::Success);
+
+        // 9d. Normal async .hcdrw open
+        app_pos.start_async_file_open(sample_hcdrw);
+        c19c5_drain_loader_and_workers_until_settled(
+            &ctx,
+            &mut app_pos,
+            &mut t,
+            std::time::Duration::from_secs(60),
+        );
+        assert_eq!(app_pos.center_mode, CenterMode::Drawing);
+        assert_eq!(
+            app_pos.workspaces.drawing.drawing_cfg.title,
+            "C19C5_Positive_Drawing"
+        );
+        assert_eq!(app_pos.status_toast_level, StatusToastLevel::Success);
+
+        // 9e. Normal async CAD append (.step & .stl)
+        app_pos.execute_load_sample_flange_now();
+        let before_step_feats = app_pos.ctrl.doc.features.len();
+        app_pos.start_async_cad_import(valid_append_step);
+        c19c5_drain_loader_and_workers_until_settled(
+            &ctx,
+            &mut app_pos,
+            &mut t,
+            std::time::Duration::from_secs(60),
+        );
+        assert_eq!(app_pos.status_toast_level, StatusToastLevel::Success);
+        assert_eq!(app_pos.ctrl.doc.features.len(), before_step_feats + 1);
+
+        let before_stl_feats = app_pos.ctrl.doc.features.len();
+        app_pos.start_async_cad_import(valid_append_stl);
+        c19c5_drain_loader_and_workers_until_settled(
+            &ctx,
+            &mut app_pos,
+            &mut t,
+            std::time::Duration::from_secs(60),
+        );
+        assert_eq!(app_pos.status_toast_level, StatusToastLevel::Success);
+        assert_eq!(app_pos.ctrl.doc.features.len(), before_stl_feats + 1);
+
+        // 9f. Explicit user "Abbrechen" preserves doc and yields Warning toast
+        let snap_before_cancel = serde_json::to_string(&app_pos.ctrl.doc).expect("serialize");
+        app_pos.start_async_file_open(sample_hcproj);
+        app_pos.file_loader.cancel_active();
+        c19c5_drain_loader_and_workers_until_settled(
+            &ctx,
+            &mut app_pos,
+            &mut t,
+            std::time::Duration::from_secs(60),
+        );
+        assert_eq!(
+            serde_json::to_string(&app_pos.ctrl.doc).expect("serialize"),
+            snap_before_cancel
+        );
+        assert_eq!(app_pos.status_toast_level, StatusToastLevel::Warning);
+        assert!(app_pos.status_toast.contains("abgebrochen"));
+        assert!(app_pos.project_open_notice.is_none());
+
+        // 9g. Corrupt STEP & STL fail-closed when no mid-flight mutation happened
+        for corrupt in [&corrupt_step, &corrupt_stl] {
+            app_pos.project_open_notice = None;
+            app_pos.start_async_cad_import(corrupt.to_path_buf());
+            c19c5_drain_loader_and_workers_until_settled(
+                &ctx,
+                &mut app_pos,
+                &mut t,
+                std::time::Duration::from_secs(60),
+            );
+            assert_eq!(
+                serde_json::to_string(&app_pos.ctrl.doc).expect("serialize"),
+                snap_before_cancel
+            );
+            assert_eq!(app_pos.status_toast_level, StatusToastLevel::Error);
+            assert_eq!(
+                app_pos.project_open_notice.as_ref().map(|n| n.kind),
+                Some(ProjectOpenNoticeKind::IntegrityOrOpenError)
+            );
+        }
+
+        // 9h. Idle frames: ZERO OCCT locks & ZERO extra repaints!
+        for _ in 0..4 {
+            t += 1.0;
+            let _ = ctx.run(c19c3_raw_input(1280.0, 720.0, t), |ctx| {
+                app_pos.update_egui_frame(ctx);
+            });
+        }
+        let occt_before = hainbuch_kernel::occt_thread_mutex_profile().acquisitions;
+        t += 1.0;
+        let _ = ctx.run(c19c3_raw_input(1280.0, 720.0, t), |ctx| {
+            app_pos.update_egui_frame(ctx);
+        });
+        let idle_occt = hainbuch_kernel::occt_thread_mutex_profile().acquisitions - occt_before;
+        assert_eq!(
+            idle_occt, 0,
+            "Idle frame after async loader matrix MUST acquire 0 OCCT mutex locks"
+        );
+        assert!(
+            !ctx.has_requested_repaint(),
+            "Idle frame after async loader matrix MUST NOT request repaint"
+        );
+
+        eprintln!(
+            "[c19c5-matrix] undo_redo=OK | sketch_pending=OK | save_hcproj_cleanup=OK | asm_drw=OK | live_sync=OK | bypass_sha256_ok_err=OK | supersede_load2=OK | unsaved_guard=OK | positives_hcad_hcproj_hcasm_hcdrw_step_stl_cancel_corrupt=OK | idle_occt=0 | idle_repaint=false"
         );
         let _ = std::fs::remove_dir_all(&tmp);
     }
