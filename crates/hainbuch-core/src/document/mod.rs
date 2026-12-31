@@ -19,7 +19,7 @@ use hainbuch_kernel::{
 };
 use hainbuch_sketch::{Sketch2D, Sketch3D};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -1580,6 +1580,11 @@ pub fn assess_neutral_export_loss(
                         ..
                     }
                 )
+                || (matches!(f.kind, FeatureKind::CircularHolePattern { .. })
+                    && doc
+                        .pattern_threads
+                        .get(&f.id)
+                        .is_some_and(|spec| !spec.designation.trim().is_empty()))
         })
         .count();
     let dropped_pmi_count = doc.pmi_gdt.len() + doc.pmi_datums.len() + doc.pmi_dimensions.len();
@@ -1960,6 +1965,18 @@ pub fn export_part_cad_checked(
     }
 }
 
+/// Authoritative ISO/DIN thread specification attached to a [`FeatureKind::CircularHolePattern`]
+/// via [`PartDocument::pattern_threads`] (stored out-of-band on `PartDocument` so existing
+/// `FeatureKind::CircularHolePattern` struct literals and legacy `.hcad` files remain 100% compatible).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PatternThreadSpec {
+    pub designation: String,
+    #[serde(default)]
+    pub modeled_3d: bool,
+    #[serde(default)]
+    pub left_hand: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PartDocument {
     #[serde(default = "legacy_schema_version")]
@@ -2015,6 +2032,10 @@ pub struct PartDocument {
     /// History-backed OCCT `BRepTools_History` Topological Naming edge references keyed by feature ID.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub tnp_edge_refs: HashMap<FeatureId, Vec<crate::tnp::TnpEdgeKey>>,
+    /// Authoritative per-pattern ISO/DIN thread metadata keyed by `CircularHolePattern` feature ID.
+    /// Legacy `.hcad`/`.hcproj` files without `pattern_threads` deserialize cleanly as an empty `BTreeMap`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pattern_threads: BTreeMap<FeatureId, PatternThreadSpec>,
     /// Persistent 3D MBD / PMI datum tags saved natively in `.hcad` documents.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pmi_datums: Vec<crate::drawing::DatumTag>,
@@ -2087,6 +2108,7 @@ impl PartDocument {
             saved_views: Vec::new(),
             tnp_face_refs: HashMap::new(),
             tnp_edge_refs: HashMap::new(),
+            pattern_threads: BTreeMap::new(),
             pmi_datums: Vec::new(),
             pmi_datum_scopes: Vec::new(),
             pmi_gdt: Vec::new(),
@@ -2099,6 +2121,143 @@ impl PartDocument {
             step_import_provenance: Vec::new(),
             next_id: 1,
         }
+    }
+
+    /// Computes the deterministic canonical SHA-256 content hash of this `PartDocument`
+    /// (including `features`, `parameters`, `parameter_bindings`, `pattern_threads`, `tnp_*`,
+    /// `pmi_*`, and `material`).
+    pub fn content_hash(&self) -> crate::evidence::ContentHash {
+        crate::evidence::ContentHash::from_json(self)
+    }
+
+    /// Attaches an authoritative ISO/DIN thread specification to an existing
+    /// [`FeatureKind::CircularHolePattern`] feature.
+    ///
+    /// Fails closed if `feature_id` does not reference a `CircularHolePattern` or if `designation`
+    /// is not a recognized ISO/DIN thread in [`crate::threads::lookup_thread_spec`].
+    pub fn set_circular_hole_pattern_thread(
+        &mut self,
+        feature_id: FeatureId,
+        designation: impl Into<String>,
+        modeled_3d: bool,
+        left_hand: bool,
+    ) -> Result<(), String> {
+        let raw = designation.into();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("Gewindebezeichnung darf nicht leer sein".into());
+        }
+        let Some(node) = self.features.iter().find(|f| f.id == feature_id) else {
+            return Err(format!("Feature #{feature_id} nicht gefunden"));
+        };
+        if !matches!(node.kind, FeatureKind::CircularHolePattern { .. }) {
+            return Err(format!(
+                "Feature '{}' (#{feature_id}) ist kein kreisfoermiges Bohrungsmuster (CircularHolePattern)",
+                node.name
+            ));
+        }
+        let Some(spec) = crate::threads::lookup_thread_spec(trimmed) else {
+            return Err(format!(
+                "Unbekannte ISO/DIN-Gewindebezeichnung '{trimmed}' (nicht in ISO_THREAD_SPECS)"
+            ));
+        };
+        let eff_left_hand = left_hand || trimmed.to_ascii_uppercase().contains("LH");
+        self.pattern_threads.insert(
+            feature_id,
+            PatternThreadSpec {
+                designation: spec.designation.to_string(),
+                modeled_3d,
+                left_hand: eff_left_hand,
+            },
+        );
+        Ok(())
+    }
+
+    /// Removes any authoritative thread specification attached to `feature_id`.
+    /// Returns `true` if a thread specification was removed.
+    pub fn clear_circular_hole_pattern_thread(&mut self, feature_id: FeatureId) -> bool {
+        self.pattern_threads.remove(&feature_id).is_some()
+    }
+
+    /// Returns the authoritative [`PatternThreadSpec`] attached to `feature_id`, if any.
+    pub fn circular_hole_pattern_thread(
+        &self,
+        feature_id: FeatureId,
+    ) -> Option<&PatternThreadSpec> {
+        self.pattern_threads.get(&feature_id)
+    }
+
+    /// Builds the realistic Hainbuch DN110 clamping flange (`110×46 mm`, `42CrMo4`, `6×` bolt circle
+    /// on `TK Ø88`) with **genuine authoritative ISO/DIN threads** on `Lochkreis1` (setting
+    /// `hole_dia_mm` to the exact ISO tap-drill diameter from [`crate::threads::lookup_thread_spec`],
+    /// e.g. `10.5 mm` for `M12x1.5`).
+    ///
+    /// Leaves [`Self::sample_hainbuch_flange`] untouched for backwards compatibility with smooth-bore
+    /// fixtures and tests. Fails closed on unknown thread designations.
+    pub fn sample_hainbuch_flange_threaded(
+        designation: &str,
+        modeled_3d: bool,
+    ) -> Result<Self, String> {
+        let trimmed = designation.trim();
+        let Some(spec) = crate::threads::lookup_thread_spec(trimmed) else {
+            return Err(format!(
+                "Unbekannte ISO/DIN-Gewindebezeichnung '{trimmed}' (nicht in ISO_THREAD_SPECS)"
+            ));
+        };
+        let left_hand = trimmed.to_ascii_uppercase().contains("LH");
+        let full_desig = if left_hand {
+            format!("{} LH", spec.designation)
+        } else {
+            spec.designation.to_string()
+        };
+
+        let mut doc = Self::sample_hainbuch_flange();
+        doc.name = format!("Hainbuch_Spannflansch_DN110_{}", spec.designation);
+        doc.set_parameter(
+            "Lochkreis_D",
+            "Flansch_D * 0.8",
+            "mm",
+            format!("Lochkreisdurchmesser 6x {full_desig}"),
+        );
+
+        let lochkreis_id = doc
+            .features
+            .iter_mut()
+            .find_map(|f| {
+                if let FeatureKind::CircularHolePattern { hole_dia_mm, .. } = &mut f.kind {
+                    *hole_dia_mm = spec.core_drill_mm;
+                    f.name = format!("Lochkreis1 (6× {full_desig}, TK Ø88)");
+                    Some(f.id)
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| "Lochkreis1 nicht im DN110-Basisflansch gefunden".to_string())?;
+
+        // When cutting real 3D helical threads, place the global R1.0 mm edge fillet BEFORE the
+        // threaded bolt-circle cut (matching CNC turning + filleting before tapping) so the
+        // all-edge fillet never attempts to fillet tiny helical flank edges.
+        if modeled_3d {
+            if let (Some(lk_idx), Some(fil_idx)) = (
+                doc.features.iter().position(|f| f.id == lochkreis_id),
+                doc.features
+                    .iter()
+                    .position(|f| matches!(f.kind, FeatureKind::Fillet { .. })),
+            ) {
+                if lk_idx < fil_idx {
+                    let fil = doc.features.remove(fil_idx);
+                    doc.features.insert(lk_idx, fil);
+                }
+            }
+        }
+
+        doc.set_circular_hole_pattern_thread(
+            lochkreis_id,
+            spec.designation,
+            modeled_3d,
+            left_hand,
+        )?;
+        Ok(doc)
     }
 
     /// Explicitly assigns a material as an authoritative user decision (replacing any prior
@@ -4370,6 +4529,7 @@ impl PartDocument {
             self.rollback_count = Some(next_rc);
         }
         self.parameter_bindings.retain(|b| b.feature_id != id);
+        self.pattern_threads.remove(&id);
         self.tnp_face_refs.remove(&id);
         for keys in self.tnp_face_refs.values_mut() {
             keys.retain(|k| k.feature_id != id);

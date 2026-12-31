@@ -2300,15 +2300,78 @@ impl AgentSession {
             None
         };
 
+        let thread_designation = match args.get("thread_designation") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            }
+            Some(_) => {
+                return ToolResult::err(
+                    "'thread_designation' must be a string",
+                    json!({ "field": "thread_designation" }),
+                );
+            }
+        };
+        let modeled_thread_3d = match args.get("modeled_thread_3d") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
+                return ToolResult::err(
+                    "'modeled_thread_3d' must be a boolean",
+                    json!({ "field": "modeled_thread_3d" }),
+                );
+            }
+        };
+        if modeled_thread_3d && thread_designation.is_none() {
+            return ToolResult::err(
+                "'modeled_thread_3d' requires 'thread_designation'",
+                json!({ "field": "modeled_thread_3d" }),
+            );
+        }
+
         let mut next_doc = match template.to_ascii_lowercase().as_str() {
             "sample_flange" | "flange" | "hainbuch_flange" => {
-                let mut d = PartDocument::sample_hainbuch_flange();
+                let mut d = if let Some(ref desig) = thread_designation {
+                    match PartDocument::sample_hainbuch_flange_threaded(desig, modeled_thread_3d) {
+                        Ok(doc) => doc,
+                        Err(e) => {
+                            return ToolResult::err(
+                                e,
+                                json!({
+                                    "template": template,
+                                    "thread_designation": desig,
+                                    "modeled_thread_3d": modeled_thread_3d,
+                                }),
+                            );
+                        }
+                    }
+                } else {
+                    PartDocument::sample_hainbuch_flange()
+                };
                 if args.get("name").is_some() {
                     d.name = name.to_string();
                 }
                 d
             }
-            _ => PartDocument::empty(name),
+            _ => {
+                if let Some(ref desig) = thread_designation {
+                    return ToolResult::err(
+                        format!(
+                            "'thread_designation' ('{desig}') requires template 'flange' or 'sample_flange'"
+                        ),
+                        json!({
+                            "template": template,
+                            "thread_designation": desig,
+                        }),
+                    );
+                }
+                PartDocument::empty(name)
+            }
         };
         if let Some(m) = parsed_material {
             next_doc.assign_material_explicit(m);
@@ -3851,6 +3914,78 @@ impl AgentSession {
             };
         }
 
+        let pattern_thread_spec: Option<(String, bool, bool)> = if ftype == "circular_hole_pattern"
+        {
+            let desig_opt = match args.get("thread_designation") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let t = s.trim();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(t.to_string())
+                    }
+                }
+                Some(_) => {
+                    return ToolResult::err(
+                        "circular_hole_pattern field 'thread_designation' must be a string",
+                        json!({ "type": ftype, "field": "thread_designation" }),
+                    );
+                }
+            };
+            let modeled_3d = match args.get("modeled_thread_3d") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return ToolResult::err(
+                        "circular_hole_pattern field 'modeled_thread_3d' must be a boolean",
+                        json!({ "type": ftype, "field": "modeled_thread_3d" }),
+                    );
+                }
+            };
+            let left_hand = match args.get("left_hand") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return ToolResult::err(
+                        "circular_hole_pattern field 'left_hand' must be a boolean",
+                        json!({ "type": ftype, "field": "left_hand" }),
+                    );
+                }
+            };
+            match desig_opt {
+                Some(desig) => match lookup_thread_spec(&desig) {
+                    Some(spec) => {
+                        let eff_lh = left_hand || desig.to_ascii_uppercase().contains("LH");
+                        Some((spec.designation.to_string(), modeled_3d, eff_lh))
+                    }
+                    None => {
+                        return ToolResult::err(
+                            format!(
+                                "Unbekannte ISO/DIN-Gewindebezeichnung '{desig}' (nicht in ISO_THREAD_SPECS)"
+                            ),
+                            json!({
+                                "type": ftype,
+                                "field": "thread_designation",
+                                "value": desig,
+                            }),
+                        );
+                    }
+                },
+                None => {
+                    if modeled_3d || left_hand {
+                        return ToolResult::err(
+                            "circular_hole_pattern fields 'modeled_thread_3d'/'left_hand' require 'thread_designation'",
+                            json!({ "type": ftype }),
+                        );
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         let kind = match self.build_feature_kind_from_json(ftype, args) {
             Ok(k) => k,
             Err(msg) => return ToolResult::err(msg, json!({ "type": ftype })),
@@ -3867,7 +4002,16 @@ impl AgentSession {
 
         match self.run_transactional(dry_run, auto_rollback, |doc| {
             let fid = doc.push_feature(name, kind);
-            Ok((Some(fid), json!({ "type": ftype })))
+            let mut extra = json!({ "type": ftype });
+            if let Some((ref desig, modeled_3d, left_hand)) = pattern_thread_spec {
+                doc.set_circular_hole_pattern_thread(fid, desig.clone(), modeled_3d, left_hand)?;
+                if let Some(obj) = extra.as_object_mut() {
+                    obj.insert("thread_designation".into(), json!(desig));
+                    obj.insert("modeled_thread_3d".into(), json!(modeled_3d));
+                    obj.insert("left_hand".into(), json!(left_hand));
+                }
+            }
+            Ok((Some(fid), extra))
         }) {
             Ok((_fid, mut payload)) => {
                 if let Some(cad_path) = imported_cad_path {
@@ -4140,32 +4284,57 @@ impl AgentSession {
                         .unwrap_or(false),
                 })
             }
-            "circular_hole_pattern" => Ok(FeatureKind::CircularHolePattern {
-                plane: get_plane_ref("plane"),
-                bolt_circle_dia_mm: args
-                    .get("bolt_circle_dia_mm")
-                    .and_then(|v| v.as_f64())
-                    .ok_or("circular_hole_pattern requires 'bolt_circle_dia_mm'")?,
-                hole_dia_mm: args
+            "circular_hole_pattern" => {
+                let thread_designation = args
+                    .get("thread_designation")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let iso_spec = match thread_designation {
+                    Some(desig) => match lookup_thread_spec(desig) {
+                        Some(spec) => Some(spec),
+                        None => {
+                            return Err(format!(
+                                "Unbekannte ISO/DIN-Gewindebezeichnung '{desig}' (nicht in ISO_THREAD_SPECS)"
+                            ));
+                        }
+                    },
+                    None => None,
+                };
+                let hole_dia_mm = match args
                     .get("hole_dia_mm")
                     .or_else(|| args.get("diameter_mm"))
                     .and_then(|v| v.as_f64())
-                    .ok_or("circular_hole_pattern requires 'hole_dia_mm'")?,
-                count: parse_strict_u32(
-                    args.get("count")
-                        .ok_or("circular_hole_pattern requires 'count'")?,
-                    "count",
-                )?,
-                start_angle_deg: args
-                    .get("start_angle_deg")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0),
-                depth_mm: args.get("depth_mm").and_then(|v| v.as_f64()).unwrap_or(20.0),
-                through_all: args
-                    .get("through_all")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true),
-            }),
+                {
+                    Some(d) => d,
+                    None => match iso_spec {
+                        Some(spec) => spec.core_drill_mm,
+                        None => return Err("circular_hole_pattern requires 'hole_dia_mm'".into()),
+                    },
+                };
+                Ok(FeatureKind::CircularHolePattern {
+                    plane: get_plane_ref("plane"),
+                    bolt_circle_dia_mm: args
+                        .get("bolt_circle_dia_mm")
+                        .and_then(|v| v.as_f64())
+                        .ok_or("circular_hole_pattern requires 'bolt_circle_dia_mm'")?,
+                    hole_dia_mm,
+                    count: parse_strict_u32(
+                        args.get("count")
+                            .ok_or("circular_hole_pattern requires 'count'")?,
+                        "count",
+                    )?,
+                    start_angle_deg: args
+                        .get("start_angle_deg")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0),
+                    depth_mm: args.get("depth_mm").and_then(|v| v.as_f64()).unwrap_or(20.0),
+                    through_all: args
+                        .get("through_all")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true),
+                })
+            }
             "fillet" => {
                 let edge_ids = parse_opt_strict_u32_array(args, "edge_ids", 4096)?;
                 let edge_signatures = collect_edge_sigs(&edge_ids);

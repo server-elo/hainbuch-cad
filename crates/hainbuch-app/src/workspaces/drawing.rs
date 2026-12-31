@@ -884,7 +884,7 @@ pub fn ui_drawing(
         cfg_mutated |= ui
             .checkbox(
                 &mut state.drawing_cfg.show_hole_table,
-                "Bohrungstabelle anzeigen",
+                "Bohrungstabelle (DIN)",
             )
             .changed();
         cfg_mutated |= ui
@@ -2679,6 +2679,8 @@ pub fn ui_drawing(
                                             hainbuch_core::drawing::compute_drawing_layout_bounds(
                                                 drw,
                                             );
+                                        let (left_stack_top_y, right_stack_top_y) =
+                                            sheet_stack_bounds(&layout_bounds);
                                         let px_per_mm = ((rect.width() / sw as f32)
                                             .min(rect.height() / sh as f32))
                                         .max(0.5);
@@ -2825,6 +2827,119 @@ pub fn ui_drawing(
                                                 );
                                             }
 
+                                            // DIN ISO 6410-1 thin 270-deg (3/4) thread arcs + crisp grouped/individual thread callouts
+                                            let callout_painter = painter.with_clip_rect(inner);
+                                            let thread_arc_stroke = Stroke::new(
+                                                0.85_f32,
+                                                Color32::from_rgb(17, 24, 39),
+                                            );
+                                            let thread_leader_stroke =
+                                                Stroke::new(0.9_f32, CAD_BLUE);
+                                            let thread_font = sheet_font(2.5, 7.0, 8.8);
+                                            for ts in projected_sheet_threads_for_view(
+                                                v,
+                                                &drw.detected_threads,
+                                                &drw.config.broken_views,
+                                                &layout_bounds,
+                                                left_stack_top_y,
+                                                right_stack_top_y,
+                                            ) {
+                                                // 270-degree thin arc clockwise in sheet Y-down (leaves top-right quadrant open per DIN ISO 6410-1)
+                                                const ARC_STEPS: usize = 24;
+                                                let mut prev_p: Option<Pos2> = None;
+                                                for step in 0..=ARC_STEPS {
+                                                    let ang = (step as f64 / ARC_STEPS as f64)
+                                                        * (1.5 * std::f64::consts::PI);
+                                                    let px = ts.cx_mm + ts.r_arc_mm * ang.cos();
+                                                    let py = ts.cy_mm + ts.r_arc_mm * ang.sin();
+                                                    let cur = mm_to_px(px, py);
+                                                    if let Some(p0) = prev_p {
+                                                        callout_painter
+                                                            .line_segment([p0, cur], thread_arc_stroke);
+                                                    }
+                                                    prev_p = Some(cur);
+                                                }
+                                                if let Some(ref callout) = ts.callout {
+                                                    let p_anchor =
+                                                        mm_to_px(ts.anchor_x_mm, ts.anchor_y_mm);
+                                                    let p_elbow =
+                                                        mm_to_px(ts.leader_x_mm, ts.leader_y_mm);
+                                                    let p_end = mm_to_px(
+                                                        ts.leader_bar_end_x_mm,
+                                                        ts.leader_y_mm,
+                                                    );
+                                                    callout_painter.line_segment(
+                                                        [p_anchor, p_elbow],
+                                                        thread_leader_stroke,
+                                                    );
+                                                    callout_painter.line_segment(
+                                                        [p_elbow, p_end],
+                                                        thread_leader_stroke,
+                                                    );
+                                                    let max_lbl_w =
+                                                        (inner.right() - p_elbow.x - 4.0).max(24.0);
+                                                    let fit_lbl = fit_sheet_text_px(
+                                                        &callout_painter,
+                                                        callout,
+                                                        &thread_font,
+                                                        CAD_BLUE,
+                                                        max_lbl_w,
+                                                    );
+                                                    callout_painter.text(
+                                                        Pos2::new(p_elbow.x + 2.0, p_elbow.y - 1.5),
+                                                        egui::Align2::LEFT_BOTTOM,
+                                                        fit_lbl,
+                                                        thread_font.clone(),
+                                                        CAD_BLUE,
+                                                    );
+                                                }
+                                            }
+
+                                            // Crisp grouped callout for smooth unthreaded bolt circles (`6× Ø10.5 (TK Ø88)`)
+                                            let smooth_col = Color32::from_rgb(51, 65, 85);
+                                            let smooth_stroke = Stroke::new(0.85_f32, smooth_col);
+                                            for bc in projected_sheet_smooth_bolt_circles_for_view(
+                                                v,
+                                                &drw.hole_table,
+                                                &drw.config.broken_views,
+                                                &layout_bounds,
+                                                left_stack_top_y,
+                                                right_stack_top_y,
+                                            ) {
+                                                let p_anchor =
+                                                    mm_to_px(bc.anchor_x_mm, bc.anchor_y_mm);
+                                                let p_elbow =
+                                                    mm_to_px(bc.leader_x_mm, bc.leader_y_mm);
+                                                let p_end = mm_to_px(
+                                                    bc.leader_bar_end_x_mm,
+                                                    bc.leader_y_mm,
+                                                );
+                                                callout_painter.line_segment(
+                                                    [p_anchor, p_elbow],
+                                                    smooth_stroke,
+                                                );
+                                                callout_painter.line_segment(
+                                                    [p_elbow, p_end],
+                                                    smooth_stroke,
+                                                );
+                                                let max_lbl_w =
+                                                    (inner.right() - p_elbow.x - 4.0).max(24.0);
+                                                let fit_lbl = fit_sheet_text_px(
+                                                    &callout_painter,
+                                                    &bc.callout,
+                                                    &thread_font,
+                                                    smooth_col,
+                                                    max_lbl_w,
+                                                );
+                                                callout_painter.text(
+                                                    Pos2::new(p_elbow.x + 2.0, p_elbow.y - 1.5),
+                                                    egui::Align2::LEFT_BOTTOM,
+                                                    fit_lbl,
+                                                    thread_font.clone(),
+                                                    smooth_col,
+                                                );
+                                            }
+
                                             if v.name == "front" && drw.config.include_section_view
                                             {
                                                 let top_p = map_pt(
@@ -2959,17 +3074,9 @@ pub fn ui_drawing(
                                                     (v.hlr.max_y - v.hlr.min_y).max(0.0) * v.scale;
                                                 let safe_bottom_mm =
                                                     if v.center_mm[0] < layout_bounds.title_block.x_min {
-                                                        layout_bounds
-                                                            .gdt_table
-                                                            .map(|g| g.y_min - 3.0)
-                                                            .unwrap_or(layout_bounds.border.y_max - 3.5)
+                                                        left_stack_top_y - 3.0
                                                     } else {
-                                                        layout_bounds
-                                                            .bom_table
-                                                            .map(|b| b.y_min - 3.0)
-                                                            .unwrap_or(
-                                                                layout_bounds.title_block.y_min - 3.0,
-                                                            )
+                                                        right_stack_top_y - 3.0
                                                     };
                                                 let ref_txt = if ad.is_reference {
                                                     format!(
@@ -3485,6 +3592,143 @@ pub fn ui_drawing(
                                                     fit_row,
                                                     bom_cell_font.clone(),
                                                     row_col,
+                                                );
+                                            }
+                                        }
+
+                                        // Render DIN Hole Coordinate Table (`BOHRUNGSTABELLE`) strictly inside
+                                        // `layout_bounds.hole_table` (visible by default when holes exist, ZERO overlap!)
+                                        if let Some(ht_sr) = layout_bounds.hole_table {
+                                            if !drw.hole_table.is_empty() {
+                                                let ht_rect = sheet_rect_to_px(ht_sr);
+                                                let ht_painter = painter.with_clip_rect(ht_rect);
+                                                let ht_border = Stroke::new(
+                                                    1.0_f32,
+                                                    Color32::from_rgb(17, 24, 39),
+                                                );
+                                                let ht_div = Stroke::new(
+                                                    0.55_f32,
+                                                    Color32::from_rgb(156, 163, 175),
+                                                );
+                                                ht_painter.rect_filled(
+                                                    ht_rect,
+                                                    0.0_f32,
+                                                    Color32::WHITE,
+                                                );
+                                                let total_rows = drw.hole_table.len() + 2;
+                                                let row_h_px = (ht_rect.height()
+                                                    / (total_rows as f32).max(2.0))
+                                                .max(7.5);
+                                                let title_rect = Rect::from_min_max(
+                                                    ht_rect.min,
+                                                    Pos2::new(
+                                                        ht_rect.right(),
+                                                        (ht_rect.top() + row_h_px)
+                                                            .min(ht_rect.bottom()),
+                                                    ),
+                                                );
+                                                ht_painter.rect_filled(
+                                                    title_rect,
+                                                    0.0_f32,
+                                                    Color32::from_rgb(229, 231, 235),
+                                                );
+                                                let ht_title_font = sheet_font(2.3, 6.6, 8.2);
+                                                let ht_hdr_font = sheet_font(2.1, 6.2, 7.6);
+                                                let ht_cell_font = sheet_font(2.0, 6.0, 7.4);
+                                                let ht_max_w = (ht_rect.width() - 6.0).max(16.0);
+                                                let ht_title = fit_sheet_text_px(
+                                                    &ht_painter,
+                                                    "BOHRUNGSTABELLE",
+                                                    &ht_title_font,
+                                                    Color32::from_rgb(17, 24, 39),
+                                                    ht_max_w,
+                                                );
+                                                ht_painter.text(
+                                                    Pos2::new(
+                                                        ht_rect.left() + 3.0,
+                                                        title_rect.center().y,
+                                                    ),
+                                                    egui::Align2::LEFT_CENTER,
+                                                    ht_title,
+                                                    ht_title_font,
+                                                    Color32::from_rgb(17, 24, 39),
+                                                );
+                                                let hdr_top = title_rect.bottom();
+                                                let hdr_bot =
+                                                    (hdr_top + row_h_px).min(ht_rect.bottom());
+                                                let hdr_rect = Rect::from_min_max(
+                                                    Pos2::new(ht_rect.left(), hdr_top),
+                                                    Pos2::new(ht_rect.right(), hdr_bot),
+                                                );
+                                                ht_painter.rect_filled(
+                                                    hdr_rect,
+                                                    0.0_f32,
+                                                    Color32::from_rgb(243, 244, 246),
+                                                );
+                                                ht_painter.line_segment(
+                                                    [
+                                                        Pos2::new(ht_rect.left(), hdr_top),
+                                                        Pos2::new(ht_rect.right(), hdr_top),
+                                                    ],
+                                                    ht_border,
+                                                );
+                                                let ht_hdr = fit_sheet_text_px(
+                                                    &ht_painter,
+                                                    "Pos | X | Y | Ø / Gewinde | Tiefe",
+                                                    &ht_hdr_font,
+                                                    Color32::from_rgb(17, 24, 39),
+                                                    ht_max_w,
+                                                );
+                                                ht_painter.text(
+                                                    Pos2::new(
+                                                        ht_rect.left() + 3.0,
+                                                        hdr_rect.center().y,
+                                                    ),
+                                                    egui::Align2::LEFT_CENTER,
+                                                    ht_hdr,
+                                                    ht_hdr_font,
+                                                    Color32::from_rgb(17, 24, 39),
+                                                );
+                                                for (hi, h) in drw.hole_table.iter().enumerate() {
+                                                    let ry0 = hdr_bot + (hi as f32) * row_h_px;
+                                                    if ry0 + row_h_px > ht_rect.bottom() + 1.2 {
+                                                        break;
+                                                    }
+                                                    ht_painter.line_segment(
+                                                        [
+                                                            Pos2::new(ht_rect.left(), ry0),
+                                                            Pos2::new(ht_rect.right(), ry0),
+                                                        ],
+                                                        ht_div,
+                                                    );
+                                                    let dia_col = format_sheet_hole_dia_col(h);
+                                                    let raw_row = format!(
+                                                        "{} | {:.1} | {:.1} | {} | {:.1}",
+                                                        h.tag, h.x_mm, h.y_mm, dia_col, h.depth_mm
+                                                    );
+                                                    let fit_row = fit_sheet_text_px(
+                                                        &ht_painter,
+                                                        &raw_row,
+                                                        &ht_cell_font,
+                                                        CAD_NAVY,
+                                                        ht_max_w,
+                                                    );
+                                                    ht_painter.text(
+                                                        Pos2::new(
+                                                            ht_rect.left() + 3.0,
+                                                            ry0 + row_h_px * 0.5,
+                                                        ),
+                                                        egui::Align2::LEFT_CENTER,
+                                                        fit_row,
+                                                        ht_cell_font.clone(),
+                                                        CAD_NAVY,
+                                                    );
+                                                }
+                                                ht_painter.rect_stroke(
+                                                    ht_rect,
+                                                    0.0_f32,
+                                                    ht_border,
+                                                    egui::StrokeKind::Inside,
                                                 );
                                             }
                                         }
@@ -4177,6 +4421,475 @@ pub fn snap_sheet_to_hlr_or_centerline(
     best_pt
 }
 
+fn sheet_stack_bounds(bounds: &hainbuch_core::drawing::DrawingLayoutBounds) -> (f64, f64) {
+    let mut left_top = bounds.border.y_max - 2.0;
+    if let Some(g) = bounds.gdt_table {
+        left_top = left_top.min(g.y_min);
+    }
+    if let Some(p) = bounds.pmi_dim_table {
+        left_top = left_top.min(p.y_min);
+    }
+    let mut right_top = bounds.title_block.y_min;
+    if let Some(b) = bounds.bom_table {
+        right_top = right_top.min(b.y_min);
+    }
+    if let Some(h) = bounds.hole_table {
+        right_top = right_top.min(h.y_min);
+    }
+    if let Some(k) = bounds.knurl_table {
+        right_top = right_top.min(k.y_min);
+    }
+    (left_top, right_top)
+}
+
+fn format_sheet_thread_callout_label(designation: &str, left_hand: bool) -> String {
+    let trimmed = designation.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut formatted = String::with_capacity(trimmed.len() + 4);
+    for (i, &ch) in chars.iter().enumerate() {
+        let prev_digit = i > 0 && chars[i - 1].is_ascii_digit();
+        let next_digit = i + 1 < chars.len() && chars[i + 1].is_ascii_digit();
+        if (ch == 'x' || ch == 'X') && prev_digit && next_digit {
+            formatted.push('×');
+        } else {
+            formatted.push(ch);
+        }
+    }
+    if left_hand && !formatted.to_ascii_uppercase().ends_with("LH") {
+        formatted.push_str(" LH");
+    }
+    formatted
+}
+
+fn format_sheet_clean_mm(val: f64) -> String {
+    if !val.is_finite() {
+        return "0".to_string();
+    }
+    let rounded = val.round();
+    if (val - rounded).abs() < 0.05 {
+        format!("{rounded:.0}")
+    } else {
+        format!("{val:.1}")
+    }
+}
+
+fn format_sheet_hole_dia_col(h: &hainbuch_core::drawing::HoleTableEntry) -> String {
+    if let Some(ref th) = h.thread_label {
+        format!(
+            "{} (Ø{:.1})",
+            format_sheet_thread_callout_label(th, false),
+            h.diameter_mm
+        )
+    } else {
+        format!("Ø{:.1}", h.diameter_mm)
+    }
+}
+
+fn sheet_safe_clamp(val: f64, lo: f64, hi: f64) -> f64 {
+    if lo <= hi {
+        val.clamp(lo, hi)
+    } else {
+        lo
+    }
+}
+
+fn sheet_orthogonal_view_frame(view_name: &str) -> Option<([f64; 3], [f64; 3], [f64; 3])> {
+    match view_name {
+        "front" => Some(([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0])),
+        "top" => Some(([0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0])),
+        "left" => Some(([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0])),
+        "right" => Some(([1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0])),
+        _ => None,
+    }
+}
+
+fn sheet_remap_uv_for_broken_view(
+    view_name: &str,
+    u: f64,
+    v: f64,
+    broken_views: &[BrokenViewSpec],
+) -> (f64, f64) {
+    let mut ru = u;
+    let mut rv = v;
+    for bv in broken_views {
+        if !bv.view_name.eq_ignore_ascii_case(view_name) {
+            continue;
+        }
+        let lo = bv.break_start_mm.min(bv.break_end_mm);
+        let hi = bv.break_start_mm.max(bv.break_end_mm);
+        let shift = (hi - lo - bv.visual_gap_mm.max(1.0)).max(0.0);
+        if bv.axis.eq_ignore_ascii_case("Y") || bv.axis.eq_ignore_ascii_case("V") {
+            if rv > hi {
+                rv -= shift;
+            } else if rv > lo {
+                rv = lo + (rv - lo) / (hi - lo).max(1e-6) * bv.visual_gap_mm.max(1.0);
+            }
+        } else if ru > hi {
+            ru -= shift;
+        } else if ru > lo {
+            ru = lo + (ru - lo) / (hi - lo).max(1e-6) * bv.visual_gap_mm.max(1.0);
+        }
+    }
+    (ru, rv)
+}
+
+fn sheet_map_view_pt(v: &hainbuch_core::drawing::DrawingViewSheet, x: f64, y: f64) -> (f64, f64) {
+    let cx = 0.5 * (v.hlr.min_x + v.hlr.max_x);
+    let cy = 0.5 * (v.hlr.min_y + v.hlr.max_y);
+    (
+        v.center_mm[0] + (x - cx) * v.scale,
+        v.center_mm[1] - (y - cy) * v.scale,
+    )
+}
+
+fn compute_sheet_bolt_circle_leader(
+    v: &hainbuch_core::drawing::DrawingViewSheet,
+    hole_center: [f64; 2],
+    r_hole_sheet: f64,
+    ring_center: [f64; 2],
+    label: &str,
+    bounds: &hainbuch_core::drawing::DrawingLayoutBounds,
+    stack_tops_y: (f64, f64),
+) -> (f64, f64, f64, f64, f64) {
+    let (left_stack_top_y, right_stack_top_y) = stack_tops_y;
+    let w_mm = (v.hlr.max_x - v.hlr.min_x).max(0.0) * v.scale;
+    let dx = hole_center[0] - ring_center[0];
+    let dy = hole_center[1] - ring_center[1];
+    let dlen = dx.hypot(dy).max(1e-6);
+    let ux = dx / dlen;
+    let uy = dy / dlen;
+    let anchor_x = hole_center[0] + ux * r_hole_sheet;
+    let anchor_y = hole_center[1] + uy * r_hole_sheet;
+
+    let bar_w = (label.chars().count() as f64 * 1.42).clamp(14.0, 32.0);
+    let in_left_col = v.center_mm[0] < bounds.title_block.x_min;
+    let col_x_min = bounds.border.x_min + 2.5;
+    let col_x_max = if in_left_col {
+        (bounds.title_block.x_min - 2.5).max(col_x_min + 24.0)
+    } else {
+        (bounds.border.x_max - 2.5).max(col_x_min + 24.0)
+    };
+    let col_y_min = bounds.border.y_min + 13.5;
+    let col_y_max = if in_left_col {
+        (left_stack_top_y - 2.5).max(col_y_min + 6.0)
+    } else {
+        (right_stack_top_y - 2.5).max(col_y_min + 6.0)
+    };
+
+    let desired_x = (v.center_mm[0] + w_mm * 0.5 + 2.5).max(anchor_x + 4.0);
+    let max_elbow_x = (col_x_max - bar_w - 0.5).max(col_x_min);
+    let leader_x = sheet_safe_clamp(desired_x, col_x_min, max_elbow_x);
+    let desired_y = anchor_y + 3.5;
+    let leader_y = sheet_safe_clamp(desired_y, col_y_min, col_y_max);
+    let bar_end_x = (leader_x + bar_w).min(col_x_max);
+    (anchor_x, anchor_y, leader_x, leader_y, bar_end_x)
+}
+
+#[derive(Debug, Clone)]
+struct SheetProjectedThreadSymbol {
+    cx_mm: f64,
+    cy_mm: f64,
+    r_arc_mm: f64,
+    anchor_x_mm: f64,
+    anchor_y_mm: f64,
+    leader_x_mm: f64,
+    leader_y_mm: f64,
+    leader_bar_end_x_mm: f64,
+    callout: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct SheetProjectedBoltCircleCallout {
+    anchor_x_mm: f64,
+    anchor_y_mm: f64,
+    leader_x_mm: f64,
+    leader_y_mm: f64,
+    leader_bar_end_x_mm: f64,
+    callout: String,
+}
+
+fn projected_sheet_threads_for_view(
+    v: &hainbuch_core::drawing::DrawingViewSheet,
+    threads: &[hainbuch_core::threads::DetectedThread],
+    broken_views: &[BrokenViewSpec],
+    bounds: &hainbuch_core::drawing::DrawingLayoutBounds,
+    left_stack_top_y: f64,
+    right_stack_top_y: f64,
+) -> Vec<SheetProjectedThreadSymbol> {
+    let Some((vdir, xax, yax)) = sheet_orthogonal_view_frame(&v.name) else {
+        return Vec::new();
+    };
+    struct RawThread {
+        cx_mm: f64,
+        cy_mm: f64,
+        r_arc_mm: f64,
+        callout_base: String,
+        is_internal: bool,
+    }
+    let mut raw: Vec<RawThread> = Vec::new();
+    for th in threads.iter().filter(|th| th.is_authoritative()) {
+        let len = (th.axis_dir[0].powi(2) + th.axis_dir[1].powi(2) + th.axis_dir[2].powi(2)).sqrt();
+        if len < 1e-9 {
+            continue;
+        }
+        let adir = [
+            th.axis_dir[0] / len,
+            th.axis_dir[1] / len,
+            th.axis_dir[2] / len,
+        ];
+        let align = (adir[0] * vdir[0] + adir[1] * vdir[1] + adir[2] * vdir[2]).abs();
+        if align <= 0.92 {
+            continue;
+        }
+        let raw_u =
+            th.axis_origin[0] * xax[0] + th.axis_origin[1] * xax[1] + th.axis_origin[2] * xax[2];
+        let raw_w =
+            th.axis_origin[0] * yax[0] + th.axis_origin[1] * yax[1] + th.axis_origin[2] * yax[2];
+        let (u, w) = sheet_remap_uv_for_broken_view(&v.name, raw_u, raw_w, broken_views);
+        let (cx_mm, cy_mm) = sheet_map_view_pt(v, u, w);
+
+        let arc_dia_mm = if th.is_internal {
+            th.nominal_dia_mm
+        } else {
+            hainbuch_core::threads::lookup_thread_spec(&th.designation)
+                .map(|s| s.minor_dia_mm)
+                .unwrap_or_else(|| {
+                    (th.nominal_dia_mm - 1.2268 * th.pitch_mm).max(th.nominal_dia_mm * 0.6)
+                })
+        };
+        let r_arc_mm = (arc_dia_mm * 0.5 * v.scale).max(1.2);
+        let callout_base = format_sheet_thread_callout_label(&th.designation, th.left_hand);
+        raw.push(RawThread {
+            cx_mm,
+            cy_mm,
+            r_arc_mm,
+            callout_base,
+            is_internal: th.is_internal,
+        });
+    }
+
+    let mut grouped = vec![false; raw.len()];
+    let mut out: Vec<Option<SheetProjectedThreadSymbol>> = vec![None; raw.len()];
+
+    for i in 0..raw.len() {
+        if grouped[i] || !raw[i].is_internal {
+            continue;
+        }
+        let desig = raw[i].callout_base.as_str();
+        let members: Vec<usize> = (i..raw.len())
+            .filter(|&j| !grouped[j] && raw[j].is_internal && raw[j].callout_base == desig)
+            .collect();
+        if members.len() < 3 {
+            continue;
+        }
+        let ring_cx = members.iter().map(|&k| raw[k].cx_mm).sum::<f64>() / (members.len() as f64);
+        let ring_cy = members.iter().map(|&k| raw[k].cy_mm).sum::<f64>() / (members.len() as f64);
+        let radii: Vec<f64> = members
+            .iter()
+            .map(|&k| (raw[k].cx_mm - ring_cx).hypot(raw[k].cy_mm - ring_cy))
+            .collect();
+        let r_mean = radii.iter().sum::<f64>() / (radii.len() as f64);
+        if r_mean > 3.0
+            && radii
+                .iter()
+                .all(|&r| (r - r_mean).abs() <= (r_mean * 0.03).max(0.5))
+        {
+            let pcd_3d = (2.0 * r_mean / v.scale.max(1e-6)).max(1.0);
+            let grouped_label = format!(
+                "{}× {} (TK Ø{})",
+                members.len(),
+                desig,
+                format_sheet_clean_mm(pcd_3d)
+            );
+            let rep_idx = members
+                .iter()
+                .copied()
+                .max_by(|&a, &b| {
+                    let sa = (raw[a].cx_mm - ring_cx) * 0.82 + (raw[a].cy_mm - ring_cy) * 0.57;
+                    let sb = (raw[b].cx_mm - ring_cx) * 0.82 + (raw[b].cy_mm - ring_cy) * 0.57;
+                    sa.total_cmp(&sb)
+                })
+                .unwrap_or(members[0]);
+
+            for &k in &members {
+                grouped[k] = true;
+                let item = &raw[k];
+                if k == rep_idx {
+                    let (ax, ay, lx, ly, bar_end) = compute_sheet_bolt_circle_leader(
+                        v,
+                        [item.cx_mm, item.cy_mm],
+                        item.r_arc_mm,
+                        [ring_cx, ring_cy],
+                        &grouped_label,
+                        bounds,
+                        (left_stack_top_y, right_stack_top_y),
+                    );
+                    out[k] = Some(SheetProjectedThreadSymbol {
+                        cx_mm: item.cx_mm,
+                        cy_mm: item.cy_mm,
+                        r_arc_mm: item.r_arc_mm,
+                        anchor_x_mm: ax,
+                        anchor_y_mm: ay,
+                        leader_x_mm: lx,
+                        leader_y_mm: ly,
+                        leader_bar_end_x_mm: bar_end,
+                        callout: Some(grouped_label.clone()),
+                    });
+                } else {
+                    out[k] = Some(SheetProjectedThreadSymbol {
+                        cx_mm: item.cx_mm,
+                        cy_mm: item.cy_mm,
+                        r_arc_mm: item.r_arc_mm,
+                        anchor_x_mm: item.cx_mm,
+                        anchor_y_mm: item.cy_mm,
+                        leader_x_mm: item.cx_mm,
+                        leader_y_mm: item.cy_mm,
+                        leader_bar_end_x_mm: item.cx_mm,
+                        callout: None,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut standalone_idx = 0usize;
+    for (k, item) in raw.iter().enumerate() {
+        if out[k].is_some() {
+            continue;
+        }
+        let spread = ((standalone_idx % 4) as f64) * 3.8;
+        standalone_idx += 1;
+        let ax = item.cx_mm + item.r_arc_mm * std::f64::consts::FRAC_1_SQRT_2;
+        let ay = item.cy_mm - item.r_arc_mm * std::f64::consts::FRAC_1_SQRT_2;
+        let bar_w = (item.callout_base.chars().count() as f64 * 1.45).clamp(9.0, 24.0);
+        let max_x = (bounds.border.x_max - bar_w - 2.0).max(bounds.border.x_min + 4.0);
+        let leader_x_mm = sheet_safe_clamp(
+            item.cx_mm + item.r_arc_mm + 5.5 + spread,
+            bounds.border.x_min + 3.0,
+            max_x,
+        );
+        let leader_y_mm = sheet_safe_clamp(
+            item.cy_mm - item.r_arc_mm - 4.0 - spread * 0.6,
+            bounds.border.y_min + 13.0,
+            bounds.border.y_max - 6.0,
+        );
+        out[k] = Some(SheetProjectedThreadSymbol {
+            cx_mm: item.cx_mm,
+            cy_mm: item.cy_mm,
+            r_arc_mm: item.r_arc_mm,
+            anchor_x_mm: ax,
+            anchor_y_mm: ay,
+            leader_x_mm,
+            leader_y_mm,
+            leader_bar_end_x_mm: (leader_x_mm + bar_w).min(bounds.border.x_max - 2.0),
+            callout: Some(item.callout_base.clone()),
+        });
+    }
+
+    out.into_iter().flatten().collect()
+}
+
+fn projected_sheet_smooth_bolt_circles_for_view(
+    v: &hainbuch_core::drawing::DrawingViewSheet,
+    hole_table: &[hainbuch_core::drawing::HoleTableEntry],
+    broken_views: &[BrokenViewSpec],
+    bounds: &hainbuch_core::drawing::DrawingLayoutBounds,
+    left_stack_top_y: f64,
+    right_stack_top_y: f64,
+) -> Vec<SheetProjectedBoltCircleCallout> {
+    if sheet_orthogonal_view_frame(&v.name).is_none() {
+        return Vec::new();
+    }
+    struct SmoothHolePt {
+        cx_mm: f64,
+        cy_mm: f64,
+        r_sheet: f64,
+        dia_3d: f64,
+    }
+    let pts: Vec<SmoothHolePt> = hole_table
+        .iter()
+        .filter(|h| h.thread_label.is_none() && h.view_name == v.name)
+        .map(|h| {
+            let (u, w) = sheet_remap_uv_for_broken_view(&v.name, h.x_mm, h.y_mm, broken_views);
+            let (cx_mm, cy_mm) = sheet_map_view_pt(v, u, w);
+            SmoothHolePt {
+                cx_mm,
+                cy_mm,
+                r_sheet: (h.diameter_mm * 0.5 * v.scale).max(1.0),
+                dia_3d: h.diameter_mm,
+            }
+        })
+        .collect();
+    if pts.len() < 3 {
+        return Vec::new();
+    }
+    let mut used = vec![false; pts.len()];
+    let mut callouts = Vec::new();
+    for i in 0..pts.len() {
+        if used[i] {
+            continue;
+        }
+        let d_ref = pts[i].dia_3d;
+        let group: Vec<usize> = (i..pts.len())
+            .filter(|&j| !used[j] && (pts[j].dia_3d - d_ref).abs() < 0.25)
+            .collect();
+        if group.len() < 3 {
+            continue;
+        }
+        let ring_cx = group.iter().map(|&k| pts[k].cx_mm).sum::<f64>() / (group.len() as f64);
+        let ring_cy = group.iter().map(|&k| pts[k].cy_mm).sum::<f64>() / (group.len() as f64);
+        let radii: Vec<f64> = group
+            .iter()
+            .map(|&k| (pts[k].cx_mm - ring_cx).hypot(pts[k].cy_mm - ring_cy))
+            .collect();
+        let r_mean = radii.iter().sum::<f64>() / (radii.len() as f64);
+        if r_mean > 3.0
+            && radii
+                .iter()
+                .all(|&r| (r - r_mean).abs() <= (r_mean * 0.03).max(0.5))
+        {
+            for &k in &group {
+                used[k] = true;
+            }
+            let pcd_3d = (2.0 * r_mean / v.scale.max(1e-6)).max(1.0);
+            let label = format!(
+                "{}× Ø{} (TK Ø{})",
+                group.len(),
+                format_sheet_clean_mm(d_ref),
+                format_sheet_clean_mm(pcd_3d)
+            );
+            let rep_idx = group
+                .iter()
+                .copied()
+                .max_by(|&a, &b| {
+                    let sa = (pts[a].cx_mm - ring_cx) * 0.82 + (pts[a].cy_mm - ring_cy) * 0.57;
+                    let sb = (pts[b].cx_mm - ring_cx) * 0.82 + (pts[b].cy_mm - ring_cy) * 0.57;
+                    sa.total_cmp(&sb)
+                })
+                .unwrap_or(group[0]);
+            let rep = &pts[rep_idx];
+            let (ax, ay, lx, ly, bar_end) = compute_sheet_bolt_circle_leader(
+                v,
+                [rep.cx_mm, rep.cy_mm],
+                rep.r_sheet,
+                [ring_cx, ring_cy],
+                &label,
+                bounds,
+                (left_stack_top_y, right_stack_top_y),
+            );
+            callouts.push(SheetProjectedBoltCircleCallout {
+                anchor_x_mm: ax,
+                anchor_y_mm: ay,
+                leader_x_mm: lx,
+                leader_y_mm: ly,
+                leader_bar_end_x_mm: bar_end,
+                callout: label,
+            });
+        }
+    }
+    callouts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4602,5 +5315,208 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn c19c8_desktop_drawing_hole_table_visible_by_default_and_thread_labels_unclipped() {
+        fn collect_texts_and_rects(out: &egui::FullOutput) -> Vec<(String, Rect)> {
+            fn walk(shape: &egui::Shape, acc: &mut Vec<(String, Rect)>) {
+                match shape {
+                    egui::Shape::Text(ts) => {
+                        let rect = ts.galley.rect.translate(ts.pos.to_vec2());
+                        acc.push((ts.galley.text().to_string(), rect));
+                    }
+                    egui::Shape::Vec(list) => {
+                        for s in list {
+                            walk(s, acc);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut acc = Vec::new();
+            for clipped in &out.shapes {
+                walk(&clipped.shape, &mut acc);
+            }
+            acc
+        }
+
+        // 0. Default DrawingWorkspaceState MUST inherit show_hole_table == true!
+        let default_state = DrawingWorkspaceState::default();
+        assert!(
+            default_state.drawing_cfg.show_hole_table,
+            "DrawingWorkspaceState::default() must inherit show_hole_table == true"
+        );
+
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0))),
+            ..Default::default()
+        };
+
+        // Case A: Threaded DN110 flange (`6× M12x1.5` authoritative bolt circle)
+        let threaded_doc = PartDocument::sample_hainbuch_flange_threaded("M12x1.5", false)
+            .expect("threaded dn110");
+        let threaded_out = threaded_doc.rebuild(0.30);
+        assert!(threaded_out.solid.is_some());
+        assert_eq!(threaded_out.authoritative_threads().len(), 6);
+
+        let ctx_t = egui::Context::default();
+        let mut state_t = DrawingWorkspaceState::default();
+        let mut toast_t = String::new();
+        let mut out_t = Default::default();
+        for _ in 0..2 {
+            out_t = ctx_t.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = ui_drawing(
+                        &mut state_t,
+                        ui,
+                        &threaded_doc,
+                        threaded_out.solid.as_ref(),
+                        false,
+                        &threaded_out.mesh,
+                        1,
+                        &threaded_out.mass_props,
+                        threaded_out.mass_grams,
+                        None,
+                        None,
+                        None,
+                        false,
+                        None,
+                        &mut toast_t,
+                    );
+                });
+            });
+        }
+        assert!(state_t.drawing_cfg.show_hole_table);
+        let sheet_t = state_t
+            .last_rendered_sheet_rect
+            .expect("threaded sheet rect");
+        let all_texts_t = collect_texts_and_rects(&out_t);
+        assert!(
+            all_texts_t
+                .iter()
+                .any(|(t, _)| t.contains("Bohrungstabelle (DIN)")),
+            "Toolbar checkbox 'Bohrungstabelle (DIN)' must be rendered"
+        );
+        let sheet_texts_t: Vec<&(String, Rect)> = all_texts_t
+            .iter()
+            .filter(|(_, r)| {
+                r.left() >= sheet_t.left() - 2.0
+                    && r.left() <= sheet_t.right()
+                    && r.top() >= sheet_t.top() - 2.0
+                    && r.top() <= sheet_t.bottom()
+            })
+            .collect();
+
+        // BOHRUNGSTABELLE header + M12×1.5 rows + grouped `6× M12×1.5 (TK Ø88)` label painted unclipped on sheet!
+        let mut saw_ht_hdr = false;
+        let mut saw_ht_m12_row = false;
+        let mut saw_grouped_m12 = false;
+        for (txt, r) in &sheet_texts_t {
+            if txt.contains("BOHRUNGSTABELLE") {
+                saw_ht_hdr = true;
+                assert!(
+                    r.right() <= sheet_t.right() - 1.0 && r.bottom() <= sheet_t.bottom() - 1.0,
+                    "BOHRUNGSTABELLE clipped: {r:?} vs {sheet_t:?}"
+                );
+            }
+            if txt.contains("M12×1.5") && txt.contains("Ø10.5") {
+                saw_ht_m12_row = true;
+                assert!(
+                    r.right() <= sheet_t.right() - 1.0 && r.bottom() <= sheet_t.bottom() - 1.0,
+                    "Hole table row '{txt}' clipped: {r:?} vs {sheet_t:?}"
+                );
+            }
+            if txt.contains("6× M12×1.5 (TK Ø88)") {
+                saw_grouped_m12 = true;
+                assert!(
+                    r.right() <= sheet_t.right() - 1.0 && r.bottom() <= sheet_t.bottom() - 1.0,
+                    "Grouped thread callout '{txt}' clipped: {r:?} vs {sheet_t:?}"
+                );
+            }
+        }
+        assert!(
+            saw_ht_hdr && saw_ht_m12_row && saw_grouped_m12,
+            "Expected BOHRUNGSTABELLE, M12×1.5 hole row, and grouped '6× M12×1.5 (TK Ø88)' callout on sheet; got: {sheet_texts_t:?}"
+        );
+
+        // Verify zero overlap between hole-table/title-block/grouped-callout rects
+        let drw_t = state_t.drawing_out.as_ref().expect("threaded drawing_out");
+        let bounds_t = hainbuch_core::drawing::compute_drawing_layout_bounds(drw_t);
+        let ht_sr_t = bounds_t.hole_table.expect("hole_table layout rect");
+        assert!(ht_sr_t.is_inside(bounds_t.border));
+        assert!(!ht_sr_t.overlaps(bounds_t.title_block));
+        for (vname, vrect) in &bounds_t.views {
+            assert!(
+                !ht_sr_t.overlaps(*vrect),
+                "Threaded flange hole_table {ht_sr_t:?} overlaps view '{vname}' {vrect:?}"
+            );
+        }
+
+        // Case B: Smooth DN110 flange (`0` authoritative threads -> `6× Ø10.5 (TK Ø88)`, ZERO false M12!)
+        let smooth_doc = PartDocument::sample_hainbuch_flange();
+        let smooth_out = smooth_doc.rebuild(0.30);
+        assert!(smooth_out.solid.is_some());
+        assert_eq!(smooth_out.authoritative_threads().len(), 0);
+
+        let ctx_s = egui::Context::default();
+        let mut state_s = DrawingWorkspaceState::default();
+        let mut toast_s = String::new();
+        let mut out_s = Default::default();
+        for _ in 0..2 {
+            out_s = ctx_s.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = ui_drawing(
+                        &mut state_s,
+                        ui,
+                        &smooth_doc,
+                        smooth_out.solid.as_ref(),
+                        false,
+                        &smooth_out.mesh,
+                        1,
+                        &smooth_out.mass_props,
+                        smooth_out.mass_grams,
+                        None,
+                        None,
+                        None,
+                        false,
+                        None,
+                        &mut toast_s,
+                    );
+                });
+            });
+        }
+        let sheet_s = state_s.last_rendered_sheet_rect.expect("smooth sheet rect");
+        let sheet_texts_s: Vec<(String, Rect)> = collect_texts_and_rects(&out_s)
+            .into_iter()
+            .filter(|(_, r)| {
+                r.left() >= sheet_s.left() - 2.0
+                    && r.left() <= sheet_s.right()
+                    && r.top() >= sheet_s.top() - 2.0
+                    && r.top() <= sheet_s.bottom()
+            })
+            .collect();
+        assert!(
+            sheet_texts_s
+                .iter()
+                .any(|(t, r)| t.contains("BOHRUNGSTABELLE")
+                    && r.right() <= sheet_s.right() - 1.0
+                    && r.bottom() <= sheet_s.bottom() - 1.0),
+            "Smooth flange must show unclipped BOHRUNGSTABELLE by default: {sheet_texts_s:?}"
+        );
+        assert!(
+            sheet_texts_s
+                .iter()
+                .any(|(t, r)| t.contains("6× Ø10.5 (TK Ø88)")
+                    && r.right() <= sheet_s.right() - 1.0
+                    && r.bottom() <= sheet_s.bottom() - 1.0),
+            "Smooth flange must show unclipped '6× Ø10.5 (TK Ø88)' callout: {sheet_texts_s:?}"
+        );
+        assert!(
+            !sheet_texts_s
+                .iter()
+                .any(|(t, _)| t.contains("M12×") || t.contains("M12x")),
+            "Smooth flange sheet must NEVER fabricate M12 thread labels: {sheet_texts_s:?}"
+        );
     }
 }

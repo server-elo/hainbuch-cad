@@ -40341,6 +40341,8 @@ So
         let declared = load_live_declared_candidate_from_repo_docs();
         assert_eq!(declared.latest_github_release, "v19.2.1");
         assert_eq!(declared.cargo_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(declared.cycle_tag, "19C8");
+        assert_eq!(declared.candidate_version, "v19.25.13-Kandidat");
         assert_ne!(
             declared.latest_github_release,
             format!("v{}", declared.cargo_version),
@@ -40497,10 +40499,11 @@ So
             live_check.unwrap_err()
         );
 
-        // 6. Explicit negative check: stale 19C3 AND stale 19C6 MUST FAIL on ALL 8 surfaces
+        // 6. Explicit negative check: stale 19C3, 19C6, AND 19C7 MUST FAIL on ALL 8 surfaces
         for (stale_cycle, stale_candidate) in [
             ("19C3", "v19.25.7-Kandidat"),
             ("19C6", "v19.25.11-Kandidat"),
+            ("19C7", "v19.25.12-Kandidat"),
         ] {
             let cli_ver = format!("Hainbuch CAD 19.4.0 (Zyklus {stale_cycle} / {stale_candidate})");
             let cli_help = format!("{cli_ver}\n");
@@ -42006,5 +42009,239 @@ So
             "[c19c7-t3] theme_3d_lighting_repaint=OK | dark_gdt_contrast=OK | welcome_idle0=OK | modal_priority=OK | undo_after_open=OK | cascade_undo_redo=OK | ctrl_o_s_z_y_b_k=OK"
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn c19c8_desktop_circular_hole_pattern_real_thread_m12_edit_undo_redo() {
+        fn find_text_center(out: &egui::FullOutput, needle: &str) -> Option<egui::Pos2> {
+            fn walk(shape: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
+                match shape {
+                    egui::Shape::Text(ts) => {
+                        if ts.galley.text().trim() == needle {
+                            let r = ts.galley.rect.translate(ts.pos.to_vec2());
+                            return Some(r.center());
+                        }
+                        None
+                    }
+                    egui::Shape::Vec(list) => list.iter().find_map(|s| walk(s, needle)),
+                    _ => None,
+                }
+            }
+            for clipped in out.shapes.iter().rev() {
+                if let Some(pos) = walk(&clipped.shape, needle) {
+                    return Some(pos);
+                }
+            }
+            None
+        }
+
+        fn click_at(
+            ctx: &egui::Context,
+            app: &mut HainbuchCadApp,
+            pos: egui::Pos2,
+            t: &mut f64,
+        ) -> egui::FullOutput {
+            *t += 0.05;
+            let mut down = c19c3_raw_input(1280.0, 900.0, *t);
+            down.events.push(egui::Event::PointerMoved(pos));
+            down.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = ctx.run(down, |ctx| app.update_egui_frame(ctx));
+
+            *t += 0.05;
+            let mut up = c19c3_raw_input(1280.0, 900.0, *t);
+            up.events.push(egui::Event::PointerMoved(pos));
+            up.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = ctx.run(up, |ctx| app.update_egui_frame(ctx));
+
+            *t += 0.05;
+            ctx.run(c19c3_raw_input(1280.0, 900.0, *t), |ctx| {
+                app.update_egui_frame(ctx)
+            })
+        }
+
+        // Start from realistic DN110 sample flange with a non-10.5 smooth hole diameter (8.5 mm)
+        // so we also verify atomic DIN 13 tap-drill auto-sync (8.5 -> 10.5 mm) AND atomic Undo restore!
+        let mut doc = PartDocument::sample_hainbuch_flange();
+        let lk_id = doc
+            .features
+            .iter_mut()
+            .find_map(|f| {
+                if let FeatureKind::CircularHolePattern { hole_dia_mm, .. } = &mut f.kind {
+                    *hole_dia_mm = 8.5;
+                    Some(f.id)
+                } else {
+                    None
+                }
+            })
+            .expect("Lochkreis1 CircularHolePattern in DN110 flange");
+
+        let mut app = HainbuchCadApp::new_headless_for_test(doc);
+        let auth_initial = app
+            .ctrl
+            .detected_threads
+            .iter()
+            .filter(|th| th.is_authoritative())
+            .count();
+        assert_eq!(
+            auth_initial, 0,
+            "Smooth flange must begin with 0 authoritative threads"
+        );
+        assert!(app.ctrl.doc.circular_hole_pattern_thread(lk_id).is_none());
+
+        // Select Lochkreis1 in PropertyManager and render live multi-frame UI
+        app.center_mode = CenterMode::Viewport3D;
+        app.panels.unified_left_tabs = true;
+        app.panels.active_left_tab = LeftManagerTab::PropertyManager;
+        app.tree_state.selected_feature = Some(lk_id);
+
+        let ctx = egui::Context::default();
+        let mut t = 0.1_f64;
+        let out_open = ctx.run(c19c3_raw_input(1280.0, 900.0, t), |ctx| {
+            app.update_egui_frame(ctx);
+        });
+        let texts_open = c18_all_texts(&out_open);
+        assert!(
+            texts_open
+                .iter()
+                .any(|s| s.contains("Echtes Gewinde (DIN/ISO):")),
+            "CircularHolePattern PropertyManager must display 'Echtes Gewinde (DIN/ISO):': {texts_open:?}"
+        );
+
+        // Open the thread ComboBox by clicking "Kein (glatte Bohrung)"
+        let cb_pos = find_text_center(&out_open, "Kein (glatte Bohrung)")
+            .expect("ComboBox label 'Kein (glatte Bohrung)'");
+        let out_popup = click_at(&ctx, &mut app, cb_pos, &mut t);
+        let m12_pos = find_text_center(&out_popup, "M12x1.5")
+            .expect("Preset option 'M12x1.5' in open thread ComboBox popup");
+        let out_selected = click_at(&ctx, &mut app, m12_pos, &mut t);
+
+        // Verify live authoritative threads + DIN 13 tap-drill auto-sync + 3D-Helix checkbox
+        let spec = app
+            .ctrl
+            .doc
+            .circular_hole_pattern_thread(lk_id)
+            .expect("Lochkreis1 must carry authoritative M12x1.5 thread spec");
+        assert_eq!(spec.designation, "M12x1.5");
+        assert!(!spec.modeled_3d);
+        let synced_dia = match &app.ctrl.doc.feature(lk_id).expect("lk feat").kind {
+            FeatureKind::CircularHolePattern { hole_dia_mm, .. } => *hole_dia_mm,
+            other => panic!("expected CircularHolePattern, got {other:?}"),
+        };
+        assert!(
+            (synced_dia - 10.5).abs() < 1e-6,
+            "Selecting M12x1.5 must sync hole_dia_mm to DIN 13 tap-drill 10.5 mm, got {synced_dia}"
+        );
+        let auth_after = app
+            .ctrl
+            .detected_threads
+            .iter()
+            .filter(|th| th.is_authoritative())
+            .count();
+        let hint_after = app
+            .ctrl
+            .detected_threads
+            .iter()
+            .filter(|th| th.is_heuristic())
+            .count();
+        assert_eq!(
+            auth_after, 6,
+            "Lochkreis1 with M12x1.5 must produce exact 6 authoritative threads"
+        );
+        assert_eq!(
+            hint_after, 0,
+            "Authoritative M12x1.5 holes must leave 0 inferred heuristic thread hints"
+        );
+        let texts_sel = c18_all_texts(&out_selected);
+        assert!(
+            texts_sel
+                .iter()
+                .any(|s| s.contains("3D-Helix modellieren")),
+            "Checkbox '3D-Helix modellieren' must be visible once a real thread is selected: {texts_sel:?}"
+        );
+
+        // Commit the PropertyManager edit transaction as ONE atomic Undo step
+        let commit_pos = find_text_center(&out_selected, "Uebernehmen")
+            .expect("'Uebernehmen' transaction commit button");
+        let _ = click_at(&ctx, &mut app, commit_pos, &mut t);
+        assert!(
+            !app.ctrl.has_modified_transaction(),
+            "Transaction must be committed cleanly"
+        );
+
+        // Undo ONCE -> atomically restores BOTH pattern_threads (0 authoritative) AND previous hole_dia_mm (8.5 mm)!
+        assert!(
+            app.ctrl.undo_step(),
+            "Undo must pop the committed thread edit"
+        );
+        assert!(
+            app.ctrl.doc.circular_hole_pattern_thread(lk_id).is_none(),
+            "Undo must restore smooth unthreaded CircularHolePattern"
+        );
+        let dia_after_undo = match &app.ctrl.doc.feature(lk_id).expect("lk feat").kind {
+            FeatureKind::CircularHolePattern { hole_dia_mm, .. } => *hole_dia_mm,
+            other => panic!("expected CircularHolePattern, got {other:?}"),
+        };
+        assert!(
+            (dia_after_undo - 8.5).abs() < 1e-6,
+            "Undo must atomically restore previous hole_dia_mm (8.5 mm), got {dia_after_undo}"
+        );
+        assert_eq!(
+            app.ctrl
+                .detected_threads
+                .iter()
+                .filter(|th| th.is_authoritative())
+                .count(),
+            0,
+            "Undo must restore 0 authoritative threads"
+        );
+
+        // Redo ONCE -> atomically restores 6 authoritative M12x1.5 threads AND 10.5 mm tap drill!
+        assert!(
+            app.ctrl.redo_step(),
+            "Redo must re-apply the committed thread edit"
+        );
+        assert_eq!(
+            app.ctrl
+                .doc
+                .circular_hole_pattern_thread(lk_id)
+                .map(|s| s.designation.as_str()),
+            Some("M12x1.5")
+        );
+        let dia_after_redo = match &app.ctrl.doc.feature(lk_id).expect("lk feat").kind {
+            FeatureKind::CircularHolePattern { hole_dia_mm, .. } => *hole_dia_mm,
+            other => panic!("expected CircularHolePattern, got {other:?}"),
+        };
+        assert!(
+            (dia_after_redo - 10.5).abs() < 1e-6,
+            "Redo must atomically restore 10.5 mm tap-drill diameter, got {dia_after_redo}"
+        );
+        assert_eq!(
+            app.ctrl
+                .detected_threads
+                .iter()
+                .filter(|th| th.is_authoritative())
+                .count(),
+            6,
+            "Redo must restore 6 authoritative threads"
+        );
+        assert_eq!(
+            app.ctrl
+                .detected_threads
+                .iter()
+                .filter(|th| th.is_heuristic())
+                .count(),
+            0,
+            "Redo must preserve 0 heuristic thread hints"
+        );
     }
 }

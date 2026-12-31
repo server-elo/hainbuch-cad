@@ -3,7 +3,8 @@
 use crate::dag::DependencyGraph;
 use crate::document::{
     apply_feature_field, import_cad_file_classified_with_supplemental, BooleanOp,
-    BoundaryPatchMode, FeatureKind, FeatureNode, PartDocument, SurfaceGuideRef, SurfaceProfileRef,
+    BoundaryPatchMode, FeatureKind, FeatureNode, PartDocument, PatternThreadSpec, SurfaceGuideRef,
+    SurfaceProfileRef,
 };
 pub(crate) use crate::eval_profiles::extend_sweep_cutter_spine;
 use crate::eval_profiles::{extrude_profiles_nested, profile_to_polygon_2d};
@@ -429,6 +430,7 @@ pub(crate) struct EvalState {
     pub(crate) tnp_advanced_inline: bool,
     pub(crate) tnp_face_refs: HashMap<FeatureId, Vec<crate::tnp::TnpFaceKey>>,
     pub(crate) tnp_edge_refs: HashMap<FeatureId, Vec<crate::tnp::TnpEdgeKey>>,
+    pub(crate) pattern_threads: BTreeMap<FeatureId, PatternThreadSpec>,
     pub(crate) active_sheet_metal: Option<ActiveSheetMetalState>,
 }
 
@@ -436,6 +438,7 @@ impl EvalState {
     pub(crate) fn new(
         tnp_face_refs: HashMap<FeatureId, Vec<crate::tnp::TnpFaceKey>>,
         tnp_edge_refs: HashMap<FeatureId, Vec<crate::tnp::TnpEdgeKey>>,
+        pattern_threads: BTreeMap<FeatureId, PatternThreadSpec>,
     ) -> Self {
         Self {
             sketches: HashMap::new(),
@@ -467,6 +470,7 @@ impl EvalState {
             tnp_advanced_inline: false,
             tnp_face_refs,
             tnp_edge_refs,
+            pattern_threads,
             active_sheet_metal: None,
         }
     }
@@ -1005,6 +1009,7 @@ impl EvalState {
             tnp_advanced_inline: false,
             tnp_face_refs: self.tnp_face_refs.clone(),
             tnp_edge_refs: self.tnp_edge_refs.clone(),
+            pattern_threads: self.pattern_threads.clone(),
             active_sheet_metal: match &self.active_sheet_metal {
                 Some(st) => Some(ActiveSheetMetalState {
                     part: st.part.clone(),
@@ -1042,11 +1047,19 @@ pub(crate) fn compute_feature_chain_hash(
     feat: &FeatureNode,
     tnp_faces: Option<&[crate::tnp::TnpFaceKey]>,
     tnp_edges: Option<&[crate::tnp::TnpEdgeKey]>,
+    pattern_thread: Option<&PatternThreadSpec>,
     is_blocked: bool,
 ) -> Option<u64> {
     use std::hash::{Hash, Hasher};
-    let bytes =
-        serde_json::to_vec(&(feat.id, feat.suppressed, &feat.kind, tnp_faces, tnp_edges)).ok()?;
+    let bytes = serde_json::to_vec(&(
+        feat.id,
+        feat.suppressed,
+        &feat.kind,
+        tnp_faces,
+        tnp_edges,
+        pattern_thread,
+    ))
+    .ok()?;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     CACHE_FORMAT.hash(&mut hasher);
     env!("CARGO_PKG_VERSION").hash(&mut hasher);
@@ -1081,6 +1094,7 @@ pub(crate) fn compute_dag_branch_hashes(
     blocked: &HashSet<FeatureId>,
     tnp_face_refs: &HashMap<FeatureId, Vec<crate::tnp::TnpFaceKey>>,
     tnp_edge_refs: &HashMap<FeatureId, Vec<crate::tnp::TnpEdgeKey>>,
+    pattern_threads: &BTreeMap<FeatureId, PatternThreadSpec>,
 ) -> HashMap<FeatureId, u64> {
     use std::hash::{Hash, Hasher};
     let mut out: HashMap<FeatureId, u64> = HashMap::with_capacity(features.len());
@@ -1121,6 +1135,7 @@ pub(crate) fn compute_dag_branch_hashes(
             &feat.kind,
             tnp_face_refs.get(&feat.id).map(Vec::as_slice),
             tnp_edge_refs.get(&feat.id).map(Vec::as_slice),
+            pattern_threads.get(&feat.id),
         )) else {
             continue;
         };
@@ -1134,6 +1149,25 @@ pub(crate) fn compute_dag_branch_hashes(
         out.insert(feat.id, hasher.finish());
     }
     out
+}
+
+fn format_modeled_3d_thread_label_de(
+    designation: &str,
+    is_internal: bool,
+    left_hand: bool,
+    pitch_mm: f64,
+) -> String {
+    let kind = if is_internal {
+        "Innengewinde"
+    } else {
+        "Außengewinde"
+    };
+    let lh = if left_hand { " LH" } else { "" };
+    let p_str = format!("{pitch_mm:.2}")
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .replace('.', ",");
+    format!("3D-{kind} {designation}{lh} (modelliert, P={p_str} mm)")
 }
 
 fn dynamic_through_all_depth(solid: &BrepSolid) -> f64 {
@@ -2052,10 +2086,42 @@ impl EvalState {
                 depth_mm,
                 through_all,
             } => {
+                let pattern_thread = self.pattern_threads.get(&feat.id).cloned();
+                let resolved_thread = if let Some(ref spec) = pattern_thread {
+                    let trimmed = spec.designation.trim();
+                    if let Some(iso) = lookup_thread_spec(trimmed) {
+                        let left_hand =
+                            spec.left_hand || trimmed.to_ascii_uppercase().contains("LH");
+                        Some((iso, spec.modeled_3d, left_hand))
+                    } else {
+                        self.diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::InvalidParameter,
+                            format!(
+                                "Ungueltige ISO/DIN-Gewindebezeichnung '{}' am Lochkreis '{}' (#{}): nicht in ISO_THREAD_SPECS",
+                                spec.designation, feat.name, feat.id
+                            ),
+                        ));
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let eff_dia = if let Some((iso, _, _)) = resolved_thread {
+                    if *hole_dia_mm <= 0.0 || (*hole_dia_mm - iso.nominal_dia_mm).abs() < 0.05 {
+                        iso.core_drill_mm
+                    } else {
+                        *hole_dia_mm
+                    }
+                } else {
+                    *hole_dia_mm
+                };
+
                 if !plane.is_valid()
                     || *count == 0
                     || *count > 256
-                    || !valid_pos(*hole_dia_mm, 0.0)
+                    || !valid_pos(eff_dia, 0.0)
                     || !bolt_circle_dia_mm.is_finite()
                     || *bolt_circle_dia_mm < 0.0
                     || *bolt_circle_dia_mm > MAX_CAD_DIM_MM
@@ -2070,7 +2136,7 @@ impl EvalState {
                 } else if let Some(base) = self.take_solid() {
                     let frame = plane.to_frame();
                     let bcr = bolt_circle_dia_mm * 0.5;
-                    let hr = (*hole_dia_mm * 0.5).max(0.2);
+                    let hr = (eff_dia * 0.5).max(0.2);
                     let d = if *through_all {
                         dynamic_through_all_depth(&base)
                     } else {
@@ -2079,16 +2145,25 @@ impl EvalState {
                     let n = *count;
                     let mut acc = base;
                     let mut pat_mutated = false;
+                    let mut warned_turns = false;
                     for i in 0..n {
                         let ang = (start_angle_deg + (i as f64) * 360.0 / (n as f64)).to_radians();
                         let cx = bcr * ang.cos();
                         let cy = bcr * ang.sin();
+                        let hole_world = frame.to_world(cx, cy).to_array();
+                        let pre_slab_bounds = if *through_all && resolved_thread.is_some() {
+                            local_ray_slab_bounds(&acc, hole_world, frame.normal)
+                        } else {
+                            None
+                        };
+                        let mut this_hole_cut = false;
                         match BrepSolid::extrude_circle(frame, [cx, cy], hr, d, *through_all) {
                             Ok(hole) => match acc.cut(&hole) {
                                 Ok(res) => {
                                     self.step_tnp_on_solid(feat.id, true, &res);
                                     acc = res;
                                     pat_mutated = true;
+                                    this_hole_cut = true;
                                 }
                                 Err(e) => self
                                     .diagnostics
@@ -2097,6 +2172,108 @@ impl EvalState {
                             Err(e) => self
                                 .diagnostics
                                 .push(FeatureDiagnostic::kernel(feat.id, &e)),
+                        }
+
+                        if this_hole_cut {
+                            if let Some((iso, modeled_3d, left_hand)) = resolved_thread {
+                                let normal = frame.normal;
+                                let (thread_start, thread_len) = if *through_all {
+                                    let (t_lo, t_hi) = pre_slab_bounds
+                                        .or_else(|| {
+                                            let tmp_mesh = acc.tessellate(0.5, 0.35);
+                                            mesh_local_hole_bounds_along(
+                                                &tmp_mesh,
+                                                hole_world,
+                                                normal,
+                                                hr + 0.75,
+                                            )
+                                        })
+                                        .unwrap_or_else(|| {
+                                            solid_axial_bounds_along(&acc, hole_world, normal)
+                                        });
+                                    let span = (t_hi - t_lo).clamp(iso.pitch_mm * 0.5, 500.0);
+                                    (
+                                        [
+                                            hole_world[0] + normal[0] * t_lo,
+                                            hole_world[1] + normal[1] * t_lo,
+                                            hole_world[2] + normal[2] * t_lo,
+                                        ],
+                                        span,
+                                    )
+                                } else {
+                                    (hole_world, (*depth_mm).clamp(iso.pitch_mm * 0.5, 500.0))
+                                };
+
+                                let mut thread_ok = true;
+                                if modeled_3d {
+                                    if !warned_turns
+                                        && iso.pitch_mm > 0.0
+                                        && thread_len > 80.0 * iso.pitch_mm
+                                    {
+                                        warned_turns = true;
+                                        self.diagnostics.push(FeatureDiagnostic::warning(
+                                            feat.id,
+                                            DiagCode::InvalidParameter,
+                                            format!(
+                                                "3D-Helixgewinde '{}' überschreitet 80 Windungen ({:.1} > 80): hohe B-Rep-Komplexität – symbolisches Gewinde empfohlen",
+                                                iso.designation,
+                                                thread_len / iso.pitch_mm
+                                            ),
+                                        ));
+                                    }
+                                    match acc.apply_helical_thread(
+                                        thread_start,
+                                        normal,
+                                        iso.nominal_dia_mm,
+                                        iso.pitch_mm,
+                                        thread_len,
+                                        true,
+                                        left_hand,
+                                    ) {
+                                        Ok(res) => {
+                                            self.step_tnp_on_solid(feat.id, true, &res);
+                                            acc = res;
+                                            pat_mutated = true;
+                                        }
+                                        Err(e) => {
+                                            thread_ok = false;
+                                            self.diagnostics
+                                                .push(FeatureDiagnostic::kernel(feat.id, &e));
+                                        }
+                                    }
+                                }
+
+                                if thread_ok {
+                                    let mid_origin = [
+                                        thread_start[0] + normal[0] * (0.5 * thread_len),
+                                        thread_start[1] + normal[1] * (0.5 * thread_len),
+                                        thread_start[2] + normal[2] * (0.5 * thread_len),
+                                    ];
+                                    let mut dt = DetectedThread::explicit(
+                                        0,
+                                        iso.designation,
+                                        iso.nominal_dia_mm,
+                                        iso.pitch_mm,
+                                        iso.core_drill_mm,
+                                        thread_len,
+                                        mid_origin,
+                                        normal,
+                                        true,
+                                        left_hand,
+                                        modeled_3d,
+                                    );
+                                    if modeled_3d {
+                                        dt.source = threads::ThreadDetectionSource::Modeled3DHelix;
+                                        dt.label_de = format_modeled_3d_thread_label_de(
+                                            iso.designation,
+                                            true,
+                                            left_hand,
+                                            iso.pitch_mm,
+                                        );
+                                    }
+                                    self.explicit_threads.push(dt);
+                                }
+                            }
                         }
                     }
                     if pat_mutated {
@@ -6944,6 +7121,91 @@ pub fn collect_resolved_explicit_threads_and_knurls_with_tnp(
                     *modeled_thread_3d,
                 ));
             }
+            FeatureKind::CircularHolePattern {
+                plane,
+                bolt_circle_dia_mm,
+                hole_dia_mm,
+                count,
+                start_angle_deg,
+                depth_mm,
+                through_all,
+            } if *count > 0 && *count <= 256 && plane.is_valid() => {
+                if let Some(pat_spec) = part_doc.pattern_threads.get(&feat.id) {
+                    let trimmed = pat_spec.designation.trim();
+                    if let Some(iso) = lookup_thread_spec(trimmed) {
+                        let left_hand =
+                            pat_spec.left_hand || trimmed.to_ascii_uppercase().contains("LH");
+                        let core = if (*hole_dia_mm - iso.core_drill_mm).abs() < 0.05
+                            || (*hole_dia_mm - iso.nominal_dia_mm).abs() < 0.05
+                        {
+                            iso.core_drill_mm
+                        } else {
+                            *hole_dia_mm
+                        };
+                        let pf = plane.to_frame();
+                        let bcr = bolt_circle_dia_mm * 0.5;
+                        let n_dir = pf.normal;
+                        for i in 0..*count {
+                            let ang = (start_angle_deg + (i as f64) * 360.0 / (*count as f64))
+                                .to_radians();
+                            let cx = bcr * ang.cos();
+                            let cy = bcr * ang.sin();
+                            let world_pt = pf.to_world(cx, cy).to_array();
+                            let (origin, eff_depth) = if *through_all {
+                                let search_r = (0.5 * iso.nominal_dia_mm.max(*hole_dia_mm)) + 0.85;
+                                if let Some((t_lo, t_hi)) =
+                                    mesh_local_hole_bounds_along(mesh, world_pt, n_dir, search_r)
+                                        .or_else(|| mesh_axial_bounds_along(mesh, world_pt, n_dir))
+                                {
+                                    let t_mid = 0.5 * (t_lo + t_hi);
+                                    (
+                                        [
+                                            world_pt[0] + n_dir[0] * t_mid,
+                                            world_pt[1] + n_dir[1] * t_mid,
+                                            world_pt[2] + n_dir[2] * t_mid,
+                                        ],
+                                        (t_hi - t_lo).max(1.0),
+                                    )
+                                } else {
+                                    (world_pt, *depth_mm)
+                                }
+                            } else {
+                                (
+                                    [
+                                        world_pt[0] + n_dir[0] * (0.5 * *depth_mm),
+                                        world_pt[1] + n_dir[1] * (0.5 * *depth_mm),
+                                        world_pt[2] + n_dir[2] * (0.5 * *depth_mm),
+                                    ],
+                                    *depth_mm,
+                                )
+                            };
+                            let mut dt = DetectedThread::explicit(
+                                0,
+                                iso.designation,
+                                iso.nominal_dia_mm,
+                                iso.pitch_mm,
+                                core,
+                                eff_depth,
+                                origin,
+                                n_dir,
+                                true,
+                                left_hand,
+                                pat_spec.modeled_3d,
+                            );
+                            if pat_spec.modeled_3d {
+                                dt.source = threads::ThreadDetectionSource::Modeled3DHelix;
+                                dt.label_de = format_modeled_3d_thread_label_de(
+                                    iso.designation,
+                                    true,
+                                    left_hand,
+                                    iso.pitch_mm,
+                                );
+                            }
+                            threads.push(dt);
+                        }
+                    }
+                }
+            }
             FeatureKind::Knurl {
                 face_id,
                 face_signature,
@@ -7956,7 +8218,7 @@ mod invalid_sketch_gating_tests {
         let frame = PlaneFrame::top();
 
         // 1. Inconsistent -> blocked, no profiles
-        let mut st = EvalState::new(HashMap::new(), HashMap::new());
+        let mut st = EvalState::new(HashMap::new(), HashMap::new(), BTreeMap::new());
         let mut rep = base_report(SolveStatus::Inconsistent);
         rep.conflicting_constraints = vec![10, 11];
         rep.max_residual = 5.0;
@@ -7969,7 +8231,7 @@ mod invalid_sketch_gating_tests {
             .any(|d| d.severity == Severity::Error && d.code == DiagCode::SketchInconsistent));
 
         // 2. NotConverged -> blocked, no profiles
-        let mut st = EvalState::new(HashMap::new(), HashMap::new());
+        let mut st = EvalState::new(HashMap::new(), HashMap::new(), BTreeMap::new());
         let mut rep = base_report(SolveStatus::NotConverged);
         rep.max_residual = 0.25;
         st.record_sketch_solve_outcome(2, "Skizze", frame, &sk, rep);
@@ -7981,7 +8243,7 @@ mod invalid_sketch_gating_tests {
             .any(|d| d.severity == Severity::Error && d.code == DiagCode::SketchNotConverged));
 
         // 3. OverDefined with max_residual > 1e-6 -> blocked fail-closed!
-        let mut st = EvalState::new(HashMap::new(), HashMap::new());
+        let mut st = EvalState::new(HashMap::new(), HashMap::new(), BTreeMap::new());
         let mut rep = base_report(SolveStatus::OverDefined);
         rep.redundant_equations = 1;
         rep.max_residual = 2e-5;
@@ -7994,7 +8256,7 @@ mod invalid_sketch_gating_tests {
             .any(|d| d.severity == Severity::Error && d.code == DiagCode::SketchNotConverged));
 
         // 4. OverDefined with non-empty conflicting_constraints -> blocked fail-closed!
-        let mut st = EvalState::new(HashMap::new(), HashMap::new());
+        let mut st = EvalState::new(HashMap::new(), HashMap::new(), BTreeMap::new());
         let mut rep = base_report(SolveStatus::OverDefined);
         rep.redundant_equations = 1;
         rep.max_residual = 0.0;
@@ -8010,7 +8272,7 @@ mod invalid_sketch_gating_tests {
         }));
 
         // 5. OverDefined with non-finite residual -> blocked fail-closed!
-        let mut st = EvalState::new(HashMap::new(), HashMap::new());
+        let mut st = EvalState::new(HashMap::new(), HashMap::new(), BTreeMap::new());
         let mut rep = base_report(SolveStatus::OverDefined);
         rep.has_non_finite = true;
         st.record_sketch_solve_outcome(5, "Skizze", frame, &sk, rep);
@@ -8018,7 +8280,7 @@ mod invalid_sketch_gating_tests {
         assert!(!st.sketches.contains_key(&5));
 
         // 6. Consistent OverDefined (residual <= 1e-6, no conflicts, finite) -> emits profiles + Warning!
-        let mut st = EvalState::new(HashMap::new(), HashMap::new());
+        let mut st = EvalState::new(HashMap::new(), HashMap::new(), BTreeMap::new());
         let mut rep = base_report(SolveStatus::OverDefined);
         rep.redundant_equations = 1;
         rep.redundant_constraints = vec![9];

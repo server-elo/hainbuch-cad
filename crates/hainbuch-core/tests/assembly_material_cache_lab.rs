@@ -15,6 +15,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+static CACHE_STATS_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn lock_global_cache_test() -> std::sync::MutexGuard<'static, ()> {
+    CACHE_STATS_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn temp_lab_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "hainbuch_c19c2_asm_mat_cache_{tag}_{}",
@@ -154,6 +162,7 @@ fn make_pre19b4_legacy_neutral_hcad_json(step_path: &Path) -> String {
 
 #[test]
 fn p0a_direct_step_semantic_sidecar_plain_and_explicit_override_identity() {
+    let _cache_guard = lock_global_cache_test();
     let dir = temp_lab_dir("direct_step_mat");
     let ldr_cache = dir.join("ldr_cache");
     let (alu_doc, alu_out) = load_dn110_alu();
@@ -454,6 +463,7 @@ fn p0a_direct_step_semantic_sidecar_plain_and_explicit_override_identity() {
 
 #[test]
 fn p0a_embedded_unassigned_pre19b4_legacy_and_drifted_linked_hcad() {
+    let _cache_guard = lock_global_cache_test();
     let dir = temp_lab_dir("embedded_legacy_drifted");
     let ldr_cache = dir.join("ldr_cache");
     let (alu_doc, alu_out) = load_dn110_alu();
@@ -629,6 +639,7 @@ fn p0a_embedded_unassigned_pre19b4_legacy_and_drifted_linked_hcad() {
 
 #[test]
 fn p0a_nested_subassemblies_patterns_mirrors_bom_and_leaf_ids() {
+    let _cache_guard = lock_global_cache_test();
     let dir = temp_lab_dir("nested_pat_mirror");
     let ldr_cache = dir.join("ldr_cache");
     let (alu_doc, alu_out) = load_dn110_alu();
@@ -810,6 +821,7 @@ fn p0a_nested_subassemblies_patterns_mirrors_bom_and_leaf_ids() {
 
 #[test]
 fn p0a_assembly_drawing_svg_pdf_dxf_and_checked_mass_vs_geometry_exports() {
+    let _cache_guard = lock_global_cache_test();
     let dir = temp_lab_dir("drawing_and_exports");
     let (alu_doc, alu_out) = load_dn110_alu();
     let alu_solid = alu_out.solid.as_ref().expect("DN110 solid");
@@ -1000,6 +1012,7 @@ fn p0a_assembly_drawing_svg_pdf_dxf_and_checked_mass_vs_geometry_exports() {
 
 #[test]
 fn p1b_content_bound_step_cache_same_size_same_mtime_concurrent_swap_and_warm_hit() {
+    let _cache_guard = lock_global_cache_test();
     let dir = temp_lab_dir("p1b_content_cache");
     let ldr_cache = dir.join("ldr_cache");
 
@@ -1267,6 +1280,7 @@ fn p1b_content_bound_step_cache_same_size_same_mtime_concurrent_swap_and_warm_hi
 
 #[test]
 fn c19c4_case_a_embedded_native_dn110_override_clear_and_drawing_invalidation() {
+    let _cache_guard = lock_global_cache_test();
     let dir = temp_lab_dir("c19c4_case_a");
     let ldr_cache = dir.join("ldr_cache");
     let (alu_doc, alu_out) = load_dn110_alu();
@@ -1466,6 +1480,7 @@ fn c19c4_case_a_embedded_native_dn110_override_clear_and_drawing_invalidation() 
 
 #[test]
 fn c19c4_case_b_embedded_plain_step_override_clear_and_fail_closed_exports() {
+    let _cache_guard = lock_global_cache_test();
     let dir = temp_lab_dir("c19c4_case_b");
     let ldr_cache = dir.join("ldr_cache");
     let (_alu_doc, alu_out) = load_dn110_alu();
@@ -1688,6 +1703,7 @@ fn c19c4_case_b_embedded_plain_step_override_clear_and_fail_closed_exports() {
 
 #[test]
 fn c19c4_case_a_and_b_all_three_modes_hcasm_roundtrip_subassembly_reparent_and_compact_snapshot() {
+    let _cache_guard = lock_global_cache_test();
     let dir = temp_lab_dir("c19c4_downstream_matrix");
     let ldr_cache = dir.join("ldr_cache");
     let (alu_doc, alu_out) = load_dn110_alu();
@@ -2047,6 +2063,7 @@ fn c19c4_case_a_and_b_all_three_modes_hcasm_roundtrip_subassembly_reparent_and_c
 
 #[test]
 fn c19c4_linked_embedded_unbound_override_hardening_source_drift_and_legacy_mutated_hcasm() {
+    let _cache_guard = lock_global_cache_test();
     let dir = temp_lab_dir("c19c4_hardening_drift_legacy");
     let ldr_cache = dir.join("ldr_cache");
     let (alu_doc, alu_out) = load_dn110_alu();

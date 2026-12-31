@@ -2569,17 +2569,16 @@ fn compute_sheet_table_geometry(
     let title_block = SheetRect::from_xywh(tb_x, tb_y, tb_w, tb_h);
 
     let mut right_top = tb_y;
+    let min_right_table_y = by + 11.5 + 22.0;
     let bom_row_h = 4.4;
     let bom_table = if !cfg.bom_items.is_empty() {
         let bom_h = bom_row_h * (cfg.bom_items.len() as f64 + 1.0);
-        let bom_y = (right_top - bom_h - 1.5).max(by + 11.0);
+        let max_bom_h = (right_top - min_right_table_y - 1.5).max(bom_row_h * 2.0);
+        let eff_h = bom_h.min(max_bom_h);
+        let bom_y = (right_top - eff_h - 1.5).max(by + 11.0);
+        let final_h = eff_h.min((right_top - bom_y - 1.0).max(bom_row_h));
         right_top = bom_y;
-        Some(SheetRect::from_xywh(
-            tb_x,
-            bom_y,
-            tb_w,
-            bom_h.min(tb_y - bom_y - 1.0).max(bom_row_h),
-        ))
+        Some(SheetRect::from_xywh(tb_x, bom_y, tb_w, final_h))
     } else {
         None
     };
@@ -2587,11 +2586,12 @@ fn compute_sheet_table_geometry(
     let hole_row_h = 3.8;
     let hole_table = if cfg.show_hole_table && hole_count > 0 {
         let ht_h = hole_row_h * (hole_count as f64 + 2.0);
-        let max_ht_h = (right_top - (by + 12.0) - 1.5).max(hole_row_h * 2.0);
+        let max_ht_h = (right_top - min_right_table_y - 1.5).max(hole_row_h * 2.0);
         let eff_h = ht_h.min(max_ht_h);
         let ht_y = (right_top - eff_h - 1.5).max(by + 11.0);
+        let final_h = eff_h.min((right_top - ht_y - 1.0).max(hole_row_h * 2.0));
         right_top = ht_y;
-        Some(SheetRect::from_xywh(tb_x, ht_y, tb_w, eff_h))
+        Some(SheetRect::from_xywh(tb_x, ht_y, tb_w, final_h))
     } else {
         None
     };
@@ -4334,7 +4334,7 @@ impl Default for DrawingDocument {
             auxiliary_views: Vec::new(),
             offset_sections: Vec::new(),
             broken_views: Vec::new(),
-            show_hole_table: false,
+            show_hole_table: true,
             show_hidden_lines: true,
             include_section_view: true,
             surface_finish: default_surface_finish(),
@@ -5123,10 +5123,10 @@ pub fn generate_drawing_with_tnp(
     let right_col_x_max = (table_geom.border.x_max - 4.0).max(right_col_x_min + 40.0);
     let left_col_w = (left_col_x_max - left_col_x_min).max(30.0);
     let right_col_w = (right_col_x_max - right_col_x_min).max(30.0);
-    let left_col_y_max = (table_geom.left_stack_top_y - 3.0).max(view_top + 36.0);
-    let right_col_y_max = (table_geom.right_stack_top_y - 3.0).max(view_top + 36.0);
-    let left_col_h = (left_col_y_max - view_top).max(36.0);
-    let right_col_h = (right_col_y_max - view_top).max(36.0);
+    let left_col_y_max = (table_geom.left_stack_top_y - 3.0).max(view_top + 16.0);
+    let right_col_y_max = (table_geom.right_stack_top_y - 3.0).max(view_top + 16.0);
+    let left_col_h = (left_col_y_max - view_top).max(16.0);
+    let right_col_h = (right_col_y_max - view_top).max(16.0);
 
     let span_of = |h: &HlrView2D| -> (f64, f64) {
         ((h.max_x - h.min_x).max(1.0), (h.max_y - h.min_y).max(1.0))
@@ -6229,9 +6229,100 @@ struct ProjectedThreadSymbol {
     cx_mm: f64,
     cy_mm: f64,
     r_arc_mm: f64,
+    anchor_x_mm: f64,
+    anchor_y_mm: f64,
     leader_x_mm: f64,
     leader_y_mm: f64,
+    leader_bar_end_x_mm: f64,
+    callout: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ProjectedBoltCircleCallout {
+    anchor_x_mm: f64,
+    anchor_y_mm: f64,
+    leader_x_mm: f64,
+    leader_y_mm: f64,
+    leader_bar_end_x_mm: f64,
     callout: String,
+}
+
+/// Formats a thread designation for crisp ISO drawing display (`M12x1.5` -> `M12×1.5`,
+/// preserving `M8`, `M10`, `M12`, `G1/4`, and appending ` LH` for left-hand threads).
+fn format_thread_callout_label(designation: &str, left_hand: bool) -> String {
+    let trimmed = designation.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut formatted = String::with_capacity(trimmed.len() + 4);
+    for (i, &ch) in chars.iter().enumerate() {
+        let prev_digit = i > 0 && chars[i - 1].is_ascii_digit();
+        let next_digit = i + 1 < chars.len() && chars[i + 1].is_ascii_digit();
+        if (ch == 'x' || ch == 'X') && prev_digit && next_digit {
+            formatted.push('×');
+        } else {
+            formatted.push(ch);
+        }
+    }
+    if left_hand && !formatted.to_ascii_uppercase().ends_with("LH") {
+        formatted.push_str(" LH");
+    }
+    formatted
+}
+
+/// Formats a millimeter value cleanly (`88.0` -> `"88"`, `10.5` -> `"10.5"`).
+fn format_clean_mm(val: f64) -> String {
+    if !val.is_finite() {
+        return "0".to_string();
+    }
+    let rounded = val.round();
+    if (val - rounded).abs() < 0.05 {
+        format!("{rounded:.0}")
+    } else {
+        format!("{val:.1}")
+    }
+}
+
+/// Computes a non-overlapping outward leader & horizontal text shelf for a grouped bolt-circle
+/// callout (placed cleanly in the lower-right quadrant opposite the upper-right `LK Ø...` label,
+/// clamped strictly inside the drawing border and away from tables).
+fn compute_bolt_circle_leader(
+    v: &DrawingViewSheet,
+    hole_center: [f64; 2],
+    r_hole_sheet: f64,
+    ring_center: [f64; 2],
+    label: &str,
+    table_geom: &SheetTableGeometry,
+) -> (f64, f64, f64, f64, f64) {
+    let w_mm = (v.hlr.max_x - v.hlr.min_x).max(0.0) * v.scale;
+    let dx = hole_center[0] - ring_center[0];
+    let dy = hole_center[1] - ring_center[1];
+    let dlen = dx.hypot(dy).max(1e-6);
+    let ux = dx / dlen;
+    let uy = dy / dlen;
+    let anchor_x = hole_center[0] + ux * r_hole_sheet;
+    let anchor_y = hole_center[1] + uy * r_hole_sheet;
+
+    let bar_w = (label.chars().count() as f64 * 1.42).clamp(14.0, 32.0);
+    let in_left_col = v.center_mm[0] < table_geom.title_block.x_min;
+    let col_x_min = table_geom.border.x_min + 2.5;
+    let col_x_max = if in_left_col {
+        (table_geom.title_block.x_min - 2.5).max(col_x_min + 24.0)
+    } else {
+        (table_geom.border.x_max - 2.5).max(col_x_min + 24.0)
+    };
+    let col_y_min = table_geom.border.y_min + 13.5;
+    let col_y_max = if in_left_col {
+        (table_geom.left_stack_top_y - 2.5).max(col_y_min + 6.0)
+    } else {
+        (table_geom.right_stack_top_y - 2.5).max(col_y_min + 6.0)
+    };
+
+    let desired_x = (v.center_mm[0] + w_mm * 0.5 + 2.5).max(anchor_x + 4.0);
+    let max_elbow_x = (col_x_max - bar_w - 0.5).max(col_x_min);
+    let leader_x = safe_clamp(desired_x, col_x_min, max_elbow_x);
+    let desired_y = anchor_y + 3.5;
+    let leader_y = safe_clamp(desired_y, col_y_min, col_y_max);
+    let bar_end_x = (leader_x + bar_w).min(col_x_max);
+    (anchor_x, anchor_y, leader_x, leader_y, bar_end_x)
 }
 
 /// Returns `(view_dir, hlr_x_axis, hlr_y_axis)` matching OCCT `HLRAlgo_Projector` in `project_hlr_view`.
@@ -6249,16 +6340,21 @@ fn projected_threads_for_view(
     v: &DrawingViewSheet,
     threads: &[DetectedThread],
     broken_views: &[BrokenViewSpec],
+    table_geom: &SheetTableGeometry,
 ) -> Vec<ProjectedThreadSymbol> {
     let Some((vdir, xax, yax)) = orthogonal_view_frame(&v.name) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    for (idx, th) in threads
-        .iter()
-        .filter(|th| th.is_authoritative())
-        .enumerate()
-    {
+    struct RawProjectedThread {
+        cx_mm: f64,
+        cy_mm: f64,
+        r_arc_mm: f64,
+        callout_base: String,
+        is_internal: bool,
+    }
+
+    let mut raw: Vec<RawProjectedThread> = Vec::new();
+    for th in threads.iter().filter(|th| th.is_authoritative()) {
         let len = (th.axis_dir[0].powi(2) + th.axis_dir[1].powi(2) + th.axis_dir[2].powi(2)).sqrt();
         if len < 1e-9 {
             continue;
@@ -6291,24 +6387,242 @@ fn projected_threads_for_view(
                 })
         };
         let r_arc_mm = (arc_dia_mm * 0.5 * v.scale).max(1.2);
-        let spread = ((idx % 4) as f64) * 3.8;
-        let leader_x_mm = cx_mm + r_arc_mm + 5.5 + spread;
-        let leader_y_mm = cy_mm - r_arc_mm - 4.0 - spread * 0.6;
-        let callout = if th.left_hand && !th.designation.to_ascii_uppercase().ends_with("LH") {
-            format!("{} LH", th.designation.trim())
-        } else {
-            th.designation.trim().to_string()
-        };
-        out.push(ProjectedThreadSymbol {
+        let callout_base = format_thread_callout_label(&th.designation, th.left_hand);
+        raw.push(RawProjectedThread {
             cx_mm,
             cy_mm,
             r_arc_mm,
-            leader_x_mm,
-            leader_y_mm,
-            callout,
+            callout_base,
+            is_internal: th.is_internal,
         });
     }
-    out
+
+    // Group co-radial equal-designation internal threads (`>= 3` on a common pitch circle) into
+    // ONE crisp grouped bolt-circle callout (`6× M12×1.5 (TK Ø88)`) while keeping DIN ISO 6410-1
+    // thin 270° (3/4) thread arcs on EVERY individual threaded circle.
+    let mut grouped = vec![false; raw.len()];
+    let mut out: Vec<Option<ProjectedThreadSymbol>> = vec![None; raw.len()];
+
+    for i in 0..raw.len() {
+        if grouped[i] || !raw[i].is_internal {
+            continue;
+        }
+        let desig = raw[i].callout_base.as_str();
+        let members: Vec<usize> = (i..raw.len())
+            .filter(|&j| !grouped[j] && raw[j].is_internal && raw[j].callout_base == desig)
+            .collect();
+        if members.len() < 3 {
+            continue;
+        }
+        let ring_cx = members.iter().map(|&k| raw[k].cx_mm).sum::<f64>() / (members.len() as f64);
+        let ring_cy = members.iter().map(|&k| raw[k].cy_mm).sum::<f64>() / (members.len() as f64);
+        let radii: Vec<f64> = members
+            .iter()
+            .map(|&k| (raw[k].cx_mm - ring_cx).hypot(raw[k].cy_mm - ring_cy))
+            .collect();
+        let r_mean = radii.iter().sum::<f64>() / (radii.len() as f64);
+        if r_mean > 3.0
+            && radii
+                .iter()
+                .all(|&r| (r - r_mean).abs() <= (r_mean * 0.03).max(0.5))
+        {
+            let pcd_3d = (2.0 * r_mean / v.scale.max(1e-6)).max(1.0);
+            let grouped_label = format!(
+                "{}× {} (TK Ø{})",
+                members.len(),
+                desig,
+                format_clean_mm(pcd_3d)
+            );
+            // Pick the lower-rightmost hole on the bolt circle so the leader points cleanly
+            // into open whitespace opposite the upper-right `LK Ø...` pitch-circle label.
+            let rep_idx = members
+                .iter()
+                .copied()
+                .max_by(|&a, &b| {
+                    let sa = (raw[a].cx_mm - ring_cx) * 0.82 + (raw[a].cy_mm - ring_cy) * 0.57;
+                    let sb = (raw[b].cx_mm - ring_cx) * 0.82 + (raw[b].cy_mm - ring_cy) * 0.57;
+                    sa.total_cmp(&sb)
+                })
+                .unwrap_or(members[0]);
+
+            for &k in &members {
+                grouped[k] = true;
+                let item = &raw[k];
+                if k == rep_idx {
+                    let (ax, ay, lx, ly, bar_end) = compute_bolt_circle_leader(
+                        v,
+                        [item.cx_mm, item.cy_mm],
+                        item.r_arc_mm,
+                        [ring_cx, ring_cy],
+                        &grouped_label,
+                        table_geom,
+                    );
+                    out[k] = Some(ProjectedThreadSymbol {
+                        cx_mm: item.cx_mm,
+                        cy_mm: item.cy_mm,
+                        r_arc_mm: item.r_arc_mm,
+                        anchor_x_mm: ax,
+                        anchor_y_mm: ay,
+                        leader_x_mm: lx,
+                        leader_y_mm: ly,
+                        leader_bar_end_x_mm: bar_end,
+                        callout: Some(grouped_label.clone()),
+                    });
+                } else {
+                    out[k] = Some(ProjectedThreadSymbol {
+                        cx_mm: item.cx_mm,
+                        cy_mm: item.cy_mm,
+                        r_arc_mm: item.r_arc_mm,
+                        anchor_x_mm: item.cx_mm,
+                        anchor_y_mm: item.cy_mm,
+                        leader_x_mm: item.cx_mm,
+                        leader_y_mm: item.cy_mm,
+                        leader_bar_end_x_mm: item.cx_mm,
+                        callout: None,
+                    });
+                }
+            }
+        }
+    }
+
+    // Standalone threads keep crisp individual callouts (`M12`, `M10`, `M12×1.5`, etc.)
+    let mut standalone_idx = 0usize;
+    for (k, item) in raw.iter().enumerate() {
+        if out[k].is_some() {
+            continue;
+        }
+        let spread = ((standalone_idx % 4) as f64) * 3.8;
+        standalone_idx += 1;
+        let ax = item.cx_mm + item.r_arc_mm * std::f64::consts::FRAC_1_SQRT_2;
+        let ay = item.cy_mm - item.r_arc_mm * std::f64::consts::FRAC_1_SQRT_2;
+        let bar_w = (item.callout_base.chars().count() as f64 * 1.45).clamp(9.0, 24.0);
+        let max_x = (table_geom.border.x_max - bar_w - 2.0).max(table_geom.border.x_min + 4.0);
+        let leader_x_mm = safe_clamp(
+            item.cx_mm + item.r_arc_mm + 5.5 + spread,
+            table_geom.border.x_min + 3.0,
+            max_x,
+        );
+        let leader_y_mm = safe_clamp(
+            item.cy_mm - item.r_arc_mm - 4.0 - spread * 0.6,
+            table_geom.border.y_min + 13.0,
+            table_geom.border.y_max - 6.0,
+        );
+        out[k] = Some(ProjectedThreadSymbol {
+            cx_mm: item.cx_mm,
+            cy_mm: item.cy_mm,
+            r_arc_mm: item.r_arc_mm,
+            anchor_x_mm: ax,
+            anchor_y_mm: ay,
+            leader_x_mm,
+            leader_y_mm,
+            leader_bar_end_x_mm: (leader_x_mm + bar_w).min(table_geom.border.x_max - 2.0),
+            callout: Some(item.callout_base.clone()),
+        });
+    }
+
+    out.into_iter().flatten().collect()
+}
+
+/// Detects smooth (unthreaded) bolt circles (`>= 3` co-radial equal-diameter bores with
+/// `thread_label.is_none()`) on orthogonal view `v` and produces ONE crisp grouped leader callout
+/// (`6× Ø10.5 (TK Ø88)`) — NEVER claiming a thread!
+fn projected_smooth_bolt_circles_for_view(
+    v: &DrawingViewSheet,
+    hole_table: &[HoleTableEntry],
+    broken_views: &[BrokenViewSpec],
+    table_geom: &SheetTableGeometry,
+) -> Vec<ProjectedBoltCircleCallout> {
+    if orthogonal_view_frame(&v.name).is_none() {
+        return Vec::new();
+    }
+    struct SmoothHolePt {
+        cx_mm: f64,
+        cy_mm: f64,
+        r_sheet: f64,
+        dia_3d: f64,
+    }
+    let pts: Vec<SmoothHolePt> = hole_table
+        .iter()
+        .filter(|h| h.thread_label.is_none() && h.view_name == v.name)
+        .map(|h| {
+            let (u, w) = remap_uv_for_broken_view(&v.name, h.x_mm, h.y_mm, broken_views);
+            let (cx_mm, cy_mm) = map_view_pt(v, u as f32, w as f32);
+            SmoothHolePt {
+                cx_mm,
+                cy_mm,
+                r_sheet: (h.diameter_mm * 0.5 * v.scale).max(1.0),
+                dia_3d: h.diameter_mm,
+            }
+        })
+        .collect();
+    if pts.len() < 3 {
+        return Vec::new();
+    }
+
+    let mut used = vec![false; pts.len()];
+    let mut callouts = Vec::new();
+    for i in 0..pts.len() {
+        if used[i] {
+            continue;
+        }
+        let d_ref = pts[i].dia_3d;
+        let group: Vec<usize> = (i..pts.len())
+            .filter(|&j| !used[j] && (pts[j].dia_3d - d_ref).abs() < 0.25)
+            .collect();
+        if group.len() < 3 {
+            continue;
+        }
+        let ring_cx = group.iter().map(|&k| pts[k].cx_mm).sum::<f64>() / (group.len() as f64);
+        let ring_cy = group.iter().map(|&k| pts[k].cy_mm).sum::<f64>() / (group.len() as f64);
+        let radii: Vec<f64> = group
+            .iter()
+            .map(|&k| (pts[k].cx_mm - ring_cx).hypot(pts[k].cy_mm - ring_cy))
+            .collect();
+        let r_mean = radii.iter().sum::<f64>() / (radii.len() as f64);
+        if r_mean > 3.0
+            && radii
+                .iter()
+                .all(|&r| (r - r_mean).abs() <= (r_mean * 0.03).max(0.5))
+        {
+            for &k in &group {
+                used[k] = true;
+            }
+            let pcd_3d = (2.0 * r_mean / v.scale.max(1e-6)).max(1.0);
+            let label = format!(
+                "{}× Ø{} (TK Ø{})",
+                group.len(),
+                format_clean_mm(d_ref),
+                format_clean_mm(pcd_3d)
+            );
+            let rep_idx = group
+                .iter()
+                .copied()
+                .max_by(|&a, &b| {
+                    let sa = (pts[a].cx_mm - ring_cx) * 0.82 + (pts[a].cy_mm - ring_cy) * 0.57;
+                    let sb = (pts[b].cx_mm - ring_cx) * 0.82 + (pts[b].cy_mm - ring_cy) * 0.57;
+                    sa.total_cmp(&sb)
+                })
+                .unwrap_or(group[0]);
+            let rep = &pts[rep_idx];
+            let (ax, ay, lx, ly, bar_end) = compute_bolt_circle_leader(
+                v,
+                [rep.cx_mm, rep.cy_mm],
+                rep.r_sheet,
+                [ring_cx, ring_cy],
+                &label,
+                table_geom,
+            );
+            callouts.push(ProjectedBoltCircleCallout {
+                anchor_x_mm: ax,
+                anchor_y_mm: ay,
+                leader_x_mm: lx,
+                leader_y_mm: ly,
+                leader_bar_end_x_mm: bar_end,
+                callout: label,
+            });
+        }
+    }
+    callouts
 }
 
 /// Computes ISO 45-degree section hatch segments in sheet coordinates (`[x0, y0, x1, y1]`)
@@ -6429,6 +6743,9 @@ fn extract_hole_table(
         t_min: f64,
         t_max: f64,
         radius_mm: f64,
+        total_area_mm2: f64,
+        has_closed_circular_edge: bool,
+        face_slices: Vec<(f64, f64, f64)>,
         thread_label: Option<String>,
     }
 
@@ -6460,6 +6777,11 @@ fn extract_hole_table(
         let p0 = add_scaled(axis_ref, dir, t_min);
         let p1 = add_scaled(axis_ref, dir, t_max);
 
+        let face_u_span = if face.cyl_u_span_rad.is_finite() && face.cyl_u_span_rad > 0.0 {
+            face.cyl_u_span_rad.min(std::f64::consts::TAU)
+        } else {
+            0.0
+        };
         let mut merged = false;
         for g in &mut groups {
             if dot3(g.axis_dir, dir).abs() > 0.98
@@ -6475,6 +6797,11 @@ fn extract_hole_table(
                 if ft_min <= g.t_max + 0.5 && ft_max >= g.t_min - 0.5 {
                     g.t_min = g.t_min.min(ft_min);
                     g.t_max = g.t_max.max(ft_max);
+                    if face.area_mm2.is_finite() && face.area_mm2 > 0.0 {
+                        g.total_area_mm2 += face.area_mm2;
+                    }
+                    g.has_closed_circular_edge |= face.has_closed_circular_edge;
+                    g.face_slices.push((ft_min, ft_max, face_u_span));
                     merged = true;
                     break;
                 }
@@ -6487,10 +6814,48 @@ fn extract_hole_table(
                 t_min,
                 t_max,
                 radius_mm: face.radius_mm,
+                total_area_mm2: if face.area_mm2.is_finite() && face.area_mm2 > 0.0 {
+                    face.area_mm2
+                } else {
+                    0.0
+                },
+                has_closed_circular_edge: face.has_closed_circular_edge,
+                face_slices: vec![(t_min, t_max, face_u_span)],
                 thread_label: None,
             });
         }
     }
+
+    // Reject small concave partial-arc corner fillets (e.g. 90° R1.0 keyway corner fillets where
+    // radius <= 2.5 mm, no closed circular boundary edge, and angular wrap < 190°) while
+    // preserving all full bores (including micro-bores with closed circular edges), 2×180° split
+    // through-bores, and larger partial-wall cylindrical notches.
+    groups.retain(|g| {
+        if g.has_closed_circular_edge || g.radius_mm > 2.5 {
+            return true;
+        }
+        let mut max_slice_u_rad = 0.0_f64;
+        for &(a_lo, a_hi, _) in &g.face_slices {
+            let s_mid = 0.5 * (a_lo + a_hi);
+            let mut sum_at_mid = 0.0_f64;
+            for &(b_lo, b_hi, b_u) in &g.face_slices {
+                if s_mid >= b_lo - 0.05 && s_mid <= b_hi + 0.05 {
+                    sum_at_mid += b_u;
+                }
+            }
+            max_slice_u_rad = max_slice_u_rad.max(sum_at_mid);
+        }
+        if max_slice_u_rad > 1e-4 {
+            return max_slice_u_rad.min(std::f64::consts::TAU).to_degrees() >= 190.0;
+        }
+        // Fallback for synthetic metadata-only meshes without `cyl_u_span_rad`
+        let len = (g.t_max - g.t_min).abs();
+        if g.total_area_mm2 <= 1e-6 || len <= 1e-6 || g.radius_mm <= 1e-6 {
+            return true;
+        }
+        let full_area = std::f64::consts::TAU * g.radius_mm * len;
+        g.total_area_mm2 / full_area >= 0.55
+    });
 
     // Match authoritative internal threads to coaxial, axially overlapping cylindrical bores
     for th in detected_threads {
@@ -6560,6 +6925,9 @@ fn extract_hole_table(
                 t_min: -half_l,
                 t_max: half_l,
                 radius_mm: th.nominal_dia_mm * 0.5,
+                total_area_mm2: 0.0,
+                has_closed_circular_edge: true,
+                face_slices: Vec::new(),
                 thread_label: Some(th_lbl),
             });
         }
@@ -6947,6 +7315,15 @@ fn render_drawing_svg_with_stale_banner(
         );
     }
 
+    let table_geom = compute_sheet_table_geometry(
+        sw,
+        sh,
+        &drw.config,
+        drw.hole_table.len(),
+        drw.detected_knurls.len(),
+        drw.pmi_dimensions.len(),
+    );
+
     // Draw each projected HLR view
     for v in &drw.views {
         let w_mm = (v.hlr.max_x - v.hlr.min_x) * v.scale;
@@ -7016,8 +7393,13 @@ fn render_drawing_svg_with_stale_banner(
             let _ = writeln!(svg, r##""/>"##);
         }
 
-        // DIN ISO 6410-1 thin 270-deg (3/4) thread circles + callouts on aligned orthogonal views
-        for ts in projected_threads_for_view(v, &drw.detected_threads, &drw.config.broken_views) {
+        // DIN ISO 6410-1 thin 270-deg (3/4) thread circles + grouped/individual callouts on aligned orthogonal views
+        for ts in projected_threads_for_view(
+            v,
+            &drw.detected_threads,
+            &drw.config.broken_views,
+            &table_geom,
+        ) {
             let x_start = ts.cx_mm + ts.r_arc_mm;
             let y_start = ts.cy_mm;
             let x_end = ts.cx_mm;
@@ -7028,27 +7410,49 @@ fn render_drawing_svg_with_stale_banner(
                 r##"<path fill="none" stroke="#111827" stroke-width="0.20" d="M{x_start:.2} {y_start:.2} A{:.2} {:.2} 0 1 1 {x_end:.2} {y_end:.2}"/>"##,
                 ts.r_arc_mm, ts.r_arc_mm
             );
-            let ax = ts.cx_mm + ts.r_arc_mm * std::f64::consts::FRAC_1_SQRT_2;
-            let ay = ts.cy_mm - ts.r_arc_mm * std::f64::consts::FRAC_1_SQRT_2;
+            if let Some(ref callout) = ts.callout {
+                let _ = writeln!(
+                    svg,
+                    r##"<line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" stroke="#155ec2" stroke-width="0.20"/>"##,
+                    ts.anchor_x_mm, ts.anchor_y_mm, ts.leader_x_mm, ts.leader_y_mm
+                );
+                let _ = writeln!(
+                    svg,
+                    r##"<line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" stroke="#155ec2" stroke-width="0.20"/>"##,
+                    ts.leader_x_mm, ts.leader_y_mm, ts.leader_bar_end_x_mm, ts.leader_y_mm
+                );
+                let _ = writeln!(
+                    svg,
+                    r##"<text x="{:.2}" y="{:.2}" font-size="2.6" font-weight="bold" fill="#155ec2">{}</text>"##,
+                    ts.leader_x_mm + 0.8,
+                    ts.leader_y_mm - 0.8,
+                    escape_xml(callout)
+                );
+            }
+        }
+        // Crisp grouped callout for smooth unthreaded bolt circles (`6× Ø10.5 (TK Ø88)`)
+        for bc in projected_smooth_bolt_circles_for_view(
+            v,
+            &drw.hole_table,
+            &drw.config.broken_views,
+            &table_geom,
+        ) {
             let _ = writeln!(
                 svg,
-                r##"<line x1="{ax:.2}" y1="{ay:.2}" x2="{:.2}" y2="{:.2}" stroke="#155ec2" stroke-width="0.20"/>"##,
-                ts.leader_x_mm, ts.leader_y_mm
+                r##"<line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" stroke="#334155" stroke-width="0.20"/>"##,
+                bc.anchor_x_mm, bc.anchor_y_mm, bc.leader_x_mm, bc.leader_y_mm
             );
             let _ = writeln!(
                 svg,
-                r##"<line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" stroke="#155ec2" stroke-width="0.20"/>"##,
-                ts.leader_x_mm,
-                ts.leader_y_mm,
-                ts.leader_x_mm + 9.0,
-                ts.leader_y_mm
+                r##"<line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" stroke="#334155" stroke-width="0.20"/>"##,
+                bc.leader_x_mm, bc.leader_y_mm, bc.leader_bar_end_x_mm, bc.leader_y_mm
             );
             let _ = writeln!(
                 svg,
-                r##"<text x="{:.2}" y="{:.2}" font-size="2.7" font-weight="bold" fill="#155ec2">{}</text>"##,
-                ts.leader_x_mm + 0.8,
-                ts.leader_y_mm - 0.8,
-                escape_xml(&ts.callout)
+                r##"<text x="{:.2}" y="{:.2}" font-size="2.6" font-weight="bold" fill="#334155">{}</text>"##,
+                bc.leader_x_mm + 0.8,
+                bc.leader_y_mm - 0.8,
+                escape_xml(&bc.callout)
             );
         }
 
@@ -7385,15 +7789,6 @@ fn render_drawing_svg_with_stale_banner(
             escape_xml(d.letter.trim())
         );
     }
-
-    let table_geom = compute_sheet_table_geometry(
-        sw,
-        sh,
-        &drw.config,
-        drw.hole_table.len(),
-        drw.detected_knurls.len(),
-        drw.pmi_dimensions.len(),
-    );
 
     // DIN 82 Knurling surface callouts (RAA / RGE / RBL / RBR)
     if let Some(kn_rect) = table_geom.knurl_table {
@@ -7897,6 +8292,7 @@ fn pdf_escape(s: &str) -> String {
             'Ü' => "Ue",
             'ß' => "ss",
             '–' | '—' => "-",
+            '×' => "x",
             'Ø' => "D",
             '±' => "\\261",
             '°' => "\\260",
@@ -8253,6 +8649,15 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput, stale_banner_detail: Optio
         bh * MM_TO_PT
     );
 
+    let table_geom = compute_sheet_table_geometry(
+        drw.sheet_width_mm,
+        drw.sheet_height_mm,
+        &drw.config,
+        drw.hole_table.len(),
+        drw.detected_knurls.len(),
+        drw.pmi_dimensions.len(),
+    );
+
     // Draw views (centerlines, 45-deg section hatch, hidden lines, visible lines, view titles)
     for v in &drw.views {
         let w_mm = (v.hlr.max_x - v.hlr.min_x) * v.scale;
@@ -8337,9 +8742,13 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput, stale_banner_detail: Optio
             }
         }
 
-        // DIN ISO 6410-1 thin 270-deg (3/4) thread arcs + callouts in PDF
-        let view_threads =
-            projected_threads_for_view(v, &drw.detected_threads, &drw.config.broken_views);
+        // DIN ISO 6410-1 thin 270-deg (3/4) thread arcs + grouped/individual callouts in PDF
+        let view_threads = projected_threads_for_view(
+            v,
+            &drw.detected_threads,
+            &drw.config.broken_views,
+            &table_geom,
+        );
         if !view_threads.is_empty() {
             for ts in &view_threads {
                 let _ = writeln!(content, "0.07 0.09 0.13 RG 0.5 w");
@@ -8363,26 +8772,51 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput, stale_banner_detail: Optio
                         y_pdf(p1y)
                     );
                 }
-                let ax = ts.cx_mm + ts.r_arc_mm * std::f64::consts::FRAC_1_SQRT_2;
-                let ay = ts.cy_mm - ts.r_arc_mm * std::f64::consts::FRAC_1_SQRT_2;
-                let _ = writeln!(
-                    content,
-                    "0.08 0.37 0.76 RG 0.45 w {:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} l S",
-                    x_pdf(ax),
-                    y_pdf(ay),
-                    x_pdf(ts.leader_x_mm),
-                    y_pdf(ts.leader_y_mm),
-                    x_pdf(ts.leader_x_mm + 9.0),
-                    y_pdf(ts.leader_y_mm)
-                );
-                let _ = writeln!(
-                    content,
-                    "BT /F1 7.5 Tf 0.08 0.37 0.76 rg {:.2} {:.2} Td ({}) Tj ET",
-                    x_pdf(ts.leader_x_mm + 0.8),
-                    y_pdf(ts.leader_y_mm - 0.8),
-                    pdf_escape(&ts.callout)
-                );
+                if let Some(ref callout) = ts.callout {
+                    let _ = writeln!(
+                        content,
+                        "0.08 0.37 0.76 RG 0.45 w {:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} l S",
+                        x_pdf(ts.anchor_x_mm),
+                        y_pdf(ts.anchor_y_mm),
+                        x_pdf(ts.leader_x_mm),
+                        y_pdf(ts.leader_y_mm),
+                        x_pdf(ts.leader_bar_end_x_mm),
+                        y_pdf(ts.leader_y_mm)
+                    );
+                    let _ = writeln!(
+                        content,
+                        "BT /F1 7.2 Tf 0.08 0.37 0.76 rg {:.2} {:.2} Td ({}) Tj ET",
+                        x_pdf(ts.leader_x_mm + 0.8),
+                        y_pdf(ts.leader_y_mm - 0.8),
+                        pdf_escape(callout)
+                    );
+                }
             }
+        }
+        // Crisp grouped callout for smooth unthreaded bolt circles in PDF
+        for bc in projected_smooth_bolt_circles_for_view(
+            v,
+            &drw.hole_table,
+            &drw.config.broken_views,
+            &table_geom,
+        ) {
+            let _ = writeln!(
+                content,
+                "0.20 0.25 0.33 RG 0.45 w {:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} l S",
+                x_pdf(bc.anchor_x_mm),
+                y_pdf(bc.anchor_y_mm),
+                x_pdf(bc.leader_x_mm),
+                y_pdf(bc.leader_y_mm),
+                x_pdf(bc.leader_bar_end_x_mm),
+                y_pdf(bc.leader_y_mm)
+            );
+            let _ = writeln!(
+                content,
+                "BT /F1 7.0 Tf 0.20 0.25 0.33 rg {:.2} {:.2} Td ({}) Tj ET",
+                x_pdf(bc.leader_x_mm + 0.8),
+                y_pdf(bc.leader_y_mm - 0.8),
+                pdf_escape(&bc.callout)
+            );
         }
 
         // Automatic ISO (REF) bounding dimensions on front view in lighter slate-gray italic (/F2)
@@ -8696,14 +9130,6 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput, stale_banner_detail: Optio
     }
 
     // Title block with optional TitleBlockTemplate overrides (exact parity with SVG layout)
-    let table_geom = compute_sheet_table_geometry(
-        drw.sheet_width_mm,
-        drw.sheet_height_mm,
-        &drw.config,
-        drw.hole_table.len(),
-        drw.detected_knurls.len(),
-        drw.pmi_dimensions.len(),
-    );
     let (tb_company, tb_standard, _tb_accent_hex, (ar, ag, ab), tb_extras) =
         resolve_title_block(&drw.config);
     let tb_x = table_geom.title_block.x_min;
@@ -9190,6 +9616,7 @@ fn dxf_sanitize(s: &str) -> String {
             'Ü' => out.push_str("Ue"),
             'ß' => out.push_str("ss"),
             '–' | '—' => out.push('-'),
+            '×' => out.push('x'),
             'Ø' => out.push_str("%%c"),
             '±' => out.push_str("%%p"),
             '°' => out.push_str("%%d"),
@@ -9543,8 +9970,13 @@ fn export_drawing_dxf_with_stale_banner(
             }
         }
 
-        // DIN ISO 6410-1 thin 270-deg (3/4) thread arcs (true DXF ARC + TEXT entities)
-        for ts in projected_threads_for_view(v, &drw.detected_threads, &drw.config.broken_views) {
+        // DIN ISO 6410-1 thin 270-deg (3/4) thread arcs (true DXF ARC + grouped/individual TEXT entities)
+        for ts in projected_threads_for_view(
+            v,
+            &drw.detected_threads,
+            &drw.config.broken_views,
+            &table_geom,
+        ) {
             emit_arc(
                 &mut dxf,
                 "THREADS",
@@ -9555,34 +9987,69 @@ fn export_drawing_dxf_with_stale_banner(
                 90.0,
                 360.0,
             );
-            let ax = ts.cx_mm + ts.r_arc_mm * std::f64::consts::FRAC_1_SQRT_2;
-            let ay = ts.cy_mm - ts.r_arc_mm * std::f64::consts::FRAC_1_SQRT_2;
+            if let Some(ref callout) = ts.callout {
+                emit_line(
+                    &mut dxf,
+                    "THREADS",
+                    5,
+                    ts.anchor_x_mm,
+                    ts.anchor_y_mm,
+                    ts.leader_x_mm,
+                    ts.leader_y_mm,
+                );
+                emit_line(
+                    &mut dxf,
+                    "THREADS",
+                    5,
+                    ts.leader_x_mm,
+                    ts.leader_y_mm,
+                    ts.leader_bar_end_x_mm,
+                    ts.leader_y_mm,
+                );
+                emit_text(
+                    &mut dxf,
+                    "THREADS",
+                    5,
+                    ts.leader_x_mm + 0.8,
+                    ts.leader_y_mm - 0.8,
+                    2.5,
+                    callout,
+                );
+            }
+        }
+        // Crisp grouped callout for smooth unthreaded bolt circles (DIMENSIONS layer, NEVER THREADS!)
+        for bc in projected_smooth_bolt_circles_for_view(
+            v,
+            &drw.hole_table,
+            &drw.config.broken_views,
+            &table_geom,
+        ) {
             emit_line(
                 &mut dxf,
-                "THREADS",
-                5,
-                ax,
-                ay,
-                ts.leader_x_mm,
-                ts.leader_y_mm,
+                "DIMENSIONS",
+                7,
+                bc.anchor_x_mm,
+                bc.anchor_y_mm,
+                bc.leader_x_mm,
+                bc.leader_y_mm,
             );
             emit_line(
                 &mut dxf,
-                "THREADS",
-                5,
-                ts.leader_x_mm,
-                ts.leader_y_mm,
-                ts.leader_x_mm + 9.0,
-                ts.leader_y_mm,
+                "DIMENSIONS",
+                7,
+                bc.leader_x_mm,
+                bc.leader_y_mm,
+                bc.leader_bar_end_x_mm,
+                bc.leader_y_mm,
             );
             emit_text(
                 &mut dxf,
-                "THREADS",
-                5,
-                ts.leader_x_mm + 0.8,
-                ts.leader_y_mm - 0.8,
-                2.6,
-                &ts.callout,
+                "DIMENSIONS",
+                7,
+                bc.leader_x_mm + 0.8,
+                bc.leader_y_mm - 0.8,
+                2.5,
+                &bc.callout,
             );
         }
 

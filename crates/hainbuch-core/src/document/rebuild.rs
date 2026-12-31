@@ -12,9 +12,17 @@ fn compute_feature_chain_hash_live(
     feat: &FeatureNode,
     tnp_faces: Option<&[crate::tnp::TnpFaceKey]>,
     tnp_edges: Option<&[crate::tnp::TnpEdgeKey]>,
+    pattern_thread: Option<&PatternThreadSpec>,
     is_blocked: bool,
 ) -> Option<u64> {
-    let base = compute_feature_chain_hash(prev_hash, feat, tnp_faces, tnp_edges, is_blocked)?;
+    let base = compute_feature_chain_hash(
+        prev_hash,
+        feat,
+        tnp_faces,
+        tnp_edges,
+        pattern_thread,
+        is_blocked,
+    )?;
     if let FeatureKind::ImportedStep { path } = &feat.kind {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         base.hash(&mut hasher);
@@ -209,6 +217,7 @@ impl PartDocument {
                                 feat,
                                 self.tnp_face_refs.get(&feat.id).map(Vec::as_slice),
                                 self.tnp_edge_refs.get(&feat.id).map(Vec::as_slice),
+                                self.pattern_threads.get(&feat.id),
                                 prep.blocked_features.contains(&feat.id),
                             )
                         });
@@ -264,6 +273,7 @@ impl PartDocument {
                         feat,
                         self.tnp_face_refs.get(&feat.id).map(Vec::as_slice),
                         self.tnp_edge_refs.get(&feat.id).map(Vec::as_slice),
+                        self.pattern_threads.get(&feat.id),
                         prep.blocked_features.contains(&feat.id),
                     )
                 });
@@ -333,6 +343,7 @@ impl PartDocument {
                         feat,
                         self.tnp_face_refs.get(&feat.id).map(Vec::as_slice),
                         self.tnp_edge_refs.get(&feat.id).map(Vec::as_slice),
+                        self.pattern_threads.get(&feat.id),
                         prep.blocked_features.contains(&feat.id),
                     )
                 });
@@ -409,6 +420,7 @@ impl PartDocument {
                         feat,
                         self.tnp_face_refs.get(&feat.id).map(Vec::as_slice),
                         self.tnp_edge_refs.get(&feat.id).map(Vec::as_slice),
+                        self.pattern_threads.get(&feat.id),
                         prep.blocked_features.contains(&feat.id),
                     )
                 });
@@ -479,6 +491,7 @@ impl PartDocument {
             &blocked_features,
             &self.tnp_face_refs,
             &self.tnp_edge_refs,
+            &self.pattern_threads,
         );
 
         if cancel.is_some() {
@@ -503,7 +516,11 @@ impl PartDocument {
         ) = if let Some(c) = cache.as_deref_mut() {
             if is_cancelled() {
                 (
-                    EvalState::new(self.tnp_face_refs.clone(), self.tnp_edge_refs.clone()),
+                    EvalState::new(
+                        self.tnp_face_refs.clone(),
+                        self.tnp_edge_refs.clone(),
+                        self.pattern_threads.clone(),
+                    ),
                     Vec::new(),
                     0,
                     0,
@@ -521,6 +538,7 @@ impl PartDocument {
                             feat,
                             self.tnp_face_refs.get(&feat.id).map(Vec::as_slice),
                             self.tnp_edge_refs.get(&feat.id).map(Vec::as_slice),
+                            self.pattern_threads.get(&feat.id),
                             blocked_features.contains(&feat.id),
                         )
                     });
@@ -541,7 +559,11 @@ impl PartDocument {
                 // Find nearest retained snapshot <= k.min(limit) (supports byte-budgeted prefix eviction!).
                 let max_resume = k.min(limit);
                 let mut start = 0usize;
-                let mut st = EvalState::new(self.tnp_face_refs.clone(), self.tnp_edge_refs.clone());
+                let mut st = EvalState::new(
+                    self.tnp_face_refs.clone(),
+                    self.tnp_edge_refs.clone(),
+                    self.pattern_threads.clone(),
+                );
                 if max_resume > 0 {
                     if let Some(snap_idx) =
                         c.entries[..max_resume].iter().rposition(|e| e.is_some())
@@ -551,6 +573,7 @@ impl PartDocument {
                                 Ok(mut cloned) => {
                                     cloned.tnp_face_refs = self.tnp_face_refs.clone();
                                     cloned.tnp_edge_refs = self.tnp_edge_refs.clone();
+                                    cloned.pattern_threads = self.pattern_threads.clone();
                                     start = snap_idx + 1;
                                     st = cloned;
                                 }
@@ -710,7 +733,11 @@ impl PartDocument {
                 )
             }
         } else {
-            let mut st = EvalState::new(self.tnp_face_refs.clone(), self.tnp_edge_refs.clone());
+            let mut st = EvalState::new(
+                self.tnp_face_refs.clone(),
+                self.tnp_edge_refs.clone(),
+                self.pattern_threads.clone(),
+            );
             let mut timings = Vec::with_capacity(limit);
             let mut eval_count = 0usize;
             let mut aborted = false;
@@ -1102,6 +1129,7 @@ impl PartDocument {
             &blocked_features,
             &self.tnp_face_refs,
             &self.tnp_edge_refs,
+            &self.pattern_threads,
         );
 
         let mut staged = crate::eval::StagedCacheCommit {
@@ -1161,7 +1189,11 @@ impl PartDocument {
 
         if is_cancelled() {
             return make_cancelled(
-                EvalState::new(self.tnp_face_refs.clone(), self.tnp_edge_refs.clone()),
+                EvalState::new(
+                    self.tnp_face_refs.clone(),
+                    self.tnp_edge_refs.clone(),
+                    self.pattern_threads.clone(),
+                ),
                 Vec::new(),
                 0,
                 0,
@@ -1183,6 +1215,7 @@ impl PartDocument {
                     feat,
                     self.tnp_face_refs.get(&feat.id).map(Vec::as_slice),
                     self.tnp_edge_refs.get(&feat.id).map(Vec::as_slice),
+                    self.pattern_threads.get(&feat.id),
                     blocked_features.contains(&feat.id),
                 )
             });
@@ -1201,7 +1234,11 @@ impl PartDocument {
 
         let max_resume = k.min(limit);
         let mut start = 0usize;
-        let mut state = EvalState::new(self.tnp_face_refs.clone(), self.tnp_edge_refs.clone());
+        let mut state = EvalState::new(
+            self.tnp_face_refs.clone(),
+            self.tnp_edge_refs.clone(),
+            self.pattern_threads.clone(),
+        );
         let mut virtual_len = k;
         if max_resume > 0 {
             if let Some(snap_idx) = base_cache.entries[..max_resume]
@@ -1213,6 +1250,7 @@ impl PartDocument {
                         Ok(mut cloned) => {
                             cloned.tnp_face_refs = self.tnp_face_refs.clone();
                             cloned.tnp_edge_refs = self.tnp_edge_refs.clone();
+                            cloned.pattern_threads = self.pattern_threads.clone();
                             start = snap_idx + 1;
                             state = cloned;
                         }

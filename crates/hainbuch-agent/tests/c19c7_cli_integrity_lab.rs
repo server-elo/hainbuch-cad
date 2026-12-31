@@ -1187,7 +1187,7 @@ fn bug20_all_six_cli_honesty_and_consistency_fixes() {
     );
     assert_eq!(
         expected_ver,
-        "hainbuch-cli 19.4.0 (Zyklus 19C7 / v19.25.12-Kandidat)"
+        "hainbuch-cli 19.4.0 (Zyklus 19C8 / v19.25.13-Kandidat)"
     );
     for flag in ["--version", "-V"] {
         let out_v = run_cli(&[flag], ws.path());

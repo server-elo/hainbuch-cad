@@ -36,14 +36,73 @@ use hainbuch_core::fem::{
     resolve_gmsh_solver_report, resolve_gmsh_solver_report_uncached,
     validate_opt_fem_grid_resolution, validate_opt_modal_num_modes, BoundarySide, FemMesherKind,
 };
+use hainbuch_core::threads::lookup_thread_spec;
 use hainbuch_core::tolerance_scan::{
     detect_calculix_solver_verified, refresh_calculix_solver_verified,
 };
 use hainbuch_core::verify::OverallEngineeringVerdict;
+use hainbuch_core::FeatureKind;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CliOutputMode {
+    Human,
+    Json,
+}
+
+#[derive(Debug, Clone)]
+struct GlobalCliOptions {
+    workspace_root: Option<PathBuf>,
+    output_mode: CliOutputMode,
+    explicit_output_override: bool,
+}
+
+#[derive(Debug)]
+enum GlobalFlagError {
+    Standard(ToolResult),
+    UsageConflict(ToolResult),
+}
+
+fn resolve_cli_output_mode(
+    cli_json: bool,
+    cli_human: bool,
+    env_fmt: Option<&str>,
+    stdout_is_tty: bool,
+) -> Result<CliOutputMode, String> {
+    if cli_json && cli_human {
+        return Err(
+            "Konflikt: '--json' kann nicht gleichzeitig mit '--human', '--summary' oder '--short' verwendet werden."
+                .to_string(),
+        );
+    }
+    if cli_json {
+        return Ok(CliOutputMode::Json);
+    }
+    if cli_human {
+        return Ok(CliOutputMode::Human);
+    }
+    if let Some(raw) = env_fmt {
+        let norm = raw.trim().to_ascii_lowercase();
+        if !norm.is_empty() {
+            return match norm.as_str() {
+                "human" | "summary" | "short" => Ok(CliOutputMode::Human),
+                "json" => Ok(CliOutputMode::Json),
+                _ => Err(format!(
+                    "Ungueltiger Wert '{raw}' fuer HAINBUCH_CLI_FORMAT (erwartet: human | summary | short | json)."
+                )),
+            };
+        }
+    }
+    if stdout_is_tty {
+        Ok(CliOutputMode::Human)
+    } else {
+        Ok(CliOutputMode::Json)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ValueDomain {
@@ -407,13 +466,34 @@ fn parse_command_args(spec: &CommandSpec, tokens: &[String]) -> Result<ParseOutc
 
 const SPEC_NEW: CommandSpec = CommandSpec {
     name: "new",
-    usage: "hainbuch-cli new <out.hcad|.hcproj> [--template empty|sample_flange] [--name NAME] [--material 42CrMo4|6061|...]",
+    usage: "hainbuch-cli new <out.hcad|.hcproj> [--template empty|flange|sample_flange] [--thread M12x1.5] [--3d] [--name NAME] [--material 42CrMo4|6061|...]",
     min_positionals: 1,
     max_positionals: 1,
     flags: &[
         FlagSpec::val("--template"),
+        FlagSpec::val("--thread"),
+        FlagSpec::bool("--3d"),
         FlagSpec::val("--name"),
         FlagSpec::val("--material"),
+    ],
+};
+
+const SPEC_ADD_THREAD: CommandSpec = CommandSpec {
+    name: "add-thread",
+    usage: "hainbuch-cli add-thread <file.hcad|.hcproj> --thread <M12x1.5> [--feature-id N | --bcd MM --count N | --x MM --y MM] [--depth MM | --through] [--3d] [--out <out.hcad|.hcproj>]",
+    min_positionals: 1,
+    max_positionals: 1,
+    flags: &[
+        FlagSpec::val("--thread"),
+        FlagSpec::num("--feature-id"),
+        FlagSpec::num("--bcd"),
+        FlagSpec::num("--count"),
+        FlagSpec::num("--x"),
+        FlagSpec::num("--y"),
+        FlagSpec::num("--depth"),
+        FlagSpec::bool("--through"),
+        FlagSpec::bool("--3d"),
+        FlagSpec::val("--out"),
     ],
 };
 
@@ -625,7 +705,7 @@ const SPEC_CAM: CommandSpec = CommandSpec {
 
 const SPEC_FEM: CommandSpec = CommandSpec {
     name: "fem",
-    usage: "hainbuch-cli fem <file.hcad|.hcproj|.step> [--material MAT] [--confirm-linked-source-refresh] [--mesher auto|tet4|tet10|hex8] [--res 4] [--analysis-type static|thermal|buckling|thermomechanical] [--adaptive] [--fixed bottom] [--load top] [--fx 0] [--fy -5000] [--fz 0]",
+    usage: "hainbuch-cli fem <file.hcad|.hcproj|.step> [--material MAT] [--confirm-linked-source-refresh] [--mesher auto|native|tet4|tet10|hex8] [--res 4] [--analysis-type static|thermal|buckling|thermomechanical] [--adaptive] [--fixed bottom] [--load top] [--fx 0] [--fy -5000] [--fz 0]",
     min_positionals: 1,
     max_positionals: 1,
     flags: &[
@@ -645,7 +725,7 @@ const SPEC_FEM: CommandSpec = CommandSpec {
 
 const SPEC_MODAL: CommandSpec = CommandSpec {
     name: "modal",
-    usage: "hainbuch-cli modal <file.hcad|.hcproj|.step> [--material MAT] [--confirm-linked-source-refresh] [--modes 4] [--mesher auto|tet4|tet10|hex8] [--res 4] [--fixed bottom] [--campbell] [--campbell-only] [--operating-rpm 8000] [--max-rpm 24000] [--damping 0.02] [--anisotropy 1.0] [--unbalance 0]",
+    usage: "hainbuch-cli modal <file.hcad|.hcproj|.step> [--material MAT] [--confirm-linked-source-refresh] [--modes 4] [--mesher auto|native|tet4|tet10|hex8] [--res 4] [--fixed bottom] [--campbell] [--campbell-only] [--operating-rpm 8000] [--max-rpm 24000] [--damping 0.02] [--anisotropy 1.0] [--unbalance 0]",
     min_positionals: 1,
     max_positionals: 1,
     flags: &[
@@ -667,10 +747,14 @@ const SPEC_MODAL: CommandSpec = CommandSpec {
 
 const SPEC_DRAWING: CommandSpec = CommandSpec {
     name: "drawing",
-    usage: "hainbuch-cli drawing <file.hcad|.hcproj|.hcasm> <out.svg|.pdf|.dxf> [--sheet A4|A3]",
+    usage: "hainbuch-cli drawing <file.hcad|.hcproj|.hcasm> <out.svg|.pdf|.dxf> [--sheet A4|A3|A2|A1|A0] [--hole-table] [--no-hole-table]",
     min_positionals: 2,
     max_positionals: 2,
-    flags: &[FlagSpec::val("--sheet")],
+    flags: &[
+        FlagSpec::val("--sheet"),
+        FlagSpec::bool("--hole-table"),
+        FlagSpec::bool("--no-hole-table"),
+    ],
 };
 
 const SPEC_ASSEMBLY: CommandSpec = CommandSpec {
@@ -744,6 +828,7 @@ const SPEC_BATCH: CommandSpec = CommandSpec {
 
 const ALL_SPECS: &[&CommandSpec] = &[
     &SPEC_NEW,
+    &SPEC_ADD_THREAD,
     &SPEC_INSPECT,
     &SPEC_TOPOLOGY,
     &SPEC_RENDER,
@@ -820,7 +905,11 @@ fn validate_mesher(raw: &str) -> Result<(), ToolResult> {
     FemMesherKind::parse_strict(raw).map(|_| ()).map_err(|msg| {
         ToolResult::err(
             msg,
-            json!({ "flag": "--mesher", "value": raw, "valid": ["auto", "tet4", "tet10", "hex8"] }),
+            json!({
+                "flag": "--mesher",
+                "value": raw,
+                "valid": ["auto", "native", "builtin", "native_tet10", "builtin_tet10", "tet4", "tet10", "hex8"]
+            }),
         )
     })
 }
@@ -1308,19 +1397,896 @@ fn print_json_payload(payload: &Value) {
     );
 }
 
-fn print_result(res: &ToolResult) -> ExitCode {
-    print_json_payload(&res.payload);
-    evaluate_standard_exit_code(res)
+fn sanitize_human_text(raw: &str, max_chars: usize) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(max_chars + 4));
+    let mut prev_ws = false;
+    for ch in raw.chars() {
+        let mapped = match ch {
+            '{' => '(',
+            '}' => ')',
+            '\n' | '\r' | '\t' => ' ',
+            other => other,
+        };
+        if mapped == ' ' {
+            if !prev_ws && !cleaned.is_empty() {
+                cleaned.push(' ');
+            }
+            prev_ws = true;
+        } else {
+            cleaned.push(mapped);
+            prev_ws = false;
+        }
+        if cleaned.chars().count() >= max_chars {
+            cleaned.push_str("...");
+            break;
+        }
+    }
+    cleaned.trim().to_string()
 }
 
-fn print_verify_result(res: &ToolResult) -> ExitCode {
-    print_json_payload(&res.payload);
-    evaluate_verify_exit_code(res)
+fn format_bytes_human(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
 }
 
-fn print_cam_result(res: &ToolResult) -> ExitCode {
-    print_json_payload(&res.payload);
-    evaluate_cam_exit_code(res)
+fn format_bbox_human(bbox: [f64; 3]) -> String {
+    let [dx, dy, dz] = bbox;
+    if dx <= 0.0 && dy <= 0.0 && dz <= 0.0 {
+        return "leer".to_string();
+    }
+    if (dx - dz).abs() < 0.25 && dx > 0.1 && dy > 0.1 {
+        format!("{dx:.0}×{dy:.0} mm (Ø{dx:.0} × H{dy:.0} mm)")
+    } else {
+        format!("{dx:.1}×{dy:.1}×{dz:.1} mm")
+    }
+}
+
+fn extract_bbox_from_payload(payload: &Value) -> Option<[f64; 3]> {
+    if let Some(arr) = payload
+        .get("bbox_size_mm")
+        .or_else(|| payload.get("part_bbox_mm"))
+        .and_then(Value::as_array)
+    {
+        if arr.len() == 3 {
+            let x = arr[0].as_f64()?;
+            let y = arr[1].as_f64()?;
+            let z = arr[2].as_f64()?;
+            return Some([x, y, z]);
+        }
+    }
+    let mp = payload.get("mass_properties")?;
+    if let Some(arr) = mp.get("bbox_size_mm").and_then(Value::as_array) {
+        if arr.len() == 3 {
+            return Some([arr[0].as_f64()?, arr[1].as_f64()?, arr[2].as_f64()?]);
+        }
+    }
+    let bmin = mp.get("bbox_min_mm").and_then(Value::as_array)?;
+    let bmax = mp.get("bbox_max_mm").and_then(Value::as_array)?;
+    if bmin.len() == 3 && bmax.len() == 3 {
+        return Some([
+            (bmax[0].as_f64()? - bmin[0].as_f64()?).abs(),
+            (bmax[1].as_f64()? - bmin[1].as_f64()?).abs(),
+            (bmax[2].as_f64()? - bmin[2].as_f64()?).abs(),
+        ]);
+    }
+    None
+}
+
+fn format_mass_human(payload: &Value) -> String {
+    if let Some(kg) = payload
+        .get("verified_mass_kg")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        return format!("{kg:.2} kg");
+    }
+    if let Some(kg) = payload
+        .get("mass_kg")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        return format!("{kg:.2} kg");
+    }
+    if let Some(g) = payload
+        .get("mass_properties")
+        .and_then(|mp| mp.get("mass_grams"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        return format!("{:.2} kg", g / 1000.0);
+    }
+    if let Some(disp) = payload
+        .get("title_block_mass_display")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return sanitize_human_text(disp, 40);
+    }
+    "n/a".to_string()
+}
+
+fn format_material_human(payload: &Value) -> String {
+    for key in [
+        "material_display_name",
+        "material_label",
+        "title_block_material_display",
+        "material",
+    ] {
+        if let Some(s) = payload
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return sanitize_human_text(s, 48);
+        }
+    }
+    "unbekannt".to_string()
+}
+
+fn format_threads_human(payload: &Value) -> String {
+    let mut auth_groups: BTreeMap<String, usize> = BTreeMap::new();
+    let mut any_modeled_3d = false;
+    let mut auth_count: usize = 0;
+    let mut inferred_count: usize = 0;
+
+    if let Some(arr) = payload
+        .get("authoritative_threads")
+        .and_then(Value::as_array)
+    {
+        auth_count = arr.len();
+        for t in arr {
+            let desig = t
+                .get("designation")
+                .and_then(Value::as_str)
+                .unwrap_or("ISO")
+                .trim();
+            let lh = t.get("left_hand").and_then(Value::as_bool).unwrap_or(false);
+            if t.get("modeled_3d")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                any_modeled_3d = true;
+            }
+            let key = if lh && !desig.to_ascii_uppercase().contains("LH") {
+                format!("{desig} LH")
+            } else {
+                desig.to_string()
+            };
+            *auth_groups.entry(key).or_insert(0) += 1;
+        }
+        inferred_count = payload
+            .get("inferred_thread_hint_count")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .or_else(|| {
+                payload
+                    .get("inferred_thread_hints")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+            })
+            .unwrap_or(0);
+    } else if let Some(arr) = payload.get("detected_threads").and_then(Value::as_array) {
+        for t in arr {
+            let is_auth = t
+                .get("is_authoritative")
+                .and_then(Value::as_bool)
+                .or_else(|| t.get("verified").and_then(Value::as_bool))
+                .unwrap_or_else(|| !t.get("inferred").and_then(Value::as_bool).unwrap_or(false));
+            if is_auth {
+                auth_count += 1;
+                let desig = t
+                    .get("designation")
+                    .and_then(Value::as_str)
+                    .unwrap_or("ISO")
+                    .trim();
+                let lh = t.get("left_hand").and_then(Value::as_bool).unwrap_or(false);
+                if t.get("modeled_3d")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    any_modeled_3d = true;
+                }
+                let key = if lh && !desig.to_ascii_uppercase().contains("LH") {
+                    format!("{desig} LH")
+                } else {
+                    desig.to_string()
+                };
+                *auth_groups.entry(key).or_insert(0) += 1;
+            } else {
+                inferred_count += 1;
+            }
+        }
+        if inferred_count == 0 {
+            inferred_count = payload
+                .get("heuristic_thread_hints")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0);
+        }
+    } else {
+        auth_count = payload
+            .get("authoritative_thread_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        inferred_count = payload
+            .get("inferred_thread_hint_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+    }
+
+    if auth_count == 0 && inferred_count == 0 {
+        return "keine".to_string();
+    }
+    let auth_part = if auth_count == 0 {
+        "0 echt".to_string()
+    } else if auth_groups.is_empty() {
+        format!("{auth_count} echt")
+    } else {
+        let grouped = auth_groups
+            .iter()
+            .map(|(k, v)| format!("{v}× {k}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if any_modeled_3d {
+            format!("{grouped} (echt, 3D-Helix)")
+        } else {
+            format!("{grouped} (echt)")
+        }
+    };
+    if inferred_count > 0 {
+        format!("{auth_part} / {inferred_count} vermutet")
+    } else {
+        auth_part
+    }
+}
+
+fn format_mesher_human(mesher_used: &str) -> String {
+    if mesher_used.contains("Built-in Native") {
+        "Integriert Tet10 (eingebaut, ohne Gmsh)".to_string()
+    } else if mesher_used.contains("Gmsh") && mesher_used.contains("Tet10") {
+        "Gmsh Tet10 (extern)".to_string()
+    } else if mesher_used.contains("Gmsh") && mesher_used.contains("Tet4") {
+        "Gmsh Tet4 (extern)".to_string()
+    } else if mesher_used.contains("Hex8") || mesher_used.contains("Voxel") {
+        "Voxel Hex8 (Schnell-Naeherung, nicht verifiziert)".to_string()
+    } else if mesher_used.trim().is_empty() {
+        "unbekannt".to_string()
+    } else {
+        sanitize_human_text(mesher_used, 64)
+    }
+}
+
+fn human_verdict_prefix(payload: &Value, is_error: bool, exit_code: ExitCode) -> &'static str {
+    let ov = payload
+        .get("overall_verdict")
+        .and_then(Value::as_str)
+        .and_then(OverallEngineeringVerdict::from_wire_str);
+    if is_error {
+        return "GEHT NICHT (FAIL)";
+    }
+    if exit_code == ExitCode::SUCCESS {
+        if matches!(ov, Some(OverallEngineeringVerdict::NotVerified)) {
+            "NICHT VERIFIZIERT"
+        } else {
+            "GEHT (PASS)"
+        }
+    } else if matches!(ov, Some(OverallEngineeringVerdict::NotVerified)) {
+        "NICHT VERIFIZIERT"
+    } else {
+        "GEHT NICHT (FAIL)"
+    }
+}
+
+fn human_error_remedy(err_msg: &str) -> Option<&'static str> {
+    let lower = err_msg.to_ascii_lowercase();
+    if lower.contains("gmsh") {
+        Some("Fuer verifiziertes FEM ohne Zusatzprogramm '--mesher auto' oder '--mesher native' verwenden.")
+    } else if lower.contains("gewinde") || lower.contains("iso_thread_specs") {
+        Some("Gueltige ISO/DIN-Gewindebezeichnung angeben, z.B. M6, M8, M10, M12 oder M12x1.5.")
+    } else if lower.contains("workspace root") {
+        Some("Pfad innerhalb des aktiven '--workspace-root' Verzeichnisses angeben.")
+    } else if lower.contains("material") {
+        Some("Gueltigen Werkstoff mit '--material 42CrMo4' (oder 6061, 304, Ti6Al4V) angeben.")
+    } else if lower.contains("konflikt") || lower.contains("incompatible") {
+        Some("Widerspruechliche Optionen entfernen (z.B. '--json' ODER '--human').")
+    } else {
+        None
+    }
+}
+
+fn print_human_error(cmd_label: &str, res: &ToolResult) {
+    let err_raw = res
+        .payload
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or("Ausfuehrung fehlgeschlagen");
+    let err_clean = sanitize_human_text(err_raw, 180);
+    println!("GEHT NICHT (FAIL) — {cmd_label}: {err_clean}");
+    if let Some(hint) = res
+        .payload
+        .get("details")
+        .and_then(|d| d.get("hint"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        println!("Abhilfe    : {}", sanitize_human_text(hint, 160));
+    } else if let Some(rem) = human_error_remedy(err_raw) {
+        println!("Abhilfe    : {rem}");
+    }
+    println!("Hinweis: --json zeigt alle technischen Rohdaten.");
+}
+
+fn print_human_summary(cmd: &str, res: &ToolResult, exit_code: ExitCode) {
+    let cmd_label = match cmd {
+        "new" => "Neues Bauteil",
+        "add-thread" => "Gewinde",
+        "inspect" => "Inspektion",
+        "verify" => "Pruefung (Verify)",
+        "dfm" => "Fertigbarkeit (DFM)",
+        "fem" => "Festigkeit (FEM)",
+        "modal" => "Modalanalyse",
+        "cam" => "CNC-Programm (CAM)",
+        "drawing" => "Zeichnung",
+        "export" => "CAD-Export",
+        "render" => "3D-Vorschau",
+        "topology" => "Topologie",
+        "featureworks" => "Feature-Erkennung",
+        "assembly" => "Baugruppe",
+        "heal" => "Geometrie-Heilung",
+        "direct-edit" => "Direktbearbeitung",
+        "batch" => "Batch-Lauf",
+        "solver-info" => "Solver-Status",
+        "tolerance-scan" => "Toleranz-Scan",
+        "openfoam" | "cfd" => "OpenFOAM CFD",
+        "optimize" => "Optimierung",
+        _ => "Befehl",
+    };
+
+    if res.is_error {
+        print_human_error(cmd_label, res);
+        return;
+    }
+
+    let p = &res.payload;
+    let verdict = human_verdict_prefix(p, res.is_error, exit_code);
+
+    match cmd {
+        "new" => {
+            let part = p
+                .get("part_name")
+                .and_then(Value::as_str)
+                .unwrap_or("Bauteil");
+            let path = p.get("path").and_then(Value::as_str).unwrap_or("");
+            let fmt = p.get("format").and_then(Value::as_str).unwrap_or("hcad");
+            println!("{verdict} — {cmd_label}: {}", sanitize_human_text(part, 72));
+            println!("Datei      : {} ({fmt})", sanitize_human_text(path, 100));
+            if let Some(bbox) = extract_bbox_from_payload(p) {
+                println!(
+                    "Abmessungen: {} | Masse: {} | Werkstoff: {}",
+                    format_bbox_human(bbox),
+                    format_mass_human(p),
+                    format_material_human(p)
+                );
+            }
+            println!("Gewinde    : {}", format_threads_human(p));
+            println!("Hinweis: --json zeigt alle technischen Rohdaten.");
+        }
+        "add-thread" => {
+            let desig = p
+                .get("thread_designation")
+                .and_then(Value::as_str)
+                .unwrap_or("ISO");
+            let mode_txt = if p
+                .get("modeled_3d")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                "3D-Helix"
+            } else {
+                "symbolisch + PMI"
+            };
+            let out_p = p.get("output_path").and_then(Value::as_str).unwrap_or("");
+            println!("{verdict} — {cmd_label}: {desig} ({mode_txt})");
+            println!("Datei      : {}", sanitize_human_text(out_p, 110));
+            println!("Gewinde    : {}", format_threads_human(p));
+            println!("Hinweis: --json zeigt alle technischen Rohdaten.");
+        }
+        "inspect" => {
+            let part = p
+                .get("part_name")
+                .and_then(Value::as_str)
+                .unwrap_or("Bauteil");
+            let dims = extract_bbox_from_payload(p)
+                .map(format_bbox_human)
+                .unwrap_or_else(|| "n/a".to_string());
+            let n_feat = p
+                .get("features")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0);
+            let n_faces = p
+                .get("mass_properties")
+                .and_then(|mp| mp.get("face_count"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            println!("{verdict} — {cmd_label}: {}", sanitize_human_text(part, 72));
+            println!(
+                "Abmessungen: {dims} | Masse: {} | Werkstoff: {}",
+                format_mass_human(p),
+                format_material_human(p)
+            );
+            println!(
+                "Struktur   : {n_feat} Features | {n_faces} Flaechen | Gewinde: {}",
+                format_threads_human(p)
+            );
+            println!("Hinweis: --json zeigt alle technischen Rohdaten.");
+        }
+        "verify" => {
+            let part = p
+                .get("part_name")
+                .and_then(Value::as_str)
+                .unwrap_or("Bauteil");
+            let dims = extract_bbox_from_payload(p)
+                .map(format_bbox_human)
+                .unwrap_or_else(|| "n/a".to_string());
+            let passed_c = p.get("passed_count").and_then(Value::as_u64).unwrap_or(0);
+            let warn_c = p.get("warn_count").and_then(Value::as_u64).unwrap_or(0);
+            let nv_c = p
+                .get("not_verified_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let fail_c = p.get("failed_count").and_then(Value::as_u64).unwrap_or(0);
+            let total_c = passed_c + warn_c + nv_c + fail_c;
+            let rel_txt = if p
+                .get("release_allowed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                "erlaubt"
+            } else {
+                "gesperrt"
+            };
+            println!("{verdict} — {cmd_label}: {}", sanitize_human_text(part, 72));
+            println!(
+                "Abmessungen: {dims} | Masse: {} | Werkstoff: {}",
+                format_mass_human(p),
+                format_material_human(p)
+            );
+            println!(
+                "Pruefpunkte: {passed_c}/{total_c} bestanden ({fail_c} Fehler, {nv_c} offen) | Freigabe: {rel_txt}"
+            );
+            println!("Gewinde    : {}", format_threads_human(p));
+            if exit_code != ExitCode::SUCCESS {
+                if let Some(checks) = p.get("checks").and_then(Value::as_array) {
+                    if let Some(bad) = checks.iter().find(|c| {
+                        matches!(
+                            c.get("status").and_then(Value::as_str),
+                            Some("Fail" | "NotVerified")
+                        )
+                    }) {
+                        let cname = bad.get("name").and_then(Value::as_str).unwrap_or("Check");
+                        let cmsg = bad.get("message").and_then(Value::as_str).unwrap_or("");
+                        println!(
+                            "Ursache    : {} — {}",
+                            sanitize_human_text(cname, 40),
+                            sanitize_human_text(cmsg, 120)
+                        );
+                    }
+                }
+                if let Some(hint) = p
+                    .get("remediation_hints")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                    .and_then(Value::as_str)
+                {
+                    println!("Abhilfe    : {}", sanitize_human_text(hint, 140));
+                }
+            }
+            println!("Hinweis: --json zeigt alle technischen Rohdaten.");
+        }
+        "dfm" => {
+            let grade = p.get("grade").and_then(Value::as_str).unwrap_or("-");
+            let score = p.get("dfm_score").and_then(Value::as_u64).unwrap_or(0);
+            let part = p
+                .get("part_name")
+                .and_then(Value::as_str)
+                .unwrap_or("Bauteil");
+            let rem = p
+                .get("material_removal_pct")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let bores = p
+                .get("detected_bore_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let wt = p.get("wall_thickness_3d");
+            let min_w = wt
+                .and_then(|w| w.get("min_thickness_mm"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let allow_w = wt
+                .and_then(|w| w.get("min_allowed_mm"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            println!("{verdict} — {cmd_label}: Note {grade} ({score}/100)");
+            println!(
+                "Bauteil    : {} | Werkstoff: {} | Zerspanung: {rem:.0}%",
+                sanitize_human_text(part, 50),
+                format_material_human(p)
+            );
+            println!(
+                "Wandstaerke: min {min_w:.2} mm (Grenze {allow_w:.2} mm) | Bohrungen: {bores} | Gewinde: {}",
+                format_threads_human(p)
+            );
+            if let Some(reason) = p
+                .get("blocking_reasons")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(Value::as_str)
+            {
+                println!("Ursache    : {}", sanitize_human_text(reason, 140));
+            }
+            println!("Hinweis: --json zeigt alle technischen Rohdaten.");
+        }
+        "fem" => {
+            let status = p.get("status").and_then(Value::as_str).unwrap_or("");
+            let mesher_raw = p.get("mesher_used").and_then(Value::as_str).unwrap_or("");
+            let mesher_h = format_mesher_human(mesher_raw);
+            let vm = p
+                .get("max_von_mises_mpa")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let sy = p
+                .get("yield_strength_mpa")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let sf = p
+                .get("min_safety_factor")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let disp = p
+                .get("max_displacement_mm")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let elems = p.get("num_elements").and_then(Value::as_u64).unwrap_or(0);
+            let nodes = p.get("num_nodes").and_then(Value::as_u64).unwrap_or(0);
+            let first_err = p
+                .get("errors")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(Value::as_str);
+
+            if status == "MeshingFailed" || (elems == 0 && first_err.is_some()) {
+                let msg = first_err.unwrap_or("Vernetzung fehlgeschlagen");
+                println!("{verdict} — {cmd_label}: {}", sanitize_human_text(msg, 150));
+                if let Some(rem) = human_error_remedy(msg) {
+                    println!("Abhilfe    : {rem}");
+                }
+            } else {
+                let headline = if exit_code == ExitCode::SUCCESS {
+                    format!("Sicherheitsfaktor {sf:.2} (Freigabe ok)")
+                } else if verdict == "NICHT VERIFIZIERT" {
+                    format!("Naeherung (SF ca. {sf:.2}, keine Freigabe)")
+                } else if sf > 0.0 && sf < 1.0 {
+                    format!("Ueberlast — Sicherheitsfaktor {sf:.2} < 1.0")
+                } else {
+                    format!("Sicherheitsfaktor {sf:.2} (Freigabe gesperrt)")
+                };
+                println!("{verdict} — {cmd_label}: {headline}");
+                println!(
+                    "Spannung   : max {vm:.1} MPa (Streckgrenze {sy:.0} MPa) | Verformung: {disp:.4} mm"
+                );
+                println!("Vernetzer  : {mesher_h} | {elems} Elemente, {nodes} Knoten");
+                if let Some(jc) = p.get("tet10_jacobian_cert").filter(|v| v.is_object()) {
+                    let pos = jc
+                        .get("certified_positive_elements")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let tot = jc
+                        .get("total_elements")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let inv = jc
+                        .get("certified_inverted_elements")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    println!("Netz-Pruef.: {pos}/{tot} Tet10 positiv ({inv} invertiert)");
+                }
+                if exit_code != ExitCode::SUCCESS {
+                    if verdict == "NICHT VERIFIZIERT" {
+                        println!("Abhilfe    : '--mesher auto' oder '--mesher native' fuer verifizierte Tet10-Berechnung nutzen.");
+                    } else if sf > 0.0 && sf < 1.0 {
+                        println!("Abhilfe    : Last reduzieren, Wandstaerke erhoehen oder festeren Werkstoff waehlen.");
+                    } else if let Some(err_txt) = first_err {
+                        println!("Ursache    : {}", sanitize_human_text(err_txt, 140));
+                    }
+                }
+            }
+            println!("Hinweis: --json zeigt alle technischen Rohdaten.");
+        }
+        "modal" => {
+            let mode_cnt = p.get("mode_count").and_then(Value::as_u64).unwrap_or(0);
+            let mesher_h =
+                format_mesher_human(p.get("mesher_used").and_then(Value::as_str).unwrap_or(""));
+            println!("{verdict} — {cmd_label}: {mode_cnt} Eigenmoden");
+            if let Some(modes) = p.get("modes").and_then(Value::as_array) {
+                let freqs = modes
+                    .iter()
+                    .take(4)
+                    .filter_map(|m| m.get("frequency_hz").and_then(Value::as_f64))
+                    .map(|f| format!("{f:.0} Hz"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if !freqs.is_empty() {
+                    println!("Eigenfreq. : {freqs} | Vernetzer: {mesher_h}");
+                }
+            }
+            if let Some(cb) = p.get("campbell_diagram").filter(|v| v.is_object()) {
+                let rpm = cb
+                    .get("operating_rpm")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                let rel = cb
+                    .get("operational_release_allowed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                println!(
+                    "Campbell   : {rpm:.0} rpm | Betriebsfreigabe: {}",
+                    if rel { "ja" } else { "nein" }
+                );
+            }
+            println!("Hinweis: --json zeigt alle technischen Rohdaten.");
+        }
+        "cam" => {
+            let ctrl = p
+                .get("controller_label")
+                .or_else(|| p.get("controller"))
+                .and_then(Value::as_str)
+                .unwrap_or("CNC");
+            let out_p = p
+                .get("output_path")
+                .or_else(|| p.get("requested_output_path"))
+                .and_then(Value::as_str)
+                .unwrap_or("(nur Vorschau)");
+            let lines = p.get("gcode_lines").and_then(Value::as_u64).unwrap_or(0);
+            let bytes = p
+                .get("bytes_written")
+                .or_else(|| p.get("gcode_bytes"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let time_min = p
+                .get("estimated_cycle_time_min")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let n_ops = p
+                .get("operations")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0);
+            println!("{verdict} — {cmd_label}: {}", sanitize_human_text(ctrl, 60));
+            println!(
+                "Datei      : {} ({lines} Zeilen, {})",
+                sanitize_human_text(out_p, 85),
+                format_bytes_human(bytes)
+            );
+            println!(
+                "Laufzeit   : ca. {time_min:.1} min | Operationen: {n_ops} | Gewinde: {}",
+                format_threads_human(p)
+            );
+            if let Some(blk) = p.get("export_blocked_error").and_then(Value::as_str) {
+                println!("Ursache    : {}", sanitize_human_text(blk, 140));
+            }
+            println!("Hinweis: --json zeigt alle technischen Rohdaten.");
+        }
+        "drawing" => {
+            let fmt = p
+                .get("format")
+                .and_then(Value::as_str)
+                .unwrap_or("svg")
+                .to_ascii_uppercase();
+            let sheet = p.get("sheet_size").and_then(Value::as_str).unwrap_or("A4");
+            let out_p = p.get("output_path").and_then(Value::as_str).unwrap_or("");
+            let bytes = p.get("bytes_written").and_then(Value::as_u64).unwrap_or(0);
+            let views = p.get("view_count").and_then(Value::as_u64).unwrap_or(0);
+            let show_ht = p
+                .get("show_hole_table")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let ht_cnt = p
+                .get("hole_table_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            println!("{verdict} — {cmd_label} ({fmt}): Blatt {sheet}");
+            println!(
+                "Datei      : {} ({}) | Ansichten: {views} | Masse: {}",
+                sanitize_human_text(out_p, 80),
+                format_bytes_human(bytes),
+                format_mass_human(p)
+            );
+            let ht_txt = if show_ht {
+                format!("sichtbar ({ht_cnt} Eintraege)")
+            } else {
+                "ausgeblendet".to_string()
+            };
+            println!(
+                "Bohrungstab: {ht_txt} | Gewinde: {}",
+                format_threads_human(p)
+            );
+            println!("Hinweis: --json zeigt alle technischen Rohdaten.");
+        }
+        "export" => {
+            let fmt = p
+                .get("format")
+                .and_then(Value::as_str)
+                .unwrap_or("CAD")
+                .to_ascii_uppercase();
+            let out_p = p.get("output_path").and_then(Value::as_str).unwrap_or("");
+            let bytes = p.get("bytes_written").and_then(Value::as_u64).unwrap_or(0);
+            println!(
+                "{verdict} — {cmd_label} ({fmt}): {}",
+                sanitize_human_text(out_p, 90)
+            );
+            println!(
+                "Groesse    : {} | Werkstoff: {} | Masse: {}",
+                format_bytes_human(bytes),
+                format_material_human(p),
+                format_mass_human(p)
+            );
+            println!("Hinweis: --json zeigt alle technischen Rohdaten.");
+        }
+        "render" => {
+            let out_p = p.get("output_path").and_then(Value::as_str).unwrap_or("");
+            let preset = p.get("preset").and_then(Value::as_str).unwrap_or("quad");
+            let w = p.get("width").and_then(Value::as_u64).unwrap_or(0);
+            let h = p.get("height").and_then(Value::as_u64).unwrap_or(0);
+            let bytes = p.get("png_bytes").and_then(Value::as_u64).unwrap_or(0);
+            println!(
+                "{verdict} — {cmd_label}: {}",
+                sanitize_human_text(out_p, 90)
+            );
+            println!(
+                "Ansicht    : {preset} | Aufloesung: {w}×{h} px | Groesse: {}",
+                format_bytes_human(bytes)
+            );
+            println!("Hinweis: --json zeigt alle technischen Rohdaten.");
+        }
+        "topology" => {
+            let nf = p
+                .get("faces")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .or_else(|| {
+                    p.get("total_faces")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize)
+                })
+                .unwrap_or(0);
+            let ne = p
+                .get("edges")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .or_else(|| {
+                    p.get("total_edges")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize)
+                })
+                .unwrap_or(0);
+            println!("{verdict} — {cmd_label}: {nf} Flaechen, {ne} Kanten");
+            println!("Gewinde    : {}", format_threads_human(p));
+            println!("Hinweis: --json zeigt alle technischen Rohdaten.");
+        }
+        "featureworks" => {
+            let part = p
+                .get("part_name")
+                .and_then(Value::as_str)
+                .unwrap_or("Bauteil");
+            let holes = p.get("hole_count").and_then(Value::as_u64).unwrap_or(0);
+            let fillets = p.get("fillet_count").and_then(Value::as_u64).unwrap_or(0);
+            let chamfers = p.get("chamfer_count").and_then(Value::as_u64).unwrap_or(0);
+            let pockets = p.get("pocket_count").and_then(Value::as_u64).unwrap_or(0);
+            println!("{verdict} — {cmd_label}: {}", sanitize_human_text(part, 72));
+            println!(
+                "Erkannt    : {holes} Bohrungen, {fillets} Verrundungen, {chamfers} Fasen, {pockets} Taschen"
+            );
+            println!("Gewinde    : {}", format_threads_human(p));
+            println!("Hinweis: --json zeigt alle technischen Rohdaten.");
+        }
+        "assembly" => {
+            let name = p
+                .get("assembly_name")
+                .and_then(Value::as_str)
+                .unwrap_or("Baugruppe");
+            let comps = p
+                .get("component_count")
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    p.get("bom")
+                        .and_then(Value::as_array)
+                        .map(|a| a.len() as u64)
+                })
+                .unwrap_or(0);
+            let all_mat = p
+                .get("all_materials_verified")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            println!("{verdict} — {cmd_label}: {}", sanitize_human_text(name, 72));
+            println!(
+                "Umfang     : {comps} Komponenten | Masse: {} | Werkstoffe verifiziert: {}",
+                format_mass_human(p),
+                if all_mat { "ja" } else { "nein" }
+            );
+            println!("Hinweis: --json zeigt alle technischen Rohdaten.");
+        }
+        "heal" | "direct-edit" => {
+            let action = p.get("action").and_then(Value::as_str).unwrap_or(cmd);
+            let fb = p.get("faces_before").and_then(Value::as_u64).unwrap_or(0);
+            let fa = p.get("faces_after").and_then(Value::as_u64).unwrap_or(0);
+            println!("{verdict} — {cmd_label}: {action}");
+            println!("Flaechen   : {fb} -> {fa}");
+            println!("Hinweis: --json zeigt alle technischen Rohdaten.");
+        }
+        "batch" => {
+            let exec = p.get("steps_executed").and_then(Value::as_u64).unwrap_or(0);
+            let tot = p.get("steps_total").and_then(Value::as_u64).unwrap_or(0);
+            println!("{verdict} — {cmd_label}: {exec}/{tot} Schritte ausgefuehrt");
+            if let Some(results) = p.get("results").and_then(Value::as_array) {
+                if let Some(bad) = results
+                    .iter()
+                    .find(|r| r.get("step_failed").and_then(Value::as_bool) == Some(true))
+                {
+                    let tool = bad.get("tool").and_then(Value::as_str).unwrap_or("step");
+                    let reason = bad
+                        .get("failure_reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Fehler");
+                    println!("Ursache    : {tool} — {}", sanitize_human_text(reason, 120));
+                }
+            }
+            println!("Hinweis: --json zeigt alle technischen Rohdaten.");
+        }
+        "solver-info" => print_solver_info_human(p),
+        "tolerance-scan" => print_tolerance_scan_human(p, verdict),
+        "openfoam" | "cfd" => print_openfoam_human(p, verdict),
+        "optimize" => print_optimize_human(p, verdict),
+        _ => {
+            println!("{verdict} — {cmd_label}");
+            println!("Hinweis: --json zeigt alle technischen Rohdaten.");
+        }
+    }
+}
+
+fn emit_command_result(
+    cmd: &str,
+    res: &ToolResult,
+    exit_code: ExitCode,
+    mode: CliOutputMode,
+) -> ExitCode {
+    match mode {
+        CliOutputMode::Json => print_json_payload(&res.payload),
+        CliOutputMode::Human => print_human_summary(cmd, res, exit_code),
+    }
+    exit_code
+}
+
+fn print_result_with_mode(cmd: &str, res: &ToolResult, mode: CliOutputMode) -> ExitCode {
+    let code = evaluate_standard_exit_code(res);
+    emit_command_result(cmd, res, code, mode)
+}
+
+fn print_verify_result_with_mode(res: &ToolResult, mode: CliOutputMode) -> ExitCode {
+    let code = evaluate_verify_exit_code(res);
+    emit_command_result("verify", res, code, mode)
+}
+
+fn print_cam_result_with_mode(res: &ToolResult, mode: CliOutputMode) -> ExitCode {
+    let code = evaluate_cam_exit_code(res);
+    emit_command_result("cam", res, code, mode)
 }
 
 fn is_cli_fem_modal_verified(res: &ToolResult) -> bool {
@@ -1490,23 +2456,30 @@ fn finalize_cli_fem_modal_result(mut res: ToolResult) -> (ToolResult, ExitCode) 
     (res, code)
 }
 
-fn print_fem_modal_result(res: ToolResult) -> ExitCode {
+fn print_fem_modal_result_with_mode(cmd: &str, res: ToolResult, mode: CliOutputMode) -> ExitCode {
     let (finalized, code) = finalize_cli_fem_modal_result(res);
-    print_json_payload(&finalized.payload);
-    code
+    emit_command_result(cmd, &finalized, code, mode)
 }
 
-fn print_dfm_result(res: &ToolResult, report_only: bool) -> ExitCode {
-    print_json_payload(&res.payload);
-    evaluate_dfm_exit_code(res, report_only)
+fn print_dfm_result_with_mode(
+    res: &ToolResult,
+    report_only: bool,
+    mode: CliOutputMode,
+) -> ExitCode {
+    let code = evaluate_dfm_exit_code(res, report_only);
+    emit_command_result("dfm", res, code, mode)
 }
 
-fn extract_global_flags_with_env(
+fn extract_global_options_with_env(
     raw_args: &[String],
     env_ws: Option<std::ffi::OsString>,
-) -> Result<(Vec<String>, Option<PathBuf>), ToolResult> {
+    env_fmt: Option<&str>,
+    stdout_is_tty: bool,
+) -> Result<(Vec<String>, GlobalCliOptions), GlobalFlagError> {
     let mut filtered = Vec::with_capacity(raw_args.len());
     let mut cli_ws_root: Option<PathBuf> = None;
+    let mut cli_json = false;
+    let mut cli_human = false;
     let mut end_of_flags = false;
     let mut i = 0;
     while i < raw_args.len() {
@@ -1522,25 +2495,57 @@ fn extract_global_flags_with_env(
             i += 1;
             continue;
         }
+        if arg == "--json" {
+            if cli_json {
+                return Err(GlobalFlagError::UsageConflict(ToolResult::err(
+                    "Duplicate global flag '--json'",
+                    json!({ "flag": "--json" }),
+                )));
+            }
+            cli_json = true;
+            i += 1;
+            continue;
+        }
+        if matches!(arg, "--human" | "--summary" | "--short") {
+            if cli_human {
+                return Err(GlobalFlagError::UsageConflict(ToolResult::err(
+                    format!("Duplicate global output format flag '{arg}'"),
+                    json!({ "flag": arg }),
+                )));
+            }
+            cli_human = true;
+            i += 1;
+            continue;
+        }
+        if arg.starts_with("--json=")
+            || arg.starts_with("--human=")
+            || arg.starts_with("--summary=")
+            || arg.starts_with("--short=")
+        {
+            return Err(GlobalFlagError::UsageConflict(ToolResult::err(
+                format!("Boolean global flag '{arg}' does not accept a value"),
+                json!({ "flag": arg }),
+            )));
+        }
         if arg == "--workspace-root" {
             if cli_ws_root.is_some() {
-                return Err(ToolResult::err(
+                return Err(GlobalFlagError::Standard(ToolResult::err(
                     "Duplicate global flag '--workspace-root'",
                     json!({ "flag": "--workspace-root" }),
-                ));
+                )));
             }
             let Some(next) = raw_args.get(i + 1) else {
-                return Err(ToolResult::err(
+                return Err(GlobalFlagError::Standard(ToolResult::err(
                     "Missing directory value for '--workspace-root'",
                     json!({ "flag": "--workspace-root" }),
-                ));
+                )));
             };
             let trimmed = next.trim();
             if trimmed.is_empty() || trimmed.starts_with('-') {
-                return Err(ToolResult::err(
+                return Err(GlobalFlagError::Standard(ToolResult::err(
                     format!("Missing or invalid directory value '{next}' for '--workspace-root'"),
                     json!({ "flag": "--workspace-root", "value": next }),
-                ));
+                )));
             }
             cli_ws_root = Some(PathBuf::from(trimmed));
             i += 2;
@@ -1548,17 +2553,17 @@ fn extract_global_flags_with_env(
         }
         if let Some(rest) = arg.strip_prefix("--workspace-root=") {
             if cli_ws_root.is_some() {
-                return Err(ToolResult::err(
+                return Err(GlobalFlagError::Standard(ToolResult::err(
                     "Duplicate global flag '--workspace-root'",
                     json!({ "flag": "--workspace-root" }),
-                ));
+                )));
             }
             let trimmed = rest.trim();
             if trimmed.is_empty() {
-                return Err(ToolResult::err(
+                return Err(GlobalFlagError::Standard(ToolResult::err(
                     "Missing directory value for '--workspace-root='",
                     json!({ "flag": "--workspace-root=" }),
-                ));
+                )));
             }
             cli_ws_root = Some(PathBuf::from(trimmed));
             i += 1;
@@ -1568,16 +2573,26 @@ fn extract_global_flags_with_env(
             || arg == "--workspace"
             || arg.starts_with("--workspace=")
         {
-            return Err(ToolResult::err(
+            return Err(GlobalFlagError::Standard(ToolResult::err(
                 format!(
                     "Unknown workspace flag '{arg}' (expected '--workspace-root <DIR>' or '--workspace-root=<DIR>')"
                 ),
                 json!({ "flag": arg }),
-            ));
+            )));
         }
         filtered.push(raw_args[i].clone());
         i += 1;
     }
+
+    let output_mode = resolve_cli_output_mode(cli_json, cli_human, env_fmt, stdout_is_tty)
+        .map_err(|msg| {
+            GlobalFlagError::UsageConflict(ToolResult::err(
+                msg,
+                json!({ "flag": "--json/--human", "env": "HAINBUCH_CLI_FORMAT" }),
+            ))
+        })?;
+    let explicit_output_override =
+        cli_json || cli_human || env_fmt.is_some_and(|s| !s.trim().is_empty());
 
     let ws_root = if let Some(p) = cli_ws_root {
         Some(p)
@@ -1585,10 +2600,10 @@ fn extract_global_flags_with_env(
         if let Some(s) = os_val.to_str() {
             let trimmed = s.trim();
             if trimmed.is_empty() {
-                return Err(ToolResult::err(
+                return Err(GlobalFlagError::Standard(ToolResult::err(
                     "HAINBUCH_WORKSPACE_ROOT cannot be whitespace-only",
                     json!({ "env": "HAINBUCH_WORKSPACE_ROOT" }),
-                ));
+                )));
             }
             Some(PathBuf::from(trimmed))
         } else {
@@ -1602,28 +2617,56 @@ fn extract_global_flags_with_env(
         match std::fs::canonicalize(root) {
             Ok(canon) if canon.is_dir() => {}
             Ok(canon) => {
-                return Err(ToolResult::err(
+                return Err(GlobalFlagError::Standard(ToolResult::err(
                     format!("Workspace root '{}' is not a directory", canon.display()),
                     json!({ "workspace_root": root.to_string_lossy() }),
-                ));
+                )));
             }
             Err(e) => {
-                return Err(ToolResult::err(
+                return Err(GlobalFlagError::Standard(ToolResult::err(
                     format!(
                         "Workspace root '{}' cannot be resolved: {e}",
                         root.display()
                     ),
                     json!({ "workspace_root": root.to_string_lossy() }),
-                ));
+                )));
             }
         }
     }
 
-    Ok((filtered, ws_root))
+    Ok((
+        filtered,
+        GlobalCliOptions {
+            workspace_root: ws_root,
+            output_mode,
+            explicit_output_override,
+        },
+    ))
 }
 
-fn extract_global_flags(raw_args: &[String]) -> Result<(Vec<String>, Option<PathBuf>), ToolResult> {
-    extract_global_flags_with_env(raw_args, std::env::var_os("HAINBUCH_WORKSPACE_ROOT"))
+#[cfg(test)]
+fn extract_global_flags_with_env(
+    raw_args: &[String],
+    env_ws: Option<std::ffi::OsString>,
+) -> Result<(Vec<String>, Option<PathBuf>), ToolResult> {
+    extract_global_options_with_env(raw_args, env_ws, None, false)
+        .map(|(args, opts)| (args, opts.workspace_root))
+        .map_err(|e| match e {
+            GlobalFlagError::Standard(r) | GlobalFlagError::UsageConflict(r) => r,
+        })
+}
+
+fn extract_global_options(
+    raw_args: &[String],
+) -> Result<(Vec<String>, GlobalCliOptions), GlobalFlagError> {
+    let env_fmt = std::env::var("HAINBUCH_CLI_FORMAT").ok();
+    let stdout_is_tty = std::io::stdout().is_terminal();
+    extract_global_options_with_env(
+        raw_args,
+        std::env::var_os("HAINBUCH_WORKSPACE_ROOT"),
+        env_fmt.as_deref(),
+        stdout_is_tty,
+    )
 }
 
 fn new_cli_session(ws_root: Option<PathBuf>) -> AgentSession {
@@ -2158,7 +3201,7 @@ fn run_openfoam_command(args: &[String], ws_root: Option<PathBuf>) -> ToolResult
     run_openfoam_parsed(&parsed, ws_root)
 }
 
-fn print_openfoam_human(payload: &Value) {
+fn print_openfoam_human(payload: &Value, verdict_badge: &str) {
     let root = payload.get("details").unwrap_or(payload);
     let mode = root
         .get("mode")
@@ -2225,46 +3268,29 @@ fn print_openfoam_human(payload: &Value) {
         .get("reynolds_bore")
         .and_then(|v| v.as_f64())
         .unwrap_or(0.0);
-    let regime = quick
-        .get("flow_regime")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
     let leak = quick
         .get("gap_leakage_ml_min")
         .and_then(|v| v.as_f64())
         .unwrap_or(0.0);
-    let ingress = quick
-        .get("chip_ingress_risk")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
     let wind_w = quick
         .get("windage_power_loss_w")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.0);
-    let wind_nm = quick
-        .get("windage_torque_nm")
         .and_then(|v| v.as_f64())
         .unwrap_or(0.0);
     let score = quick
         .get("chip_evacuation_score")
         .and_then(|v| v.as_f64())
         .unwrap_or(0.0);
-    let verdict = quick
-        .get("verdict_de")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
 
-    println!("=== Hainbuch CAD OpenFOAM KSS & Windage CFD ({part}, mode={mode}) ===");
+    println!(
+        "{verdict_badge} — OpenFOAM CFD ({}, mode={mode})",
+        sanitize_human_text(part, 50)
+    );
     println!("Verdicts       : overall={overall_verdict} | flushing={flushing_verdict} | solver_outcome={solver_outcome}");
     if let Some(est) = estimation {
         let scope = est
             .get("scope_label")
             .and_then(|v| v.as_str())
-            .unwrap_or("1D analytical hydraulic screening estimate only");
-        let prov = est
-            .get("passage_provenance")
-            .and_then(|v| v.as_str())
-            .unwrap_or("UNKNOWN");
+            .unwrap_or("1D screening");
         let conf_cnt = est
             .get("confirmed_passage_count")
             .and_then(|v| v.as_u64())
@@ -2273,7 +3299,10 @@ fn print_openfoam_human(payload: &Value) {
             .get("discovered_candidate_count")
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
-        println!("Layer 1 (1D)   : {scope} | provenance={prov} | confirmed={conf_cnt} / discovered={cand_cnt}");
+        println!(
+            "Layer 1 (1D)   : {} | confirmed={conf_cnt} / discovered={cand_cnt}",
+            sanitize_human_text(scope, 64)
+        );
     }
     if let Some(mv) = model_validity {
         let st = mv
@@ -2288,11 +3317,7 @@ fn print_openfoam_human(payload: &Value) {
             .get("mach_number")
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0);
-        let pr = mv
-            .get("pressure_ratio")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(1.0);
-        println!("Layer 2 (Model): status={st} | valid={valid} | Ma={ma:.4} | P_abs/P_atm={pr:.3}");
+        println!("Layer 2 (Model): status={st} | valid={valid} | Ma={ma:.4}");
     }
     if let Some(cs) = case_suitability {
         let exp_ok = cs
@@ -2308,54 +3333,20 @@ fn print_openfoam_human(payload: &Value) {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         println!("Layer 3 (Case) : export_allowed={exp_ok} | launch_allowed={launch_ok} | geometry_bound={geom_ok}");
-        if let Some(reasons) = cs.get("blocking_reasons").and_then(|v| v.as_array()) {
-            for r in reasons {
-                if let Some(txt) = r.as_str() {
-                    println!("  BLOCKED      : {txt}");
-                }
-            }
-        }
     }
-    println!("Fluid / Load   : {fluid} @ {p_bar:.1} bar, {rpm:.0} rpm");
-    println!("KSS Flushing   : v_jet={v_jet:.2} m/s | Q={flow:.2} l/min | Re={re:.0} ({regime})");
     println!(
-        "Seal & Windage : gap leakage={leak:.2} ml/min (ingress_risk={ingress}) | windage={wind_w:.1} W ({wind_nm:.3} Nm)"
+        "KSS / Spalt    : {} @ {p_bar:.1} bar, {rpm:.0} rpm | v_jet={v_jet:.1} m/s, Q={flow:.1} l/min, Re={re:.0} | Leck={leak:.1} ml/min | Wind={wind_w:.0} W | Score={score:.0}/100",
+        sanitize_human_text(fluid, 24)
     );
-    println!("Score / Verdict: {score:.0}/100 — {verdict}");
-    if let Some(cands) = root
-        .get("discovered_candidates")
-        .or_else(|| quick.get("discovered_candidates"))
-        .and_then(|v| v.as_array())
-    {
-        if !cands.is_empty() {
-            println!("Discovered Bores ({}):", cands.len());
-            for c in cands {
-                let fid = c.get("face_id").and_then(|v| v.as_u64()).unwrap_or(0);
-                let dia = c.get("diameter_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let len = c.get("length_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let role = c.get("role").and_then(|v| v.as_str()).unwrap_or("UNKNOWN");
-                let reason = c.get("role_reason").and_then(|v| v.as_str()).unwrap_or("");
-                println!("  face #{fid}: D={dia:.2} mm x L={len:.2} mm [{role}] {reason}");
-            }
-        }
-    }
     if let Some(case_dir) = report
         .get("case_dir")
         .or_else(|| root.get("case_dir"))
         .and_then(|v| v.as_str())
     {
-        let tris = report
-            .get("stl_triangle_count")
-            .or_else(|| root.get("stl_triangle_count"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let nfiles = report
-            .get("files_written")
-            .or_else(|| root.get("files_written"))
-            .and_then(|v| v.as_array())
-            .map(|a| a.len())
-            .unwrap_or(0);
-        println!("Exported Draft : {case_dir} ({nfiles} files, {tris} STL triangles; offline case draft only — NOT 3D CFD proof)");
+        println!(
+            "Exported Draft : {} (offline Entwurf, kein 3D-CFD-Nachweis)",
+            sanitize_human_text(case_dir, 90)
+        );
     }
     let solve = root
         .get("solve_result")
@@ -2366,30 +3357,13 @@ fn print_openfoam_human(payload: &Value) {
             .get("converged")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let continuity_ok = solve
-            .get("continuity_ok")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let elapsed_s = solve
-            .get("elapsed_s")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
-        let dp_str = solve
-            .get("pressure_drop_bar")
-            .and_then(|v| v.as_f64())
-            .map(|v| format!("{v:.3} bar"))
-            .unwrap_or_else(|| "n/a".to_string());
-        let tq_str = solve
-            .get("drag_torque_nm")
-            .and_then(|v| v.as_f64())
-            .map(|v| format!("{v:.4} Nm"))
-            .unwrap_or_else(|| "n/a".to_string());
         println!(
-            "Layer 4 (Solve): outcome={solver_outcome} | exit={exit_code} | converged={converged} | continuity_ok={continuity_ok} | elapsed={elapsed_s:.2}s | dP={dp_str} | M_drag={tq_str}"
+            "Layer 4 (Solve): outcome={solver_outcome} | exit={exit_code} | converged={converged}"
         );
     } else {
         println!("Layer 4 (Solve): outcome={solver_outcome}");
     }
+    println!("Hinweis: --json zeigt alle technischen Rohdaten.");
 }
 
 fn run_optimize_parsed(parsed: &ParsedArgs, ws_root: Option<PathBuf>) -> ToolResult {
@@ -2728,7 +3702,7 @@ fn run_optimize_command(args: &[String], ws_root: Option<PathBuf>) -> ToolResult
     run_optimize_parsed(&parsed, ws_root)
 }
 
-fn print_optimize_human(payload: &Value) {
+fn print_optimize_human(payload: &Value, verdict_badge: &str) {
     let action = payload
         .get("action")
         .and_then(|v| v.as_str())
@@ -2752,8 +3726,9 @@ fn print_optimize_human(payload: &Value) {
             .get("pmi_gdt_count")
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
-        println!("=== Hainbuch CAD Engineering Snapshot ===");
-        println!("Mass={mass:.3} kg | Balance G={g:.3} mm/s ({grade}) | KSS={kss:.1} l/min | PMI GD&T={gdt}");
+        println!("{verdict_badge} — Optimierung (Snapshot)");
+        println!("Kennwerte  : Masse {mass:.3} kg | Wuchtguete G={g:.3} mm/s ({grade}) | KSS {kss:.1} l/min | PMI GD&T={gdt}");
+        println!("Hinweis: --json zeigt alle technischen Rohdaten.");
         return;
     }
 
@@ -2773,37 +3748,17 @@ fn print_optimize_human(payload: &Value) {
         .get("summary_de")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-
     let committed = payload
         .get("committed")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     println!(
-        "=== Hainbuch CAD Optimizer: {name} (applied={applied}, committed={committed}, dry_run={dry_run}) ==="
+        "{verdict_badge} — Optimierung: {} (angewendet={applied}, uebernommen={committed}, vorschau={dry_run})",
+        sanitize_human_text(name, 48)
     );
-    if let Some(verdict) = payload.get("overall_verdict").and_then(|v| v.as_str()) {
-        let achieved = payload
-            .get("target_achieved")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        println!("Verdict : {verdict} (target_achieved={achieved})");
+    if !summary.is_empty() {
+        println!("Ergebnis   : {}", sanitize_human_text(summary, 140));
     }
-    if let Some(reasons) = payload.get("failure_reasons").and_then(|v| v.as_array()) {
-        for r in reasons {
-            if let Some(line) = r.as_str() {
-                println!("  ! {line}");
-            }
-        }
-    }
-    if let (Some(pid), Some(fp)) = (
-        payload.get("plan_id").and_then(|v| v.as_str()),
-        payload
-            .get("plan_fingerprint_sha256")
-            .and_then(|v| v.as_str()),
-    ) {
-        println!("Plan    : {pid} (sha256={fp})");
-    }
-    println!("Summary : {summary}");
     if let (Some(before), Some(after)) = (payload.get("before"), payload.get("after")) {
         let m0 = before
             .get("mass_kg")
@@ -2818,184 +3773,62 @@ fn print_optimize_human(payload: &Value) {
             .get("balancing_g_mm_s")
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0);
-        let q0 = before
-            .get("kss_flow_l_min")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
-        let q1 = after
-            .get("kss_flow_l_min")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
-        println!("Before -> After:");
-        println!("  Mass    : {m0:.3} kg -> {m1:.3} kg");
-        println!("  Balance : G={g0:.3} mm/s -> G={g1:.3} mm/s");
-        println!("  KSS Flow: {q0:.1} l/min -> {q1:.1} l/min");
+        println!("Aenderung  : Masse {m0:.3} -> {m1:.3} kg | Wucht G={g0:.3} -> {g1:.3} mm/s");
     }
-    if let Some(details) = payload.get("details_de").and_then(|v| v.as_array()) {
-        for d in details {
-            if let Some(line) = d.as_str() {
-                println!("  - {line}");
-            }
-        }
+    if let Some(reason) = payload
+        .get("failure_reasons")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_str())
+    {
+        println!("Ursache    : {}", sanitize_human_text(reason, 140));
     }
     if let Some(saved) = payload.get("saved_to").and_then(|v| v.as_str()) {
-        println!("Saved to: {saved}");
+        println!("Gespeichert: {}", sanitize_human_text(saved, 100));
     }
+    println!("Hinweis: --json zeigt alle technischen Rohdaten.");
 }
 
-fn print_tolerance_scan_human(payload: &Value) {
+fn print_tolerance_scan_human(payload: &Value, verdict_badge: &str) {
     let mode = payload
         .get("mode")
         .and_then(|v| v.as_str())
         .unwrap_or("scan");
     let scan_obj = payload.get("scan_report").unwrap_or(payload);
-
-    if let Some(items) = scan_obj.get("items").and_then(|v| v.as_array()) {
-        let name = scan_obj
-            .get("assembly_name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("Part");
-        let n_samples = scan_obj
-            .get("sample_count")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
+    let name = scan_obj
+        .get("assembly_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Bauteil");
+    let n_samples = scan_obj
+        .get("sample_count")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    println!(
+        "{verdict_badge} — Toleranz-Scan ({}, Modus={mode}, {n_samples} Stichproben)",
+        sanitize_human_text(name, 48)
+    );
+    if scan_obj.get("items").and_then(|v| v.as_array()).is_some() {
         let f_rad_kn = scan_obj
             .get("effective_radial_clamping_force_n")
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0)
             * 1e-3;
-        let f_cf_kn = scan_obj
-            .get("centrifugal_loss_n")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0)
-            * 1e-3;
-        let rigid_tir = scan_obj
-            .get("rigid_worst_case_runout_um")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
-        let elastic_mean = scan_obj
-            .get("elastic_mean_runout_um")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
         let elastic_p99 = scan_obj
             .get("elastic_p99_runout_um")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
-        let avg_gain = scan_obj
-            .get("elastic_averaging_gain_pct")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
-        let bearing = scan_obj
-            .get("cone_contact_bearing_pct")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
-        let wear = scan_obj
-            .get("cone_wear_work_mj_per_cycle")
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0);
         let bolt_sf = scan_obj
             .get("bolt_lift_off_safety_factor")
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0);
-        let gap_um = scan_obj
-            .get("max_joint_gap_opening_um")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
         let savings = scan_obj
             .get("total_safe_cost_saving_pct")
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0);
-        let overconstrained = scan_obj
-            .get("overconstraint_detected")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-
         println!(
-            "=== Hainbuch CAD 360° Tolerance Scan ({name}, {n_samples} samples, mode={mode}) ==="
-        );
-        println!("Clamping Force : {f_rad_kn:.1} kN radial (centrifugal loss: {f_cf_kn:.2} kN)");
-        println!(
-            "Runout (TIR)   : rigid={rigid_tir:.2} um | elastic mean={elastic_mean:.2} um | elastic P99={elastic_p99:.2} um (averaging gain: {avg_gain:.1}%)"
-        );
-        println!(
-            "Cone & Flange  : bearing={bearing:.1}% | wear={wear:.0} mJ/cycle | bolt SF={bolt_sf:.2} | gap={gap_um:.2} um"
-        );
-        println!(
-            "Summary        : overconstraint={overconstrained} | safe cost saving potential={savings:.0}%"
-        );
-        if let Some(warn) = scan_obj
-            .get("exploratory_template_warning")
-            .and_then(|v| v.as_str())
-        {
-            println!("WARNING        : {warn}");
-        }
-        println!();
-        for item in items {
-            let tl = match item
-                .get("traffic_light")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-            {
-                "RedOverconstrained" => "RED-OVERCONSTRAINED",
-                "GreenLoosen" => "GREEN-LOOSEN",
-                "YellowControlDirection" => "YELLOW-DIRECTION",
-                "RedKeepTight" => "RED-KEEP-TIGHT",
-                other => other,
-            };
-            let item_name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let cur = item
-                .get("current_tol")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
-            let wide = item
-                .get("candidate_wider_tol")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
-            let unit = item.get("unit").and_then(|v| v.as_str()).unwrap_or("");
-            let dtir = item
-                .get("delta_runout_um")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
-            let rec = item
-                .get("recommendation_de")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            println!("  [{tl:<19}] {item_name}: {cur} -> {wide} {unit} (dTIR={dtir:+.2} um)");
-            if !rec.is_empty() {
-                println!("      {rec}");
-            }
-        }
-    }
-
-    let def_obj = payload.get("defeature_report").or_else(|| {
-        if mode == "defeature_preview" {
-            Some(payload)
-        } else {
-            None
-        }
-    });
-    if let Some(df) = def_obj.filter(|v| v.is_object()) {
-        let orig = df
-            .get("original_feature_count")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let active = df
-            .get("active_feature_count")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let preserved = df
-            .get("preserved_functional_features")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let red_pct = df
-            .get("triangle_reduction_pct")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
-        println!(
-            "\nDefeature      : {orig} -> {active} active features ({preserved} functional preserved, triangle reduction={red_pct:.1}%)"
+            "Spannkraft : {f_rad_kn:.1} kN radial | Rundlauf P99: {elastic_p99:.2} um | Schraub-SF: {bolt_sf:.2} | Sparpotenzial: {savings:.0}%"
         );
     }
-
     let ccx_obj = payload
         .get("export_report")
         .or_else(|| payload.get("calculix_export"))
@@ -3011,37 +3844,15 @@ fn print_tolerance_scan_human(payload: &Value) {
             .get("output_path")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let nodes = ccx.get("node_count").and_then(|v| v.as_u64()).unwrap_or(0);
         let elems = ccx
             .get("element_count")
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
-        let bolts = ccx
-            .get("bolt_pretension_sections")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let mesher = ccx
-            .get("mesher_used")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let bytes = ccx
-            .get("file_size_bytes")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let val_errs = payload
-            .get("validation_errors")
-            .and_then(|v| v.as_array())
-            .map(|a| a.len())
-            .unwrap_or(0);
-        let multi_body = payload
-            .get("multi_body_assembly")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
         println!(
-            "\nCalculiX .inp  : {out_p} ({mesher}, multi_body={multi_body}, {nodes} nodes, {elems} C3D4 elements, {bolts} bolt pretension section(s), {bytes} bytes, validation_errors={val_errs})"
+            "CalculiX   : {} ({elems} Elemente)",
+            sanitize_human_text(out_p, 80)
         );
     }
-
     let solve_obj = payload.get("solve_result").or_else(|| {
         if mode == "run_calculix" {
             Some(payload)
@@ -3049,54 +3860,22 @@ fn print_tolerance_scan_human(payload: &Value) {
             None
         }
     });
-    if let Some(tier) = payload.get("calculix_probe_tier").and_then(|v| v.as_str()) {
-        let exec_ver = payload
-            .get("execution_verified")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let banner_ok = payload
-            .get("version_banner_compatible")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        println!(
-            "CalculiX Probe : tier={tier} | execution_verified={exec_ver} | version_banner_compatible={banner_ok}"
-        );
-    }
     if let Some(sr) = solve_obj.filter(|v| v.is_object()) {
-        let bin = sr
-            .get("solver_binary")
-            .and_then(|v| v.as_str())
-            .unwrap_or("ccx");
-        let code = sr.get("exit_code").and_then(|v| v.as_i64()).unwrap_or(-1);
         let conv = sr
             .get("converged")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let dt = sr.get("elapsed_s").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let u_max = sr
-            .get("max_displacement_mm")
+        let vm = sr
+            .get("max_von_mises_mpa")
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0);
         let tir = sr
             .get("max_radial_tir_um")
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0);
-        let vm = sr
-            .get("max_von_mises_mpa")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
-        let p_c = sr
-            .get("max_contact_pressure_mpa")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
-        let gap = sr
-            .get("max_gap_opening_um")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
-        println!(
-            "CalculiX Solve : {bin} | exit={code} | converged={conv} | {dt:.2} s | max_u={u_max:.4} mm | TIR={tir:.2} um | VonMises={vm:.1} MPa | p_contact={p_c:.1} MPa | gap={gap:.2} um"
-        );
+        println!("CCX-Loesung: konvergiert={conv} | VonMises={vm:.1} MPa | TIR={tir:.2} um");
     }
+    println!("Hinweis: --json zeigt alle technischen Rohdaten.");
 }
 
 fn classify_ccx_resolution_source(resolved_path: Option<&Path>) -> Option<&'static str> {
@@ -3165,6 +3944,11 @@ fn build_solver_info_payload(refresh_probe: bool) -> Value {
 
     json!({
         "ok": true,
+        "builtin_tet10": {
+            "runnable": true,
+            "engine": "Labelle-Shewchuk Isosurface-Stuffing (Built-in Native Tet10)",
+            "external_dependency_required": false,
+        },
         "gmsh": {
             "runnable": gmsh_rep.is_runnable(),
             "resolved_path": gmsh_rep.resolved_path.as_ref().map(|p| p.to_string_lossy().to_string()),
@@ -3192,29 +3976,380 @@ fn build_solver_info_payload(refresh_probe: bool) -> Value {
 fn print_solver_info_human(payload: &Value) {
     let gmsh = &payload["gmsh"];
     let ccx = &payload["ccx"];
-    println!(
-        "Gmsh           : runnable={} | path={} | source={} | version={} (preferred={})",
-        gmsh["runnable"].as_bool().unwrap_or(false),
-        gmsh["resolved_path"].as_str().unwrap_or("none"),
-        gmsh["source"].as_str().unwrap_or("none"),
-        gmsh["version"].as_str().unwrap_or("none"),
-        gmsh["preferred_verified_version"]
-            .as_str()
-            .unwrap_or("4.15.2"),
-    );
-    if let Some(diag) = gmsh["diagnostic"].as_str().filter(|s| !s.is_empty()) {
-        println!("Gmsh Detail    : {diag}");
+    let gmsh_ok = gmsh["runnable"].as_bool().unwrap_or(false);
+    let ccx_ok = ccx["runnable"].as_bool().unwrap_or(false);
+    println!("GEHT (PASS) — Solver-Status: Integrierter Tet10-Vernetzer bereit");
+    println!("Integrierter Tet10-Vernetzer : bereit (eingebaut, kein Zusatzprogramm noetig)");
+    if gmsh_ok {
+        println!(
+            "Gmsh (optional)              : bereit (v{}) | {}",
+            gmsh["version"].as_str().unwrap_or("?"),
+            gmsh["resolved_path"].as_str().unwrap_or("none"),
+        );
+    } else {
+        println!("Gmsh (optional)              : nicht installiert (nicht erforderlich fuer Standard-FEM)");
     }
-    println!(
-        "CalculiX (ccx) : runnable={} | path={} | source={} | version={}",
-        ccx["runnable"].as_bool().unwrap_or(false),
-        ccx["resolved_path"].as_str().unwrap_or("none"),
-        ccx["source"].as_str().unwrap_or("none"),
-        ccx["version"].as_str().unwrap_or("none"),
-    );
-    if let Some(diag) = ccx["diagnostic"].as_str().filter(|s| !s.is_empty()) {
-        println!("CCX Detail     : {diag}");
+    if ccx_ok {
+        println!(
+            "CalculiX (ccx, optional)     : bereit ({}) | {}",
+            ccx["version"].as_str().unwrap_or("?"),
+            ccx["resolved_path"].as_str().unwrap_or("none"),
+        );
+    } else {
+        println!(
+            "CalculiX (ccx, optional)     : nicht installiert (optional fuer Mehrkoerper-Kontakt)"
+        );
     }
+    println!("Hinweis: --json zeigt alle technischen Rohdaten.");
+}
+
+fn run_add_thread_parsed(
+    parsed: &ParsedArgs,
+    ws_root: Option<PathBuf>,
+) -> (ToolResult, Option<ExitCode>) {
+    let Some(in_path) = parsed.positionals.first().map(String::as_str) else {
+        return (ToolResult::err(SPEC_ADD_THREAD.usage, json!({})), None);
+    };
+    let Some(raw_thread) = parsed.val("--thread") else {
+        return (
+            ToolResult::err(
+                "Missing required flag '--thread <GEWINDE>' (z.B. --thread M12x1.5)",
+                json!({ "command": "add-thread", "flag": "--thread", "file_written": false }),
+            ),
+            None,
+        );
+    };
+    let trimmed_thread = raw_thread.trim();
+    let Some(iso_spec) = lookup_thread_spec(trimmed_thread) else {
+        return (
+            ToolResult::err(
+                format!(
+                    "Unbekannte ISO/DIN-Gewindebezeichnung '{trimmed_thread}' (nicht in ISO_THREAD_SPECS)"
+                ),
+                json!({
+                    "command": "add-thread",
+                    "flag": "--thread",
+                    "value": raw_thread,
+                    "file_written": false,
+                }),
+            ),
+            None,
+        );
+    };
+    let left_hand = trimmed_thread.to_ascii_uppercase().contains("LH");
+    let full_desig = if left_hand {
+        format!("{} LH", iso_spec.designation)
+    } else {
+        iso_spec.designation.to_string()
+    };
+    let modeled_3d = parsed.has("--3d");
+
+    let target_out = parsed.val("--out").unwrap_or(in_path);
+    let out_ext = Path::new(target_out)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !matches!(out_ext.as_str(), "hcad" | "hcproj") {
+        return (
+            ToolResult::err(
+                format!(
+                    "Unsupported output extension for 'add-thread' target '{target_out}' (only '.hcad' or '.hcproj' are allowed)"
+                ),
+                json!({ "command": "add-thread", "output_path": target_out, "file_written": false }),
+            ),
+            None,
+        );
+    }
+
+    let feature_id_opt = match parsed.u64_positive("--feature-id") {
+        Ok(v) => v,
+        Err(e) => return (e, None),
+    };
+    let bcd_opt = match parsed.f64_positive("--bcd") {
+        Ok(v) => v,
+        Err(e) => return (e, None),
+    };
+    let count_opt = match parsed.u64_positive("--count") {
+        Ok(v) => v,
+        Err(e) => return (e, None),
+    };
+    let x_opt = match parsed.f64("--x") {
+        Ok(v) => v,
+        Err(e) => return (e, None),
+    };
+    let y_opt = match parsed.f64("--y") {
+        Ok(v) => v,
+        Err(e) => return (e, None),
+    };
+    let depth_opt = match parsed.f64_positive("--depth") {
+        Ok(v) => v,
+        Err(e) => return (e, None),
+    };
+    let through_flag = parsed.has("--through");
+    if depth_opt.is_some() && through_flag {
+        return (
+            ToolResult::err(
+                "Konflikt: '--depth' und '--through' koennen nicht kombiniert werden.",
+                json!({ "command": "add-thread", "file_written": false }),
+            ),
+            Some(ExitCode::from(2)),
+        );
+    }
+
+    let has_fid = feature_id_opt.is_some();
+    let has_pattern = bcd_opt.is_some() || count_opt.is_some();
+    let has_point = x_opt.is_some() || y_opt.is_some();
+    let mode_count = usize::from(has_fid) + usize::from(has_pattern) + usize::from(has_point);
+    if mode_count > 1 {
+        return (
+            ToolResult::err(
+                "Konflikt: Bitte genau einen Modus waehlen (--feature-id ODER --bcd/--count ODER --x/--y).",
+                json!({ "command": "add-thread", "file_written": false }),
+            ),
+            Some(ExitCode::from(2)),
+        );
+    }
+    if has_pattern && (bcd_opt.is_none() || count_opt.is_none()) {
+        return (
+            ToolResult::err(
+                "Neuer Gewinde-Lochkreis erfordert sowohl '--bcd <MM>' als auch '--count <N>'.",
+                json!({ "command": "add-thread", "file_written": false }),
+            ),
+            None,
+        );
+    }
+
+    let mut sess = match open_session(in_path, ws_root) {
+        Ok(s) => s,
+        Err(e) => return (e, None),
+    };
+    if let Err(e) = sess.resolve_sandboxed_output_path(target_out) {
+        return (
+            ToolResult::err(
+                e,
+                json!({ "output_path": target_out, "file_written": false }),
+            ),
+            None,
+        );
+    }
+
+    let through_all = depth_opt.is_none();
+    let depth_mm = depth_opt.unwrap_or(20.0);
+
+    let (mode_label, affected_feature_id) = if has_pattern {
+        let bcd = bcd_opt.unwrap_or(0.0);
+        let count = count_opt.unwrap_or(0);
+        let add_res = sess.call_tool(
+            "cad_add_feature",
+            &json!({
+                "type": "circular_hole_pattern",
+                "name": format!("Gewinde-Lochkreis ({count}× {full_desig}, TK Ø{bcd:.0})"),
+                "bolt_circle_dia_mm": bcd,
+                "count": count,
+                "hole_dia_mm": iso_spec.core_drill_mm,
+                "depth_mm": depth_mm,
+                "through_all": through_all,
+                "thread_designation": full_desig,
+                "modeled_thread_3d": modeled_3d,
+                "left_hand": left_hand,
+            }),
+        );
+        if add_res.is_error {
+            return (add_res, None);
+        }
+        let fid = add_res.payload.get("feature_id").and_then(Value::as_u64);
+        ("new_circular_hole_pattern", fid)
+    } else if has_point {
+        let x_mm = x_opt.unwrap_or(0.0);
+        let y_mm = y_opt.unwrap_or(0.0);
+        let add_res = sess.call_tool(
+            "cad_add_feature",
+            &json!({
+                "type": "hole_wizard",
+                "name": format!("Gewindebohrung {full_desig} ({x_mm:.1}, {y_mm:.1})"),
+                "x_mm": x_mm,
+                "y_mm": y_mm,
+                "diameter_mm": iso_spec.core_drill_mm,
+                "depth_mm": depth_mm,
+                "through_all": through_all,
+                "thread_designation": full_desig,
+                "modeled_thread_3d": modeled_3d,
+            }),
+        );
+        if add_res.is_error {
+            return (add_res, None);
+        }
+        let fid = add_res.payload.get("feature_id").and_then(Value::as_u64);
+        ("new_hole_wizard", fid)
+    } else {
+        // Attach real ISO thread to an existing CircularHolePattern
+        let target_fid: u32 = if let Some(fid_u64) = feature_id_opt {
+            let Ok(fid) = u32::try_from(fid_u64) else {
+                return (
+                    ToolResult::err(
+                        format!("Feature-ID #{fid_u64} ausserhalb des gueltigen Bereichs"),
+                        json!({ "command": "add-thread", "feature_id": fid_u64, "file_written": false }),
+                    ),
+                    None,
+                );
+            };
+            match sess.doc.features.iter().find(|f| f.id == fid) {
+                Some(f) if matches!(f.kind, FeatureKind::CircularHolePattern { .. }) => fid,
+                Some(f) => {
+                    return (
+                        ToolResult::err(
+                            format!(
+                                "Feature '{}' (#{fid}) ist kein kreisfoermiges Bohrungsmuster (CircularHolePattern)",
+                                f.name
+                            ),
+                            json!({ "command": "add-thread", "feature_id": fid, "file_written": false }),
+                        ),
+                        None,
+                    );
+                }
+                None => {
+                    return (
+                        ToolResult::err(
+                            format!("Feature #{fid} nicht gefunden"),
+                            json!({ "command": "add-thread", "feature_id": fid, "file_written": false }),
+                        ),
+                        None,
+                    );
+                }
+            }
+        } else {
+            let pattern_ids: Vec<u32> = sess
+                .doc
+                .features
+                .iter()
+                .filter(|f| {
+                    !f.suppressed && matches!(f.kind, FeatureKind::CircularHolePattern { .. })
+                })
+                .map(|f| f.id)
+                .collect();
+            match pattern_ids.as_slice() {
+                [only_id] => *only_id,
+                [] => {
+                    return (
+                        ToolResult::err(
+                            "Kein bestehender Lochkreis (CircularHolePattern) im Bauteil gefunden; bitte '--bcd <MM> --count <N>' oder '--x <MM> --y <MM>' angeben.",
+                            json!({ "command": "add-thread", "file_written": false }),
+                        ),
+                        None,
+                    );
+                }
+                many => {
+                    return (
+                        ToolResult::err(
+                            format!(
+                                "Mehrere Lochkreise gefunden ({many:?}); bitte mit '--feature-id <ID>' eindeutig auswaehlen."
+                            ),
+                            json!({
+                                "command": "add-thread",
+                                "candidate_feature_ids": many,
+                                "file_written": false,
+                            }),
+                        ),
+                        None,
+                    );
+                }
+            }
+        };
+
+        if let Some(node) = sess.doc.features.iter_mut().find(|f| f.id == target_fid) {
+            if let FeatureKind::CircularHolePattern {
+                bolt_circle_dia_mm,
+                hole_dia_mm,
+                count,
+                ..
+            } = &mut node.kind
+            {
+                *hole_dia_mm = iso_spec.core_drill_mm;
+                node.name = format!(
+                    "Lochkreis ({}× {full_desig}, TK Ø{:.0})",
+                    *count, *bolt_circle_dia_mm
+                );
+            }
+        }
+        if modeled_3d {
+            if let (Some(lk_idx), Some(fil_idx)) = (
+                sess.doc.features.iter().position(|f| f.id == target_fid),
+                sess.doc.features.iter().position(|f| {
+                    matches!(f.kind, FeatureKind::Fillet { ref edge_ids, .. } if edge_ids.is_empty())
+                }),
+            ) {
+                if lk_idx < fil_idx {
+                    let fil = sess.doc.features.remove(fil_idx);
+                    sess.doc.features.insert(lk_idx, fil);
+                }
+            }
+        }
+        if let Err(e) = sess.doc.set_circular_hole_pattern_thread(
+            target_fid,
+            iso_spec.designation,
+            modeled_3d,
+            left_hand,
+        ) {
+            return (
+                ToolResult::err(e, json!({ "command": "add-thread", "file_written": false })),
+                None,
+            );
+        }
+        sess.rebuild();
+        if sess.last_build.has_errors() {
+            return (
+                ToolResult::err(
+                    "Bauteil-Rebuild nach Gewindezuweisung fehlgeschlagen; Ziel-Datei bleibt unveraendert.",
+                    json!({ "command": "add-thread", "feature_id": target_fid, "file_written": false }),
+                ),
+                None,
+            );
+        }
+        ("attach_existing_pattern", Some(u64::from(target_fid)))
+    };
+
+    let save_res = sess.call_tool("cad_save", &json!({ "path": target_out }));
+    if save_res.is_error {
+        return (save_res, None);
+    }
+    let state_res = sess.call_tool("cad_get_state", &json!({}));
+    let saved_path = save_res
+        .payload
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or(target_out);
+    let auth_count = state_res
+        .payload
+        .get("authoritative_thread_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let inf_count = state_res
+        .payload
+        .get("inferred_thread_hint_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    (
+        ToolResult::ok(json!({
+            "ok": true,
+            "mode": mode_label,
+            "part_name": state_res.payload["part_name"],
+            "thread_designation": full_desig,
+            "tap_drill_mm": iso_spec.core_drill_mm,
+            "modeled_3d": modeled_3d,
+            "left_hand": left_hand,
+            "feature_id": affected_feature_id,
+            "output_path": saved_path,
+            "authoritative_thread_count": auth_count,
+            "authoritative_threads": state_res.payload["authoritative_threads"],
+            "inferred_thread_hint_count": inf_count,
+            "inferred_thread_hints": state_res.payload["inferred_thread_hints"],
+            "material_label": state_res.payload["material_label"],
+            "verified_mass_kg": state_res.payload["verified_mass_kg"],
+            "mass_properties": state_res.payload["mass_properties"],
+        })),
+        None,
+    )
 }
 
 fn run_assembly_parsed(parsed: &ParsedArgs, ws_root: Option<PathBuf>) -> ToolResult {
@@ -3351,18 +4486,21 @@ fn run_assembly_parsed(parsed: &ParsedArgs, ws_root: Option<PathBuf>) -> ToolRes
 
 fn print_usage() {
     println!(
-        "hainbuch-cli {} — Headless JSON CAD Automation CLI\n\n\
-         GLOBAL OPTIONS:\n  \
+        "hainbuch-cli {} — Human-First & JSON CAD Automation CLI\n\n\
+         GLOBAL OPTIONS (accepted before or after subcommand):\n  \
+           --human | --summary | --short   Kompakte deutsche Zusammenfassung (GEHT / GEHT NICHT; Standard im Terminal)\n  \
+           --json                          Vollstaendige Maschinen-Ausgabe (Standard in Pipes/Skripten; Env: HAINBUCH_CLI_FORMAT)\n  \
            --workspace-root <DIR> | --workspace-root=<DIR>\n  \
            --help | -h | --version | -V\n\n\
          COMMANDS:\n  \
-           new <out.hcad|.hcproj> [--template empty|sample_flange] [--name NAME] [--material 42CrMo4|6061|...]\n  \
+           new <out.hcad|.hcproj> [--template empty|flange|sample_flange] [--thread M12x1.5] [--3d] [--name NAME] [--material 42CrMo4|6061|...]\n  \
+           add-thread <file.hcad|.hcproj> --thread <M12x1.5> [--feature-id N | --bcd MM --count N | --x MM --y MM] [--depth MM | --through] [--3d] [--out <out.hcad|.hcproj>]\n  \
            inspect <file.hcad|.hcproj|.hcasm|.step|.iges|.stl|.brep> [--material MAT] [--balancing-rpm RPM] [--axis X|Y|Z] [--balancing-grade G2.5] [--gdt]\n  \
            topology <file.hcad|.hcproj> [--faces|--edges] [--planar] [--cylindrical] [--circular] [--limit N]\n  \
            render <file.hcad|.hcproj> <out.png> [--preset quad|iso|front|top|right|section_z|section_x] [--width 960] [--height 720] [--annotate-ids] [--no-ssaa]\n  \
            export <file.hcad|.hcproj|.hcasm|.step|.iges|.stl|.brep> <out.step|.iges|.stl|.3mf|.brep|.obj|.gltf> [--format FMT] [--ap242] [--material MAT] [--deflection MM]\n  \
            assembly <file.hcasm> [--set-material COMP_ID=MAT]... [--export-step OUT.step] [--export-stl OUT.stl] [--export-bom-csv OUT.csv] [--export-bom-json OUT.json] [--export-mass-report OUT.json] [--export-urdf OUT.urdf] [--save OUT.hcasm] [--lightweight] [--run-nbody-contact] [--contact-mode bonded|frictionless|frictional] [--friction-mu 0.2] [--grid-res 5] [--fixed-body 0] [--loaded-body 1] [--fx 0] [--fy -10000] [--fz 0] [--pretension 0]\n  \
-           solver-info [--json] [--refresh-probe]\n  \
+           solver-info [--human|--json] [--refresh-probe]\n  \
            dfm <file.hcad|.hcproj> [--stock-allow 2.0] [--min-wall 1.5] [--min-fillet 0.5] [--report-only]\n  \
            verify <file.hcad|.hcproj|.step|.iges|.stl|.brep> [--material MAT] [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--vol-tol-pct 1.0] [--min-mass-kg KG] [--max-mass-kg KG] [--balancing-rpm RPM] [--balancing-grade G2_5] [--evidence-graph] [--validation-policy concept_design|industrial_release|safety_critical_production|digital_twin_release] [--coupled-scenario FILE_OR_JSON] [--hmac-key-id ID] [--hmac-secret-env VAR] [--no-watertight-mesh] [--max-mesh-vol-err-pct PCT] [--no-gdt]\n  \
            tolerance-scan [file.hcad|file.hcproj|file.hcasm] [--mode scan|defeature_preview|export_calculix|run_calculix|full|clamping_curve|monte_carlo_3d] [--rpm 6000] [--draw-force 40000] [--target-runout 10] [--samples 128] [--seed 0] [--calculix-out out.inp] [--run-ccx] [--single-body] [--timeout 120] [--grid-res 8] [--no-defeature] [--json]\n  \
@@ -3370,9 +4508,9 @@ fn print_usage() {
            optimize <file.hcad|.hcproj> <auto-balance|add-kss|apply-tolerances|tune|snapshot|workholding-multifidelity> [--rpm 6000] [--axis Y] [--target-grade G2_5] [--out <out.hcad>] [--count 6] [--dia 5] [--bcd 95] [--depth 25] [--seed 0] [--confirm-spec SPEC_ID] [--material <mat>] [--param K=V] [--from-top] [--commit-best] [--dry-run] [--json]\n  \
            featureworks <file.hcad|.hcproj|.step|.iges|.brep|.stl>\n  \
            cam <file.hcad|.hcproj> [--controller fanuc|siemens_840d|heidenhain] [--out <file.nc|.mpf|.h>] [--stock-allow 2.0] [--stepdown 6.0] [--adaptive-trochoidal]\n  \
-           fem <file.hcad|.hcproj> [--mesher auto|tet4|tet10|hex8] [--res 10] [--analysis-type static|thermal|buckling|thermomechanical] [--adaptive] [--fixed bottom] [--load top] [--fx 0] [--fy -5000] [--fz 0]\n  \
-           modal <file.hcad|.hcproj> [--modes 4] [--mesher auto|tet4|tet10|hex8] [--res 8] [--fixed bottom] [--campbell] [--campbell-only] [--operating-rpm 8000] [--damping 0.02] [--anisotropy 1.0] [--unbalance 0]\n  \
-           drawing <file.hcad|.hcproj|.hcasm> <out.svg|.pdf|.dxf> [--sheet A4|A3]\n  \
+           fem <file.hcad|.hcproj> [--mesher auto|native|tet4|tet10|hex8] [--res 10] [--analysis-type static|thermal|buckling|thermomechanical] [--adaptive] [--fixed bottom] [--load top] [--fx 0] [--fy -5000] [--fz 0]\n  \
+           modal <file.hcad|.hcproj> [--modes 4] [--mesher auto|native|tet4|tet10|hex8] [--res 8] [--fixed bottom] [--campbell] [--campbell-only] [--operating-rpm 8000] [--damping 0.02] [--anisotropy 1.0] [--unbalance 0]\n  \
+           drawing <file.hcad|.hcproj|.hcasm> <out.svg|.pdf|.dxf> [--sheet A4|A3|A2|A1|A0] [--hole-table] [--no-hole-table]\n  \
            heal <file.hcad|.hcproj|.step> [--out <out.hcad|.hcproj>]\n  \
            direct-edit <file.hcad|.hcproj> <delete_face|move_face|split_face|deep_heal> [--face ID] [--faces ID1,ID2] [--offset MM] [--plane right] [--plane-offset MM] [--angle DEG] [--name NAME] [--out <out.hcad|.hcproj>]\n  \
            batch <steps.json> [--continue-on-error]  (JSON array of {{\"tool\": \"cad_...\", \"args\": {{...}}}})",
@@ -3382,12 +4520,15 @@ fn print_usage() {
 
 fn print_command_help(spec: &CommandSpec) {
     println!("Usage: {}", spec.usage);
-    println!("Global options: --workspace-root <DIR> | --workspace-root=<DIR>");
+    println!(
+        "Global options: --human | --summary | --short | --json | --workspace-root <DIR> | --workspace-root=<DIR>"
+    );
 }
 
 fn parse_or_help(
     spec: &CommandSpec,
     sub_tokens: &[String],
+    out_mode: CliOutputMode,
 ) -> Result<Option<ParsedArgs>, ExitCode> {
     match parse_command_args(spec, sub_tokens) {
         Ok(ParseOutcome::Help) => {
@@ -3395,7 +4536,7 @@ fn parse_or_help(
             Ok(None)
         }
         Ok(ParseOutcome::Parsed(p)) => Ok(Some(p)),
-        Err(err_res) => Err(print_result(&err_res)),
+        Err(err_res) => Err(print_result_with_mode(spec.name, &err_res, out_mode)),
     }
 }
 
@@ -3405,15 +4546,34 @@ fn main() -> ExitCode {
         print_usage();
         return ExitCode::SUCCESS;
     }
-    let (args, ws_root) = match extract_global_flags(&raw_args) {
-        Ok(pair) => pair,
-        Err(err_res) => return print_result(&err_res),
+    let fallback_err_mode = if std::io::stdout().is_terminal() {
+        CliOutputMode::Human
+    } else {
+        CliOutputMode::Json
     };
+    let (args, global_opts) = match extract_global_options(&raw_args) {
+        Ok(pair) => pair,
+        Err(GlobalFlagError::Standard(err_res)) => {
+            return print_result_with_mode("cli", &err_res, fallback_err_mode);
+        }
+        Err(GlobalFlagError::UsageConflict(err_res)) => {
+            return emit_command_result("cli", &err_res, ExitCode::from(2), fallback_err_mode);
+        }
+    };
+    let ws_root = global_opts.workspace_root;
+    let out_mode = global_opts.output_mode;
+    let legacy_human_mode = if global_opts.explicit_output_override {
+        out_mode
+    } else {
+        CliOutputMode::Human
+    };
+
     if args.is_empty() {
-        return print_result(&ToolResult::err(
-            "Missing subcommand. Run 'hainbuch-cli --help'.",
-            json!({}),
-        ));
+        return print_result_with_mode(
+            "cli",
+            &ToolResult::err("Missing subcommand. Run 'hainbuch-cli --help'.", json!({})),
+            out_mode,
+        );
     }
     if args[0] == "--help" || args[0] == "-h" {
         if args.len() == 1 {
@@ -3426,17 +4586,25 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
         }
-        return print_result(&ToolResult::err(
-            format!("Unexpected extra argument(s) after '{}'", args[0]),
-            json!({ "extra_args": &args[1..] }),
-        ));
+        return print_result_with_mode(
+            "cli",
+            &ToolResult::err(
+                format!("Unexpected extra argument(s) after '{}'", args[0]),
+                json!({ "extra_args": &args[1..] }),
+            ),
+            out_mode,
+        );
     }
     if args[0] == "--version" || args[0] == "-V" {
         if args.len() > 1 {
-            return print_result(&ToolResult::err(
-                format!("Unexpected extra argument(s) after '{}'", args[0]),
-                json!({ "extra_args": &args[1..] }),
-            ));
+            return print_result_with_mode(
+                "cli",
+                &ToolResult::err(
+                    format!("Unexpected extra argument(s) after '{}'", args[0]),
+                    json!({ "extra_args": &args[1..] }),
+                ),
+                out_mode,
+            );
         }
         println!(
             "hainbuch-cli {}",
@@ -3449,13 +4617,17 @@ fn main() -> ExitCode {
 
     match args[0].as_str() {
         "new" => {
-            let parsed = match parse_or_help(&SPEC_NEW, sub_tokens) {
+            let parsed = match parse_or_help(&SPEC_NEW, sub_tokens, out_mode) {
                 Ok(Some(p)) => p,
                 Ok(None) => return ExitCode::SUCCESS,
                 Err(code) => return code,
             };
             let Some(out_path) = parsed.positionals.first().map(String::as_str) else {
-                return print_result(&ToolResult::err(SPEC_NEW.usage, json!({})));
+                return print_result_with_mode(
+                    "new",
+                    &ToolResult::err(SPEC_NEW.usage, json!({})),
+                    out_mode,
+                );
             };
             let out_ext = std::path::Path::new(out_path)
                 .extension()
@@ -3463,73 +4635,175 @@ fn main() -> ExitCode {
                 .unwrap_or("")
                 .to_ascii_lowercase();
             if !matches!(out_ext.as_str(), "hcad" | "hcproj") {
-                return print_result(&ToolResult::err(
-                    format!(
-                        "Unsupported file extension '{}' for 'hainbuch-cli new' target '{}' (only '.hcad' or '.hcproj' are allowed)",
-                        if out_ext.is_empty() {
-                            "<none>".to_string()
-                        } else {
-                            format!(".{out_ext}")
-                        },
-                        out_path
+                return print_result_with_mode(
+                    "new",
+                    &ToolResult::err(
+                        format!(
+                            "Unsupported file extension '{}' for 'hainbuch-cli new' target '{}' (only '.hcad' or '.hcproj' are allowed)",
+                            if out_ext.is_empty() {
+                                "<none>".to_string()
+                            } else {
+                                format!(".{out_ext}")
+                            },
+                            out_path
+                        ),
+                        json!({
+                            "command": "new",
+                            "path": out_path,
+                            "extension": out_ext,
+                            "valid_extensions": ["hcad", "hcproj"],
+                            "file_written": false,
+                        }),
                     ),
-                    json!({
-                        "command": "new",
-                        "path": out_path,
-                        "extension": out_ext,
-                        "valid_extensions": ["hcad", "hcproj"],
-                        "file_written": false,
-                    }),
-                ));
+                    out_mode,
+                );
             }
             let template = parsed.val("--template").unwrap_or("empty");
             if let Err(e) = validate_template(template) {
-                return print_result(&e);
+                return print_result_with_mode("new", &e, out_mode);
+            }
+            let is_flange_template = matches!(
+                template.trim().to_ascii_lowercase().as_str(),
+                "sample_flange" | "flange" | "hainbuch_flange"
+            );
+            let thread_opt = parsed.val("--thread").map(str::trim);
+            let modeled_3d = parsed.has("--3d");
+            if modeled_3d && thread_opt.is_none() {
+                return print_result_with_mode(
+                    "new",
+                    &ToolResult::err(
+                        "Flag '--3d' erfordert '--thread <GEWINDE>' (z.B. --template flange --thread M12x1.5 --3d)",
+                        json!({ "command": "new", "flag": "--3d", "file_written": false }),
+                    ),
+                    out_mode,
+                );
+            }
+            if let Some(raw_th) = thread_opt {
+                if raw_th.is_empty() || lookup_thread_spec(raw_th).is_none() {
+                    return print_result_with_mode(
+                        "new",
+                        &ToolResult::err(
+                            format!(
+                                "Unbekannte ISO/DIN-Gewindebezeichnung '{raw_th}' (nicht in ISO_THREAD_SPECS)"
+                            ),
+                            json!({
+                                "command": "new",
+                                "flag": "--thread",
+                                "value": raw_th,
+                                "file_written": false,
+                            }),
+                        ),
+                        out_mode,
+                    );
+                }
+                if !is_flange_template {
+                    return print_result_with_mode(
+                        "new",
+                        &ToolResult::err(
+                            "Flag '--thread' erfordert '--template flange' (bzw. '--template sample_flange')",
+                            json!({
+                                "command": "new",
+                                "flag": "--thread",
+                                "template": template,
+                                "file_written": false,
+                            }),
+                        ),
+                        out_mode,
+                    );
+                }
             }
             if let Some(m) = parsed.val("--material") {
                 if let Err(e) = validate_material(m) {
-                    return print_result(&e);
+                    return print_result_with_mode("new", &e, out_mode);
                 }
             }
             let mut sess = new_cli_session(ws_root);
             if let Err(e) = sess.resolve_sandboxed_output_path(out_path) {
-                return print_result(&ToolResult::err(e, json!({ "path": out_path })));
+                return print_result_with_mode(
+                    "new",
+                    &ToolResult::err(e, json!({ "path": out_path, "file_written": false })),
+                    out_mode,
+                );
             }
             let mut new_args = json!({
                 "template": template,
-                "name": parsed.val("--name").unwrap_or("Part1"),
             });
+            if let Some(n) = parsed.val("--name") {
+                new_args["name"] = json!(n);
+            } else if !is_flange_template {
+                new_args["name"] = json!("Part1");
+            }
             if let Some(m) = parsed.val("--material") {
                 new_args["material"] = json!(m);
             }
+            if let Some(th) = thread_opt {
+                new_args["thread_designation"] = json!(th);
+                if modeled_3d {
+                    new_args["modeled_thread_3d"] = json!(true);
+                }
+            }
             let r1 = sess.call_tool("cad_new_part", &new_args);
             if r1.is_error {
-                return print_result(&r1);
+                return print_result_with_mode("new", &r1, out_mode);
             }
-            let r2 = sess.call_tool("cad_save", &json!({ "path": out_path }));
-            print_result(&r2)
+            let mut r2 = sess.call_tool("cad_save", &json!({ "path": out_path }));
+            if !r2.is_error {
+                if let Some(obj) = r2.payload.as_object_mut() {
+                    obj.insert("template".into(), json!(template));
+                    for k in [
+                        "part_name",
+                        "material_label",
+                        "material_display_name",
+                        "verified_mass_kg",
+                        "mass_properties",
+                        "authoritative_threads",
+                        "authoritative_thread_count",
+                        "inferred_thread_hints",
+                        "inferred_thread_hint_count",
+                    ] {
+                        if let Some(v) = r1.payload.get(k) {
+                            obj.entry(k.to_string()).or_insert_with(|| v.clone());
+                        }
+                    }
+                }
+            }
+            print_result_with_mode("new", &r2, out_mode)
+        }
+        "add-thread" => {
+            let parsed = match parse_or_help(&SPEC_ADD_THREAD, sub_tokens, out_mode) {
+                Ok(Some(p)) => p,
+                Ok(None) => return ExitCode::SUCCESS,
+                Err(code) => return code,
+            };
+            let (res, explicit_code) = run_add_thread_parsed(&parsed, ws_root);
+            let code = explicit_code.unwrap_or_else(|| evaluate_standard_exit_code(&res));
+            emit_command_result("add-thread", &res, code, out_mode)
         }
         "inspect" => {
-            let parsed = match parse_or_help(&SPEC_INSPECT, sub_tokens) {
+            let parsed = match parse_or_help(&SPEC_INSPECT, sub_tokens, out_mode) {
                 Ok(Some(p)) => p,
                 Ok(None) => return ExitCode::SUCCESS,
                 Err(code) => return code,
             };
             let Some(path) = parsed.positionals.first().map(String::as_str) else {
-                return print_result(&ToolResult::err(SPEC_INSPECT.usage, json!({})));
+                return print_result_with_mode(
+                    "inspect",
+                    &ToolResult::err(SPEC_INSPECT.usage, json!({})),
+                    out_mode,
+                );
             };
             let bal_rpm = match parsed.f64_non_negative("--balancing-rpm") {
                 Ok(v) => v,
-                Err(e) => return print_result(&e),
+                Err(e) => return print_result_with_mode("inspect", &e, out_mode),
             };
             if let Some(ax) = parsed.val("--axis") {
                 if let Err(e) = validate_axis("--axis", ax) {
-                    return print_result(&e);
+                    return print_result_with_mode("inspect", &e, out_mode);
                 }
             }
             if let Some(gr) = parsed.val("--balancing-grade") {
                 if let Err(e) = validate_balancing_grade("--balancing-grade", gr) {
-                    return print_result(&e);
+                    return print_result_with_mode("inspect", &e, out_mode);
                 }
             }
             match open_session_with_material_and_refresh(
@@ -3554,7 +4828,7 @@ fn main() -> ExitCode {
                             }
                             let bal_res = s.call_tool("cad_measure", &m_args);
                             if bal_res.is_error {
-                                return print_result(&bal_res);
+                                return print_result_with_mode("inspect", &bal_res, out_mode);
                             }
                             if let Some(obj) = st.payload.as_object_mut() {
                                 obj.insert(
@@ -3567,32 +4841,40 @@ fn main() -> ExitCode {
                             let gdt_res =
                                 s.call_tool("cad_measure", &json!({ "mode": "gdt_runout" }));
                             if gdt_res.is_error {
-                                return print_result(&gdt_res);
+                                return print_result_with_mode("inspect", &gdt_res, out_mode);
                             }
                             if let Some(obj) = st.payload.as_object_mut() {
                                 obj.insert("gdt_metrology".into(), gdt_res.payload);
                             }
                         }
                     }
-                    print_result(&st)
+                    print_result_with_mode("inspect", &st, out_mode)
                 }
-                Err(e) => print_result(&e),
+                Err(e) => print_result_with_mode("inspect", &e, out_mode),
             }
         }
         "topology" => {
-            let parsed = match parse_or_help(&SPEC_TOPOLOGY, sub_tokens) {
+            let parsed = match parse_or_help(&SPEC_TOPOLOGY, sub_tokens, out_mode) {
                 Ok(Some(p)) => p,
                 Ok(None) => return ExitCode::SUCCESS,
                 Err(code) => return code,
             };
             let Some(path) = parsed.positionals.first().map(String::as_str) else {
-                return print_result(&ToolResult::err(SPEC_TOPOLOGY.usage, json!({})));
+                return print_result_with_mode(
+                    "topology",
+                    &ToolResult::err(SPEC_TOPOLOGY.usage, json!({})),
+                    out_mode,
+                );
             };
             if parsed.has("--faces") && parsed.has("--edges") {
-                return print_result(&ToolResult::err(
-                    "Incompatible flags: '--faces' and '--edges' are mutually exclusive (omit both to inspect faces and edges)",
-                    json!({ "command": "topology" }),
-                ));
+                return print_result_with_mode(
+                    "topology",
+                    &ToolResult::err(
+                        "Incompatible flags: '--faces' and '--edges' are mutually exclusive (omit both to inspect faces and edges)",
+                        json!({ "command": "topology" }),
+                    ),
+                    out_mode,
+                );
             }
             let kind = if parsed.has("--faces") {
                 "faces"
@@ -3603,7 +4885,7 @@ fn main() -> ExitCode {
             };
             let limit_opt = match parsed.u64_positive("--limit") {
                 Ok(v) => v,
-                Err(e) => return print_result(&e),
+                Err(e) => return print_result_with_mode("topology", &e, out_mode),
             };
             let mut topo_args = json!({
                 "kind": kind,
@@ -3615,12 +4897,16 @@ fn main() -> ExitCode {
                 topo_args["limit"] = json!(lim);
             }
             match open_session(path, ws_root) {
-                Ok(mut s) => print_result(&s.call_tool("cad_inspect_topology", &topo_args)),
-                Err(e) => print_result(&e),
+                Ok(mut s) => print_result_with_mode(
+                    "topology",
+                    &s.call_tool("cad_inspect_topology", &topo_args),
+                    out_mode,
+                ),
+                Err(e) => print_result_with_mode("topology", &e, out_mode),
             }
         }
         "render" => {
-            let parsed = match parse_or_help(&SPEC_RENDER, sub_tokens) {
+            let parsed = match parse_or_help(&SPEC_RENDER, sub_tokens, out_mode) {
                 Ok(Some(p)) => p,
                 Ok(None) => return ExitCode::SUCCESS,
                 Err(code) => return code,
@@ -3629,64 +4915,80 @@ fn main() -> ExitCode {
                 parsed.positionals.first().map(String::as_str),
                 parsed.positionals.get(1).map(String::as_str),
             ) else {
-                return print_result(&ToolResult::err(SPEC_RENDER.usage, json!({})));
+                return print_result_with_mode(
+                    "render",
+                    &ToolResult::err(SPEC_RENDER.usage, json!({})),
+                    out_mode,
+                );
             };
             let preset = parsed.val("--preset").unwrap_or("quad");
             if RenderViewPreset::parse(preset).is_none() {
-                return print_result(&ToolResult::err(
-                    format!("Unknown render preset '{preset}'"),
-                    json!({
-                        "flag": "--preset",
-                        "value": preset,
-                        "valid": ["quad", "iso", "front", "back", "top", "bottom", "right", "left", "section_z", "section_x"]
-                    }),
-                ));
+                return print_result_with_mode(
+                    "render",
+                    &ToolResult::err(
+                        format!("Unknown render preset '{preset}'"),
+                        json!({
+                            "flag": "--preset",
+                            "value": preset,
+                            "valid": ["quad", "iso", "front", "back", "top", "bottom", "right", "left", "section_z", "section_x"]
+                        }),
+                    ),
+                    out_mode,
+                );
             }
             let width: u64 = match parsed.u64_positive("--width") {
                 Ok(v) => v.unwrap_or(960),
-                Err(e) => return print_result(&e),
+                Err(e) => return print_result_with_mode("render", &e, out_mode),
             };
             let height: u64 = match parsed.u64_positive("--height") {
                 Ok(v) => v.unwrap_or(720),
-                Err(e) => return print_result(&e),
+                Err(e) => return print_result_with_mode("render", &e, out_mode),
             };
             let ssaa = !parsed.has("--no-ssaa");
             let annotate_ids = parsed.has("--annotate-ids");
             match open_session(path, ws_root) {
-                Ok(mut s) => print_result(&s.call_tool(
-                    "cad_render_views",
-                    &json!({
-                        "preset": preset,
-                        "width": width,
-                        "height": height,
-                        "ssaa": ssaa,
-                        "annotate_ids": annotate_ids,
-                        "output_path": out_png,
-                    }),
-                )),
-                Err(e) => print_result(&e),
+                Ok(mut s) => print_result_with_mode(
+                    "render",
+                    &s.call_tool(
+                        "cad_render_views",
+                        &json!({
+                            "preset": preset,
+                            "width": width,
+                            "height": height,
+                            "ssaa": ssaa,
+                            "annotate_ids": annotate_ids,
+                            "output_path": out_png,
+                        }),
+                    ),
+                    out_mode,
+                ),
+                Err(e) => print_result_with_mode("render", &e, out_mode),
             }
         }
         "dfm" => {
-            let parsed = match parse_or_help(&SPEC_DFM, sub_tokens) {
+            let parsed = match parse_or_help(&SPEC_DFM, sub_tokens, out_mode) {
                 Ok(Some(p)) => p,
                 Ok(None) => return ExitCode::SUCCESS,
                 Err(code) => return code,
             };
             let Some(path) = parsed.positionals.first().map(String::as_str) else {
-                return print_result(&ToolResult::err(SPEC_DFM.usage, json!({})));
+                return print_result_with_mode(
+                    "dfm",
+                    &ToolResult::err(SPEC_DFM.usage, json!({})),
+                    out_mode,
+                );
             };
             let stock_allow: f64 = match parsed.f64_non_negative("--stock-allow") {
                 Ok(v) => v.unwrap_or(2.0),
-                Err(e) => return print_result(&e),
+                Err(e) => return print_result_with_mode("dfm", &e, out_mode),
             };
             let min_wall: f64 = match parsed.f64_positive("--min-wall") {
                 Ok(v) => v.unwrap_or(1.5),
-                Err(e) => return print_result(&e),
+                Err(e) => return print_result_with_mode("dfm", &e, out_mode),
             };
             let min_fillet: f64 = match parsed.f64_positive("--min-fillet") {
                 Ok(v) => v.unwrap_or(0.5),
-                Err(e) => return print_result(&e),
+                Err(e) => return print_result_with_mode("dfm", &e, out_mode),
             };
             let report_only = parsed.has("--report-only");
             match open_session(path, ws_root) {
@@ -3699,101 +5001,129 @@ fn main() -> ExitCode {
                             "min_fillet_mm": min_fillet,
                         }),
                     );
-                    print_dfm_result(&res, report_only)
+                    print_dfm_result_with_mode(&res, report_only, out_mode)
                 }
-                Err(e) => print_result(&e),
+                Err(e) => print_result_with_mode("dfm", &e, out_mode),
             }
         }
         "featureworks" => {
-            let parsed = match parse_or_help(&SPEC_FEATUREWORKS, sub_tokens) {
+            let parsed = match parse_or_help(&SPEC_FEATUREWORKS, sub_tokens, out_mode) {
                 Ok(Some(p)) => p,
                 Ok(None) => return ExitCode::SUCCESS,
                 Err(code) => return code,
             };
             let Some(path) = parsed.positionals.first().map(String::as_str) else {
-                return print_result(&ToolResult::err(SPEC_FEATUREWORKS.usage, json!({})));
+                return print_result_with_mode(
+                    "featureworks",
+                    &ToolResult::err(SPEC_FEATUREWORKS.usage, json!({})),
+                    out_mode,
+                );
             };
             match open_session(path, ws_root) {
-                Ok(mut s) => print_result(&s.call_tool("cad_featureworks", &json!({}))),
-                Err(e) => print_result(&e),
+                Ok(mut s) => print_result_with_mode(
+                    "featureworks",
+                    &s.call_tool("cad_featureworks", &json!({})),
+                    out_mode,
+                ),
+                Err(e) => print_result_with_mode("featureworks", &e, out_mode),
             }
         }
         "modal" => {
-            let parsed = match parse_or_help(&SPEC_MODAL, sub_tokens) {
+            let parsed = match parse_or_help(&SPEC_MODAL, sub_tokens, out_mode) {
                 Ok(Some(p)) => p,
                 Ok(None) => return ExitCode::SUCCESS,
                 Err(code) => return code,
             };
             let Some(path) = parsed.positionals.first().map(String::as_str) else {
-                return print_result(&ToolResult::err(SPEC_MODAL.usage, json!({})));
+                return print_result_with_mode(
+                    "modal",
+                    &ToolResult::err(SPEC_MODAL.usage, json!({})),
+                    out_mode,
+                );
             };
             if let Some(mesher) = parsed.val("--mesher") {
                 if let Err(e) = validate_mesher(mesher) {
-                    return print_result(&e);
+                    return print_result_with_mode("modal", &e, out_mode);
                 }
             }
             if let Some(fixed) = parsed.val("--fixed") {
                 if let Err(e) = validate_boundary_side("--fixed", fixed) {
-                    return print_result(&e);
+                    return print_result_with_mode("modal", &e, out_mode);
                 }
             }
             let modes_opt: Option<usize> = match parsed.u64("--modes") {
                 Ok(Some(v)) => match usize::try_from(v) {
                     Ok(n) => Some(n),
                     Err(_) => {
-                        return print_result(&ToolResult::err(
-                            format!("Invalid value '{v}' for '--modes': out of range"),
-                            json!({ "flag": "--modes" }),
-                        ));
+                        return print_result_with_mode(
+                            "modal",
+                            &ToolResult::err(
+                                format!("Invalid value '{v}' for '--modes': out of range"),
+                                json!({ "flag": "--modes" }),
+                            ),
+                            out_mode,
+                        );
                     }
                 },
                 Ok(None) => None,
-                Err(e) => return print_result(&e),
+                Err(e) => return print_result_with_mode("modal", &e, out_mode),
             };
             let modes = match validate_opt_modal_num_modes(modes_opt) {
                 Ok(n) => n,
                 Err(msg) => {
-                    return print_result(&ToolResult::err(msg, json!({ "flag": "--modes" })));
+                    return print_result_with_mode(
+                        "modal",
+                        &ToolResult::err(msg, json!({ "flag": "--modes" })),
+                        out_mode,
+                    );
                 }
             };
             let res_opt: Option<usize> = match parsed.u64("--res") {
                 Ok(Some(v)) => match usize::try_from(v) {
                     Ok(n) => Some(n),
                     Err(_) => {
-                        return print_result(&ToolResult::err(
-                            format!("Invalid value '{v}' for '--res': out of range"),
-                            json!({ "flag": "--res" }),
-                        ));
+                        return print_result_with_mode(
+                            "modal",
+                            &ToolResult::err(
+                                format!("Invalid value '{v}' for '--res': out of range"),
+                                json!({ "flag": "--res" }),
+                            ),
+                            out_mode,
+                        );
                     }
                 },
                 Ok(None) => None,
-                Err(e) => return print_result(&e),
+                Err(e) => return print_result_with_mode("modal", &e, out_mode),
             };
             let res = match validate_opt_fem_grid_resolution(res_opt) {
                 Ok(r) => r,
                 Err(msg) => {
-                    return print_result(&ToolResult::err(msg, json!({ "flag": "--res" })));
+                    return print_result_with_mode(
+                        "modal",
+                        &ToolResult::err(msg, json!({ "flag": "--res" })),
+                        out_mode,
+                    );
                 }
             };
             let op_rpm = match parsed.f64("--operating-rpm") {
                 Ok(v) => v,
-                Err(e) => return print_result(&e),
+                Err(e) => return print_result_with_mode("modal", &e, out_mode),
             };
             let max_rpm = match parsed.f64("--max-rpm") {
                 Ok(v) => v,
-                Err(e) => return print_result(&e),
+                Err(e) => return print_result_with_mode("modal", &e, out_mode),
             };
             let damping = match parsed.f64_non_negative("--damping") {
                 Ok(v) => v,
-                Err(e) => return print_result(&e),
+                Err(e) => return print_result_with_mode("modal", &e, out_mode),
             };
             let anisotropy = match parsed.f64_positive("--anisotropy") {
                 Ok(v) => v,
-                Err(e) => return print_result(&e),
+                Err(e) => return print_result_with_mode("modal", &e, out_mode),
             };
             let unbalance = match parsed.f64_non_negative("--unbalance") {
                 Ok(v) => v,
-                Err(e) => return print_result(&e),
+                Err(e) => return print_result_with_mode("modal", &e, out_mode),
             };
             let mut modal_args = json!({
                 "num_modes": modes,
@@ -3828,30 +5158,38 @@ fn main() -> ExitCode {
                 parsed.has("--confirm-linked-source-refresh"),
                 ws_root,
             ) {
-                Ok(mut s) => print_fem_modal_result(s.call_tool("cad_modal_analysis", &modal_args)),
-                Err(e) => print_fem_modal_result(e),
+                Ok(mut s) => print_fem_modal_result_with_mode(
+                    "modal",
+                    s.call_tool("cad_modal_analysis", &modal_args),
+                    out_mode,
+                ),
+                Err(e) => print_fem_modal_result_with_mode("modal", e, out_mode),
             }
         }
         "cam" => {
-            let parsed = match parse_or_help(&SPEC_CAM, sub_tokens) {
+            let parsed = match parse_or_help(&SPEC_CAM, sub_tokens, out_mode) {
                 Ok(Some(p)) => p,
                 Ok(None) => return ExitCode::SUCCESS,
                 Err(code) => return code,
             };
             let Some(path) = parsed.positionals.first().map(String::as_str) else {
-                return print_result(&ToolResult::err(SPEC_CAM.usage, json!({})));
+                return print_result_with_mode(
+                    "cam",
+                    &ToolResult::err(SPEC_CAM.usage, json!({})),
+                    out_mode,
+                );
             };
             let controller = parsed.val("--controller").unwrap_or("fanuc");
             if let Err(e) = validate_cam_controller(controller) {
-                return print_result(&e);
+                return print_result_with_mode("cam", &e, out_mode);
             }
             let stock_allow: f64 = match parsed.f64_non_negative("--stock-allow") {
                 Ok(v) => v.unwrap_or(2.0),
-                Err(e) => return print_result(&e),
+                Err(e) => return print_result_with_mode("cam", &e, out_mode),
             };
             let stepdown: f64 = match parsed.f64_positive("--stepdown") {
                 Ok(v) => v.unwrap_or(6.0),
-                Err(e) => return print_result(&e),
+                Err(e) => return print_result_with_mode("cam", &e, out_mode),
             };
             let mut cam_args = json!({
                 "controller": controller,
@@ -3863,12 +5201,15 @@ fn main() -> ExitCode {
                 cam_args["output_path"] = json!(out_nc);
             }
             match open_session(path, ws_root) {
-                Ok(mut s) => print_cam_result(&s.call_tool("cad_cam_generate", &cam_args)),
-                Err(e) => print_result(&e),
+                Ok(mut s) => print_cam_result_with_mode(
+                    &s.call_tool("cad_cam_generate", &cam_args),
+                    out_mode,
+                ),
+                Err(e) => print_result_with_mode("cam", &e, out_mode),
             }
         }
         "export" => {
-            let parsed = match parse_or_help(&SPEC_EXPORT, sub_tokens) {
+            let parsed = match parse_or_help(&SPEC_EXPORT, sub_tokens, out_mode) {
                 Ok(Some(p)) => p,
                 Ok(None) => return ExitCode::SUCCESS,
                 Err(code) => return code,
@@ -3877,11 +5218,15 @@ fn main() -> ExitCode {
                 parsed.positionals.first().map(String::as_str),
                 parsed.positionals.get(1).map(String::as_str),
             ) else {
-                return print_result(&ToolResult::err(SPEC_EXPORT.usage, json!({})));
+                return print_result_with_mode(
+                    "export",
+                    &ToolResult::err(SPEC_EXPORT.usage, json!({})),
+                    out_mode,
+                );
             };
             let defl = match parsed.f64_positive("--deflection") {
                 Ok(v) => v,
-                Err(e) => return print_result(&e),
+                Err(e) => return print_result_with_mode("export", &e, out_mode),
             };
             let is_ap242 = parsed.has("--ap242");
             let explicit_format = parsed
@@ -3890,12 +5235,16 @@ fn main() -> ExitCode {
             if is_ap242 {
                 if let Some(ref fmt) = explicit_format {
                     if !matches!(fmt.as_str(), "step_ap242" | "ap242" | "step-ap242") {
-                        return print_result(&ToolResult::err(
-                            format!(
-                                "Incompatible flags: '--ap242' cannot be combined with '--format {fmt}'"
+                        return print_result_with_mode(
+                            "export",
+                            &ToolResult::err(
+                                format!(
+                                    "Incompatible flags: '--ap242' cannot be combined with '--format {fmt}'"
+                                ),
+                                json!({ "command": "export", "format": fmt, "file_written": false, "bytes_written": 0 }),
                             ),
-                            json!({ "command": "export", "format": fmt, "file_written": false, "bytes_written": 0 }),
-                        ));
+                            out_mode,
+                        );
                     }
                 }
             }
@@ -3915,69 +5264,85 @@ fn main() -> ExitCode {
                 parsed.has("--confirm-linked-source-refresh"),
                 ws_root,
             ) {
-                Ok(mut s) => print_result(&s.call_tool("cad_export", &exp_args)),
-                Err(e) => print_result(&e),
+                Ok(mut s) => print_result_with_mode(
+                    "export",
+                    &s.call_tool("cad_export", &exp_args),
+                    out_mode,
+                ),
+                Err(e) => print_result_with_mode("export", &e, out_mode),
             }
         }
         "fem" => {
-            let parsed = match parse_or_help(&SPEC_FEM, sub_tokens) {
+            let parsed = match parse_or_help(&SPEC_FEM, sub_tokens, out_mode) {
                 Ok(Some(p)) => p,
                 Ok(None) => return ExitCode::SUCCESS,
                 Err(code) => return code,
             };
             let Some(path) = parsed.positionals.first().map(String::as_str) else {
-                return print_result(&ToolResult::err(SPEC_FEM.usage, json!({})));
+                return print_result_with_mode(
+                    "fem",
+                    &ToolResult::err(SPEC_FEM.usage, json!({})),
+                    out_mode,
+                );
             };
             if let Some(mesher) = parsed.val("--mesher") {
                 if let Err(e) = validate_mesher(mesher) {
-                    return print_result(&e);
+                    return print_result_with_mode("fem", &e, out_mode);
                 }
             }
             if let Some(fixed) = parsed.val("--fixed") {
                 if let Err(e) = validate_boundary_side("--fixed", fixed) {
-                    return print_result(&e);
+                    return print_result_with_mode("fem", &e, out_mode);
                 }
             }
             if let Some(load) = parsed.val("--load") {
                 if let Err(e) = validate_boundary_side("--load", load) {
-                    return print_result(&e);
+                    return print_result_with_mode("fem", &e, out_mode);
                 }
             }
             if let Some(at) = parsed.val("--analysis-type") {
                 if let Err(e) = validate_fem_analysis_type(at) {
-                    return print_result(&e);
+                    return print_result_with_mode("fem", &e, out_mode);
                 }
             }
             let res_opt: Option<usize> = match parsed.u64("--res") {
                 Ok(Some(v)) => match usize::try_from(v) {
                     Ok(n) => Some(n),
                     Err(_) => {
-                        return print_result(&ToolResult::err(
-                            format!("Invalid value '{v}' for '--res': out of range"),
-                            json!({ "flag": "--res" }),
-                        ));
+                        return print_result_with_mode(
+                            "fem",
+                            &ToolResult::err(
+                                format!("Invalid value '{v}' for '--res': out of range"),
+                                json!({ "flag": "--res" }),
+                            ),
+                            out_mode,
+                        );
                     }
                 },
                 Ok(None) => None,
-                Err(e) => return print_result(&e),
+                Err(e) => return print_result_with_mode("fem", &e, out_mode),
             };
             let res = match validate_opt_fem_grid_resolution(res_opt) {
                 Ok(r) => r,
                 Err(msg) => {
-                    return print_result(&ToolResult::err(msg, json!({ "flag": "--res" })));
+                    return print_result_with_mode(
+                        "fem",
+                        &ToolResult::err(msg, json!({ "flag": "--res" })),
+                        out_mode,
+                    );
                 }
             };
             let fx: f64 = match parsed.f64("--fx") {
                 Ok(v) => v.unwrap_or(0.0),
-                Err(e) => return print_result(&e),
+                Err(e) => return print_result_with_mode("fem", &e, out_mode),
             };
             let fy: f64 = match parsed.f64("--fy") {
                 Ok(v) => v.unwrap_or(-5000.0),
-                Err(e) => return print_result(&e),
+                Err(e) => return print_result_with_mode("fem", &e, out_mode),
             };
             let fz: f64 = match parsed.f64("--fz") {
                 Ok(v) => v.unwrap_or(0.0),
-                Err(e) => return print_result(&e),
+                Err(e) => return print_result_with_mode("fem", &e, out_mode),
             };
             let mut fem_args = json!({
                 "grid_resolution": res,
@@ -4002,34 +5367,34 @@ fn main() -> ExitCode {
                 parsed.has("--confirm-linked-source-refresh"),
                 ws_root,
             ) {
-                Ok(mut s) => print_fem_modal_result(s.call_tool("cad_run_fem", &fem_args)),
-                Err(e) => print_fem_modal_result(e),
+                Ok(mut s) => print_fem_modal_result_with_mode(
+                    "fem",
+                    s.call_tool("cad_run_fem", &fem_args),
+                    out_mode,
+                ),
+                Err(e) => print_fem_modal_result_with_mode("fem", e, out_mode),
             }
         }
         "assembly" => {
-            let parsed = match parse_or_help(&SPEC_ASSEMBLY, sub_tokens) {
+            let parsed = match parse_or_help(&SPEC_ASSEMBLY, sub_tokens, out_mode) {
                 Ok(Some(p)) => p,
                 Ok(None) => return ExitCode::SUCCESS,
                 Err(code) => return code,
             };
-            print_result(&run_assembly_parsed(&parsed, ws_root))
+            print_result_with_mode("assembly", &run_assembly_parsed(&parsed, ws_root), out_mode)
         }
         "solver-info" => {
-            let parsed = match parse_or_help(&SPEC_SOLVER_INFO, sub_tokens) {
+            let parsed = match parse_or_help(&SPEC_SOLVER_INFO, sub_tokens, out_mode) {
                 Ok(Some(p)) => p,
                 Ok(None) => return ExitCode::SUCCESS,
                 Err(code) => return code,
             };
             let payload = build_solver_info_payload(parsed.has("--refresh-probe"));
-            if parsed.has("--json") {
-                print_json_payload(&payload);
-            } else {
-                print_solver_info_human(&payload);
-            }
-            ExitCode::SUCCESS
+            let res = ToolResult::ok(payload);
+            emit_command_result("solver-info", &res, ExitCode::SUCCESS, legacy_human_mode)
         }
         "drawing" => {
-            let parsed = match parse_or_help(&SPEC_DRAWING, sub_tokens) {
+            let parsed = match parse_or_help(&SPEC_DRAWING, sub_tokens, out_mode) {
                 Ok(Some(p)) => p,
                 Ok(None) => return ExitCode::SUCCESS,
                 Err(code) => return code,
@@ -4038,11 +5403,23 @@ fn main() -> ExitCode {
                 parsed.positionals.first().map(String::as_str),
                 parsed.positionals.get(1).map(String::as_str),
             ) else {
-                return print_result(&ToolResult::err(SPEC_DRAWING.usage, json!({})));
+                return print_result_with_mode(
+                    "drawing",
+                    &ToolResult::err(SPEC_DRAWING.usage, json!({})),
+                    out_mode,
+                );
             };
+            if parsed.has("--hole-table") && parsed.has("--no-hole-table") {
+                let err_res = ToolResult::err(
+                    "Konflikt: '--hole-table' und '--no-hole-table' koennen nicht gleichzeitig angegeben werden.",
+                    json!({ "command": "drawing", "file_written": false }),
+                );
+                return emit_command_result("drawing", &err_res, ExitCode::from(2), out_mode);
+            }
+            let show_hole_table = !parsed.has("--no-hole-table");
             let sheet = parsed.val("--sheet").unwrap_or("A4");
             if let Err(e) = validate_sheet_size(sheet) {
-                return print_result(&e);
+                return print_result_with_mode("drawing", &e, out_mode);
             }
             let ext = std::path::Path::new(out_file)
                 .extension()
@@ -4050,52 +5427,65 @@ fn main() -> ExitCode {
                 .unwrap_or("svg")
                 .to_ascii_lowercase();
             match open_session(path, ws_root) {
-                Ok(mut s) => print_result(&s.call_tool(
-                    "cad_generate_drawing",
-                    &json!({
-                        "format": ext,
-                        "output_path": out_file,
-                        "sheet_size": sheet,
-                    }),
-                )),
-                Err(e) => print_result(&e),
+                Ok(mut s) => print_result_with_mode(
+                    "drawing",
+                    &s.call_tool(
+                        "cad_generate_drawing",
+                        &json!({
+                            "format": ext,
+                            "output_path": out_file,
+                            "sheet_size": sheet,
+                            "show_hole_table": show_hole_table,
+                        }),
+                    ),
+                    out_mode,
+                ),
+                Err(e) => print_result_with_mode("drawing", &e, out_mode),
             }
         }
         "heal" => {
-            let parsed = match parse_or_help(&SPEC_HEAL, sub_tokens) {
+            let parsed = match parse_or_help(&SPEC_HEAL, sub_tokens, out_mode) {
                 Ok(Some(p)) => p,
                 Ok(None) => return ExitCode::SUCCESS,
                 Err(code) => return code,
             };
             let Some(path) = parsed.positionals.first().map(String::as_str) else {
-                return print_result(&ToolResult::err(SPEC_HEAL.usage, json!({})));
+                return print_result_with_mode(
+                    "heal",
+                    &ToolResult::err(SPEC_HEAL.usage, json!({})),
+                    out_mode,
+                );
             };
             let out_opt = parsed.val("--out");
             match open_session(path, ws_root) {
                 Ok(mut s) => {
                     if let Some(out_path) = out_opt {
                         if let Err(e) = s.resolve_sandboxed_output_path(out_path) {
-                            return print_result(&ToolResult::err(e, json!({ "out": out_path })));
+                            return print_result_with_mode(
+                                "heal",
+                                &ToolResult::err(e, json!({ "out": out_path })),
+                                out_mode,
+                            );
                         }
                     }
                     let res = s.call_tool("cad_direct_edit", &json!({ "action": "deep_heal" }));
                     if res.is_error || res.payload.get("ok").and_then(Value::as_bool) != Some(true)
                     {
-                        return print_result(&res);
+                        return print_result_with_mode("heal", &res, out_mode);
                     }
                     if let Some(out_path) = out_opt {
                         let save_res = s.call_tool("cad_save", &json!({ "path": out_path }));
                         if save_res.is_error {
-                            return print_result(&save_res);
+                            return print_result_with_mode("heal", &save_res, out_mode);
                         }
                     }
-                    print_result(&res)
+                    print_result_with_mode("heal", &res, out_mode)
                 }
-                Err(e) => print_result(&e),
+                Err(e) => print_result_with_mode("heal", &e, out_mode),
             }
         }
         "direct-edit" => {
-            let parsed = match parse_or_help(&SPEC_DIRECT_EDIT, sub_tokens) {
+            let parsed = match parse_or_help(&SPEC_DIRECT_EDIT, sub_tokens, out_mode) {
                 Ok(Some(p)) => p,
                 Ok(None) => return ExitCode::SUCCESS,
                 Err(code) => return code,
@@ -4104,65 +5494,87 @@ fn main() -> ExitCode {
                 parsed.positionals.first().map(String::as_str),
                 parsed.positionals.get(1).map(String::as_str),
             ) else {
-                return print_result(&ToolResult::err(SPEC_DIRECT_EDIT.usage, json!({})));
+                return print_result_with_mode(
+                    "direct-edit",
+                    &ToolResult::err(SPEC_DIRECT_EDIT.usage, json!({})),
+                    out_mode,
+                );
             };
             if !matches!(
                 action,
                 "delete_face" | "move_face" | "split_face" | "deep_heal"
             ) {
-                return print_result(&ToolResult::err(
-                    format!(
-                        "Unknown direct-edit action '{action}' (expected delete_face | move_face | split_face | deep_heal)"
+                return print_result_with_mode(
+                    "direct-edit",
+                    &ToolResult::err(
+                        format!(
+                            "Unknown direct-edit action '{action}' (expected delete_face | move_face | split_face | deep_heal)"
+                        ),
+                        json!({
+                            "action": action,
+                            "valid": ["delete_face", "move_face", "split_face", "deep_heal"]
+                        }),
                     ),
-                    json!({
-                        "action": action,
-                        "valid": ["delete_face", "move_face", "split_face", "deep_heal"]
-                    }),
-                ));
+                    out_mode,
+                );
             }
             if let Some(plane) = parsed.val("--plane") {
                 if let Err(e) = validate_base_plane(plane) {
-                    return print_result(&e);
+                    return print_result_with_mode("direct-edit", &e, out_mode);
                 }
             }
             let mut de_args = json!({ "action": action });
             match parsed.u64("--face") {
                 Ok(Some(fid)) => de_args["face_id"] = json!(fid),
                 Ok(None) => {}
-                Err(e) => return print_result(&e),
+                Err(e) => return print_result_with_mode("direct-edit", &e, out_mode),
             }
             if let Some(fids_str) = parsed.val("--faces") {
                 let mut ids: Vec<u64> = Vec::new();
                 for tok in fids_str.split(',') {
                     let t = tok.trim();
                     if t.is_empty() {
-                        return print_result(&ToolResult::err(
-                            format!("Empty face ID token in --faces '{fids_str}'"),
-                            json!({ "flag": "--faces", "value": fids_str }),
-                        ));
+                        return print_result_with_mode(
+                            "direct-edit",
+                            &ToolResult::err(
+                                format!("Empty face ID token in --faces '{fids_str}'"),
+                                json!({ "flag": "--faces", "value": fids_str }),
+                            ),
+                            out_mode,
+                        );
                     }
                     match t.parse::<u64>() {
                         Ok(id) => ids.push(id),
                         Err(_) => {
-                            return print_result(&ToolResult::err(
-                                format!("Invalid integer face ID '{t}' in --faces '{fids_str}'"),
-                                json!({ "flag": "--faces", "value": fids_str }),
-                            ));
+                            return print_result_with_mode(
+                                "direct-edit",
+                                &ToolResult::err(
+                                    format!(
+                                        "Invalid integer face ID '{t}' in --faces '{fids_str}'"
+                                    ),
+                                    json!({ "flag": "--faces", "value": fids_str }),
+                                ),
+                                out_mode,
+                            );
                         }
                     }
                 }
                 if ids.is_empty() {
-                    return print_result(&ToolResult::err(
-                        "Flag '--faces' requires at least one integer face ID",
-                        json!({ "flag": "--faces", "value": fids_str }),
-                    ));
+                    return print_result_with_mode(
+                        "direct-edit",
+                        &ToolResult::err(
+                            "Flag '--faces' requires at least one integer face ID",
+                            json!({ "flag": "--faces", "value": fids_str }),
+                        ),
+                        out_mode,
+                    );
                 }
                 de_args["face_ids"] = json!(ids);
             }
             match parsed.f64("--offset") {
                 Ok(Some(off)) => de_args["offset_mm"] = json!(off),
                 Ok(None) => {}
-                Err(e) => return print_result(&e),
+                Err(e) => return print_result_with_mode("direct-edit", &e, out_mode),
             }
             if let Some(plane) = parsed.val("--plane") {
                 de_args["plane"] = json!(plane);
@@ -4170,12 +5582,12 @@ fn main() -> ExitCode {
             match parsed.f64("--plane-offset") {
                 Ok(Some(poff)) => de_args["plane_offset_mm"] = json!(poff),
                 Ok(None) => {}
-                Err(e) => return print_result(&e),
+                Err(e) => return print_result_with_mode("direct-edit", &e, out_mode),
             }
             match parsed.f64("--angle") {
                 Ok(Some(ang)) => de_args["angle_deg"] = json!(ang),
                 Ok(None) => {}
-                Err(e) => return print_result(&e),
+                Err(e) => return print_result_with_mode("direct-edit", &e, out_mode),
             }
             if let Some(name) = parsed.val("--name") {
                 de_args["name"] = json!(name);
@@ -4185,97 +5597,113 @@ fn main() -> ExitCode {
                 Ok(mut s) => {
                     if let Some(out_path) = out_opt {
                         if let Err(e) = s.resolve_sandboxed_output_path(out_path) {
-                            return print_result(&ToolResult::err(e, json!({ "out": out_path })));
+                            return print_result_with_mode(
+                                "direct-edit",
+                                &ToolResult::err(e, json!({ "out": out_path })),
+                                out_mode,
+                            );
                         }
                     }
                     let res = s.call_tool("cad_direct_edit", &de_args);
                     if res.is_error || res.payload.get("ok").and_then(Value::as_bool) != Some(true)
                     {
-                        return print_result(&res);
+                        return print_result_with_mode("direct-edit", &res, out_mode);
                     }
                     if let Some(out_path) = out_opt {
                         let save_res = s.call_tool("cad_save", &json!({ "path": out_path }));
                         if save_res.is_error {
-                            return print_result(&save_res);
+                            return print_result_with_mode("direct-edit", &save_res, out_mode);
                         }
                     }
-                    print_result(&res)
+                    print_result_with_mode("direct-edit", &res, out_mode)
                 }
-                Err(e) => print_result(&e),
+                Err(e) => print_result_with_mode("direct-edit", &e, out_mode),
             }
         }
         "batch" => {
-            let parsed = match parse_or_help(&SPEC_BATCH, sub_tokens) {
+            let parsed = match parse_or_help(&SPEC_BATCH, sub_tokens, out_mode) {
                 Ok(Some(p)) => p,
                 Ok(None) => return ExitCode::SUCCESS,
                 Err(code) => return code,
             };
             let Some(script_path) = parsed.positionals.first().map(String::as_str) else {
-                return print_result(&ToolResult::err(SPEC_BATCH.usage, json!({})));
+                return print_result_with_mode(
+                    "batch",
+                    &ToolResult::err(SPEC_BATCH.usage, json!({})),
+                    out_mode,
+                );
             };
             let summary =
                 run_batch_with_opts(script_path, parsed.has("--continue-on-error"), ws_root);
-            print_result(&summary)
+            print_result_with_mode("batch", &summary, out_mode)
         }
         "verify" => {
-            let parsed = match parse_or_help(&SPEC_VERIFY, sub_tokens) {
+            let parsed = match parse_or_help(&SPEC_VERIFY, sub_tokens, out_mode) {
                 Ok(Some(p)) => p,
                 Ok(None) => return ExitCode::SUCCESS,
                 Err(code) => return code,
             };
             let Some(file) = parsed.positionals.first().map(String::as_str) else {
-                return print_result(&ToolResult::err(SPEC_VERIFY.usage, json!({})));
+                return print_result_with_mode(
+                    "verify",
+                    &ToolResult::err(SPEC_VERIFY.usage, json!({})),
+                    out_mode,
+                );
             };
             let min_wall = match parsed.f64_positive("--min-wall") {
                 Ok(v) => v,
-                Err(e) => return print_result(&e),
+                Err(e) => return print_result_with_mode("verify", &e, out_mode),
             };
             let target_vol = match parsed.f64_positive("--target-vol") {
                 Ok(v) => v,
-                Err(e) => return print_result(&e),
+                Err(e) => return print_result_with_mode("verify", &e, out_mode),
             };
             let vol_tol = match parsed.f64_non_negative("--vol-tol-pct") {
                 Ok(v) => v,
-                Err(e) => return print_result(&e),
+                Err(e) => return print_result_with_mode("verify", &e, out_mode),
             };
             let min_mass = match parsed.f64_non_negative("--min-mass-kg") {
                 Ok(v) => v,
-                Err(e) => return print_result(&e),
+                Err(e) => return print_result_with_mode("verify", &e, out_mode),
             };
             let max_mass = match parsed.f64_positive("--max-mass-kg") {
                 Ok(v) => v,
-                Err(e) => return print_result(&e),
+                Err(e) => return print_result_with_mode("verify", &e, out_mode),
             };
             let balancing_rpm = match parsed.f64_non_negative("--balancing-rpm") {
                 Ok(v) => v,
-                Err(e) => return print_result(&e),
+                Err(e) => return print_result_with_mode("verify", &e, out_mode),
             };
             let max_mesh_vol_err = match parsed.f64_non_negative("--max-mesh-vol-err-pct") {
                 Ok(v) => v,
-                Err(e) => return print_result(&e),
+                Err(e) => return print_result_with_mode("verify", &e, out_mode),
             };
             if let Some(grade) = parsed.val("--balancing-grade") {
                 if let Err(e) = validate_balancing_grade("--balancing-grade", grade) {
-                    return print_result(&e);
+                    return print_result_with_mode("verify", &e, out_mode);
                 }
             }
             if let Some(vp) = parsed.val("--validation-policy") {
                 if let Err(e) = validate_validation_policy(vp) {
-                    return print_result(&e);
+                    return print_result_with_mode("verify", &e, out_mode);
                 }
             }
             let pmi_scope = match parsed.val("--pmi-verification-scope") {
                 Some(raw) => match validate_pmi_verification_scope(raw) {
                     Ok(s) => Some(s),
-                    Err(e) => return print_result(&e),
+                    Err(e) => return print_result_with_mode("verify", &e, out_mode),
                 },
                 None => None,
             };
             if parsed.has("--no-gdt") && parsed.has("--require-pmi-gdt") {
-                return print_result(&ToolResult::err(
-                    "Incompatible flags: '--no-gdt' and '--require-pmi-gdt' cannot be combined",
-                    json!({ "command": "verify" }),
-                ));
+                return print_result_with_mode(
+                    "verify",
+                    &ToolResult::err(
+                        "Incompatible flags: '--no-gdt' and '--require-pmi-gdt' cannot be combined",
+                        json!({ "command": "verify" }),
+                    ),
+                    out_mode,
+                );
             }
             let mut sess = match open_session_with_material_and_refresh(
                 file,
@@ -4284,7 +5712,7 @@ fn main() -> ExitCode {
                 ws_root,
             ) {
                 Ok(s) => s,
-                Err(e) => return print_result(&e),
+                Err(e) => return print_result_with_mode("verify", &e, out_mode),
             };
             let mut v_args = json!({
                 "verify_step_roundtrip": parsed.has("--step-roundtrip"),
@@ -4329,24 +5757,32 @@ fn main() -> ExitCode {
             }
             if let Some(kid) = parsed.val("--hmac-key-id") {
                 if kid.trim().is_empty() {
-                    return print_result(&ToolResult::err(
-                        "Flag '--hmac-key-id' cannot be empty",
-                        json!({
-                            "command": "verify",
-                            "overall_verdict": OverallEngineeringVerdict::Fail,
-                        }),
-                    ));
+                    return print_result_with_mode(
+                        "verify",
+                        &ToolResult::err(
+                            "Flag '--hmac-key-id' cannot be empty",
+                            json!({
+                                "command": "verify",
+                                "overall_verdict": OverallEngineeringVerdict::Fail,
+                            }),
+                        ),
+                        out_mode,
+                    );
                 }
                 if parsed.val("--hmac-secret-env").is_none() {
-                    return print_result(&ToolResult::err(
-                        "Flag '--hmac-key-id' requires '--hmac-secret-env <ENV_VAR>' referencing a non-empty (>= 16 byte) signing secret",
-                        json!({
-                            "command": "verify",
-                            "hmac_key_id": kid,
-                            "hmac_secret_env": Value::Null,
-                            "overall_verdict": OverallEngineeringVerdict::Fail,
-                        }),
-                    ));
+                    return print_result_with_mode(
+                        "verify",
+                        &ToolResult::err(
+                            "Flag '--hmac-key-id' requires '--hmac-secret-env <ENV_VAR>' referencing a non-empty (>= 16 byte) signing secret",
+                            json!({
+                                "command": "verify",
+                                "hmac_key_id": kid,
+                                "hmac_secret_env": Value::Null,
+                                "overall_verdict": OverallEngineeringVerdict::Fail,
+                            }),
+                        ),
+                        out_mode,
+                    );
                 }
                 v_args["hmac_key_id"] = json!(kid);
             }
@@ -4360,84 +5796,97 @@ fn main() -> ExitCode {
                     let resolved = match sess.resolve_sandboxed_path(sc_raw) {
                         Ok(p) => p,
                         Err(e) => {
-                            return print_result(&ToolResult::err(
-                                e,
-                                json!({ "coupled_scenario": sc_raw }),
-                            ));
+                            return print_result_with_mode(
+                                "verify",
+                                &ToolResult::err(e, json!({ "coupled_scenario": sc_raw })),
+                                out_mode,
+                            );
                         }
                     };
                     match std::fs::read_to_string(&resolved) {
                         Ok(s) => s,
                         Err(e) => {
-                            return print_result(&ToolResult::err(
-                                format!("Failed to read coupled_scenario file '{sc_raw}': {e}"),
-                                json!({ "coupled_scenario": sc_raw }),
-                            ));
+                            return print_result_with_mode(
+                                "verify",
+                                &ToolResult::err(
+                                    format!("Failed to read coupled_scenario file '{sc_raw}': {e}"),
+                                    json!({ "coupled_scenario": sc_raw }),
+                                ),
+                                out_mode,
+                            );
                         }
                     }
                 };
                 match serde_json::from_str::<Value>(&sc_json_str) {
                     Ok(v) => v_args["coupled_scenario"] = v,
                     Err(e) => {
-                        return print_result(&ToolResult::err(
-                            format!("Invalid coupled_scenario JSON: {e}"),
-                            json!({}),
-                        ));
+                        return print_result_with_mode(
+                            "verify",
+                            &ToolResult::err(
+                                format!("Invalid coupled_scenario JSON: {e}"),
+                                json!({}),
+                            ),
+                            out_mode,
+                        );
                     }
                 }
             }
             let res = sess.call_tool("cad_verify_engineering", &v_args);
-            print_verify_result(&res)
+            print_verify_result_with_mode(&res, out_mode)
         }
         "tolerance-scan" => {
-            let parsed = match parse_or_help(&SPEC_TOLERANCE_SCAN, sub_tokens) {
+            let parsed = match parse_or_help(&SPEC_TOLERANCE_SCAN, sub_tokens, out_mode) {
                 Ok(Some(p)) => p,
                 Ok(None) => return ExitCode::SUCCESS,
                 Err(code) => return code,
             };
             let res = run_tolerance_scan_parsed(&parsed, ws_root);
             let code = evaluate_solver_tool_exit_code(&res);
-            if res.is_error || parsed.has("--json") {
-                print_json_payload(&res.payload);
+            let mode = if res.is_error {
+                out_mode
             } else {
-                print_tolerance_scan_human(&res.payload);
-            }
-            code
+                legacy_human_mode
+            };
+            emit_command_result("tolerance-scan", &res, code, mode)
         }
         "openfoam" | "cfd" => {
-            let parsed = match parse_or_help(&SPEC_OPENFOAM, sub_tokens) {
+            let parsed = match parse_or_help(&SPEC_OPENFOAM, sub_tokens, out_mode) {
                 Ok(Some(p)) => p,
                 Ok(None) => return ExitCode::SUCCESS,
                 Err(code) => return code,
             };
             let res = run_openfoam_parsed(&parsed, ws_root);
             let code = evaluate_solver_tool_exit_code(&res);
-            if res.is_error || parsed.has("--json") {
-                print_json_payload(&res.payload);
+            let mode = if res.is_error {
+                out_mode
             } else {
-                print_openfoam_human(&res.payload);
-            }
-            code
+                legacy_human_mode
+            };
+            emit_command_result("openfoam", &res, code, mode)
         }
         "optimize" => {
-            let parsed = match parse_or_help(&SPEC_OPTIMIZE, sub_tokens) {
+            let parsed = match parse_or_help(&SPEC_OPTIMIZE, sub_tokens, out_mode) {
                 Ok(Some(p)) => p,
                 Ok(None) => return ExitCode::SUCCESS,
                 Err(code) => return code,
             };
             let res = run_optimize_parsed(&parsed, ws_root);
             let code = evaluate_standard_exit_code(&res);
-            if res.is_error || parsed.has("--json") {
-                print_json_payload(&res.payload);
+            let mode = if res.is_error {
+                out_mode
             } else {
-                print_optimize_human(&res.payload);
-            }
-            code
+                legacy_human_mode
+            };
+            emit_command_result("optimize", &res, code, mode)
         }
-        other => print_result(&ToolResult::err(
-            format!("Unknown subcommand '{other}'. Run 'hainbuch-cli --help'."),
-            json!({ "subcommand": other }),
-        )),
+        other => print_result_with_mode(
+            "cli",
+            &ToolResult::err(
+                format!("Unknown subcommand '{other}'. Run 'hainbuch-cli --help'."),
+                json!({ "subcommand": other }),
+            ),
+            out_mode,
+        ),
     }
 }
 
@@ -5311,5 +6760,89 @@ mod tests {
         assert_eq!(err_res.payload["ok"], false);
         assert_eq!(err_res.payload["transport_ok"], false);
         assert_eq!(err_res.payload["verified"], false);
+    }
+
+    #[test]
+    fn cli_output_mode_resolution_and_global_flags_contract() {
+        // 1. Pure TTY vs piped default (no flag, no env)
+        assert_eq!(
+            resolve_cli_output_mode(false, false, None, true).unwrap(),
+            CliOutputMode::Human
+        );
+        assert_eq!(
+            resolve_cli_output_mode(false, false, None, false).unwrap(),
+            CliOutputMode::Json
+        );
+        assert_eq!(
+            resolve_cli_output_mode(false, false, Some("   "), true).unwrap(),
+            CliOutputMode::Human
+        );
+
+        // 2. Explicit CLI flags override TTY and env
+        assert_eq!(
+            resolve_cli_output_mode(true, false, Some("human"), true).unwrap(),
+            CliOutputMode::Json
+        );
+        assert_eq!(
+            resolve_cli_output_mode(false, true, Some("json"), false).unwrap(),
+            CliOutputMode::Human
+        );
+
+        // 3. Env HAINBUCH_CLI_FORMAT overrides TTY when no CLI flag
+        for val in ["human", "HUMAN", "summary", "short"] {
+            assert_eq!(
+                resolve_cli_output_mode(false, false, Some(val), false).unwrap(),
+                CliOutputMode::Human
+            );
+        }
+        assert_eq!(
+            resolve_cli_output_mode(false, false, Some("json"), true).unwrap(),
+            CliOutputMode::Json
+        );
+        assert!(resolve_cli_output_mode(false, false, Some("xml"), false).is_err());
+
+        // 4. Conflicting --json + --human fails closed
+        assert!(resolve_cli_output_mode(true, true, None, false).is_err());
+
+        // 5. Global extraction accepts --human/--summary/--short/--json before OR after subcommand
+        for args in [
+            svec(&["--human", "verify", "flansch.hcad"]),
+            svec(&["verify", "flansch.hcad", "--human"]),
+            svec(&["--summary", "verify", "flansch.hcad"]),
+            svec(&["verify", "flansch.hcad", "--short"]),
+        ] {
+            let (filtered, opts) =
+                extract_global_options_with_env(&args, None, None, false).unwrap();
+            assert_eq!(filtered, svec(&["verify", "flansch.hcad"]));
+            assert_eq!(opts.output_mode, CliOutputMode::Human);
+            assert!(opts.explicit_output_override);
+        }
+
+        let (filtered_json, opts_json) = extract_global_options_with_env(
+            &svec(&["verify", "flansch.hcad", "--json"]),
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(filtered_json, svec(&["verify", "flansch.hcad"]));
+        assert_eq!(opts_json.output_mode, CliOutputMode::Json);
+        assert!(opts_json.explicit_output_override);
+
+        // 6. Conflicting --json + --human / --summary / --short rejected as UsageConflict
+        for bad in [
+            svec(&["verify", "flansch.hcad", "--json", "--human"]),
+            svec(&["--human", "verify", "flansch.hcad", "--json"]),
+            svec(&["verify", "flansch.hcad", "--json", "--summary"]),
+            svec(&["verify", "flansch.hcad", "--json", "--short"]),
+            svec(&["verify", "flansch.hcad", "--human=true"]),
+        ] {
+            let err = extract_global_options_with_env(&bad, None, None, false)
+                .expect_err("conflict must fail closed");
+            assert!(
+                matches!(err, GlobalFlagError::UsageConflict(_)),
+                "expected UsageConflict for {bad:?}, got {err:?}"
+            );
+        }
     }
 }

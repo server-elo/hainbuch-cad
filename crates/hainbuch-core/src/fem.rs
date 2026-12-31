@@ -133,9 +133,15 @@ impl BoundarySide {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum FemMesherKind {
-    /// Prefers conformal 3D tetrahedral meshing via Gmsh when available; falls back to Voxel Hex8 with warning.
+    /// Prefers conformal quadratic 3D tetrahedral (Tet10) meshing via Gmsh when available;
+    /// automatically uses the built-in zero-dependency conformal Tet10 mesher when Gmsh is
+    /// unavailable or fails verification (falling back to Voxel Hex8 only if native conformal
+    /// meshing fails on a degenerate sliver).
     #[default]
     AutoConformalTet4,
+    /// Built-in pure-Rust Labelle-Shewchuk isosurface-stuffing conformal quadratic Tet10 mesher
+    /// (zero external Gmsh required).
+    NativeConformalTet10,
     /// Requires conformal 3D linear tetrahedral meshing via Gmsh (fails safely if Gmsh is unavailable).
     ConformalTet4Gmsh,
     /// Requires conformal 3D quadratic 10-node tetrahedral meshing via Gmsh (`-order 2`, eliminates shear locking).
@@ -150,17 +156,20 @@ impl FemMesherKind {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err(
-                "Invalid FemMesherKind '': expected auto|tet4|conformal_tet4|tet10|conformal_tet10|hex8|voxel."
+                "Invalid FemMesherKind '': expected auto|native|builtin|native_tet10|builtin_tet10|tet4|conformal_tet4|tet10|conformal_tet10|hex8|voxel."
                     .into(),
             );
         }
         match trimmed.to_ascii_lowercase().as_str() {
             "auto" | "auto_conformal_tet4" => Ok(Self::AutoConformalTet4),
+            "native" | "builtin" | "native_tet10" | "builtin_tet10" => {
+                Ok(Self::NativeConformalTet10)
+            }
             "tet4" | "gmsh" | "conformal" | "conformal_tet4" => Ok(Self::ConformalTet4Gmsh),
             "tet10" | "quadratic" | "conformal_tet10" => Ok(Self::ConformalTet10Gmsh),
             "hex8" | "voxel" | "voxel_hex8" => Ok(Self::VoxelHex8),
             _ => Err(format!(
-                "Invalid FemMesherKind '{raw}': expected one of auto, tet4/conformal_tet4, tet10/conformal_tet10, hex8/voxel."
+                "Invalid FemMesherKind '{raw}': expected one of auto, native/builtin/native_tet10/builtin_tet10, tet4/conformal_tet4, tet10/conformal_tet10, hex8/voxel."
             )),
         }
     }
@@ -176,7 +185,10 @@ impl FemMesherKind {
 
     pub fn label(self) -> &'static str {
         match self {
-            FemMesherKind::AutoConformalTet4 => "Auto (Konformes Tet4 via Gmsh / Fallback Hex8)",
+            FemMesherKind::AutoConformalTet4 => "Auto (Konformes Tet10: Gmsh / Integriert)",
+            FemMesherKind::NativeConformalTet10 => {
+                "Integriertes Konformes Netz (Tet10, ohne Zusatzprogramm)"
+            }
             FemMesherKind::ConformalTet4Gmsh => "Konformes Tetraedernetz (Tet4 via Gmsh)",
             FemMesherKind::ConformalTet10Gmsh => "Konformes Quadratisches Netz (Tet10 via Gmsh)",
             FemMesherKind::VoxelHex8 => "Voxel-Hexaeder (Hex8 Schnell-Naeherung)",
@@ -10300,19 +10312,27 @@ pub fn find_gmsh_binary() -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+const NATIVE_MESHER_ADVICE: &str = "Fuer verifiziertes FEM ohne Zusatzprogramm '--mesher auto' oder '--mesher native' verwenden (integrierter Tet10-Vernetzer).";
+
 fn gmsh_unavailable_diagnostic(mesh_label: &str) -> String {
     let rep = resolve_gmsh_solver_report();
     match rep.status {
         SolverProbeStatus::LocatedNotRunnable { path, reason } => format!(
-            "Gmsh gefunden unter '{}', aber nicht ausfuehrbar/kompatibel ({reason}) — {mesh_label} nicht verfuegbar. {}",
+            "Gmsh gefunden unter '{}', aber nicht ausfuehrbar/kompatibel ({reason}) — {mesh_label} nicht verfuegbar. {} {NATIVE_MESHER_ADVICE}",
             path.display(),
             rep.diagnostic
         ),
         _ => format!(
-            "Gmsh nicht gefunden (GMSH_BIN oder PATH pruefen) — {mesh_label} nicht verfuegbar. {}",
+            "Gmsh nicht gefunden (GMSH_BIN oder PATH pruefen) — {mesh_label} nicht verfuegbar. {} {NATIVE_MESHER_ADVICE}",
             rep.diagnostic
         ),
     }
+}
+
+fn gmsh_disabled_diagnostic(mesh_label: &str) -> String {
+    format!(
+        "Gmsh nicht gefunden (GMSH_BIN oder PATH pruefen) — {mesh_label} nicht verfuegbar. {NATIVE_MESHER_ADVICE}"
+    )
 }
 
 /// Formats explicit resolved Gmsh path, source, version, and actionable non-monotonic version
@@ -14585,6 +14605,8 @@ pub struct DiscreteTet10Problem {
     pub volume_mesh_sha256: String,
     pub discrete_bc_sha256: String,
     source_mesh_geometry_sha256: String,
+    mesher_used_label: String,
+    failure_mesher_label: String,
 }
 
 impl DiscreteTet10Problem {
@@ -14927,10 +14949,6 @@ fn build_discrete_tet10_problem_internal(
     t0: Instant,
     ctx: &crate::job::JobContext,
 ) -> Result<Tet10BuildOutcome, String> {
-    let e_mpa = config.material.youngs_modulus_mpa();
-    let nu = config.material.poissons_ratio();
-    let sy_mpa = config.material.yield_strength_mpa();
-
     let bmin = mass_props.bbox_min;
     let bmax = mass_props.bbox_max;
     let base_clmax = match clmax_override_mm {
@@ -14942,27 +14960,112 @@ fn build_discrete_tet10_problem_internal(
     let t_mesh = Instant::now();
     let ValidatedTet10Mesh {
         node_coords,
-        mut tets,
+        tets,
         strategy_used,
         effective_clmax_mm: clmax,
-        mut warnings,
+        warnings,
     } = generate_validated_tet10_mesh(gmsh_bin, solid, mass_props, base_clmax, "fem10", ctx)?;
     ctx.set_progress(0.45);
+    let meshing_ms = t_mesh.elapsed().as_secs_f64() * 1000.0;
+    let strategy_label = strategy_used.label().to_string();
+    let mesher_used_label =
+        format!("Conformal Tet10 (Gmsh {strategy_label} order=2, clmax={clmax:.1} mm)");
+
+    assemble_discrete_tet10_problem_from_mesh(
+        node_coords,
+        tets,
+        clmax,
+        strategy_label,
+        mesher_used_label,
+        "Conformal Tet10 (Gmsh)".to_string(),
+        "Gmsh erzeugte kein gueltiges 3D-Tet10-Netz.",
+        meshing_ms,
+        warnings,
+        mesh,
+        config,
+        t0,
+        ctx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_discrete_native_tet10_problem_internal(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    config: &FemConfig,
+    clmax_override_mm: Option<f64>,
+    t0: Instant,
+    ctx: &crate::job::JobContext,
+) -> Result<Tet10BuildOutcome, String> {
+    ctx.set_progress(0.1);
+    let t_mesh = Instant::now();
+    let mut native_cfg =
+        crate::native_tet10::NativeTet10Config::from_grid_resolution(config.grid_resolution);
+    if let Some(c) = clmax_override_mm.filter(|v| v.is_finite() && *v > 0.0) {
+        native_cfg.target_edge_size_mm = Some(c);
+    }
+    let native_mesh =
+        crate::native_tet10::generate_native_tet10_mesh(solid, mass_props, &native_cfg, ctx)?;
+    ctx.set_progress(0.45);
+    let meshing_ms = t_mesh.elapsed().as_secs_f64() * 1000.0;
+    let h = native_mesh.characteristic_size_mm;
+    let strategy_label = format!(
+        "Built-in Native BCC ({}x{}x{})",
+        native_mesh.lattice_dims[0], native_mesh.lattice_dims[1], native_mesh.lattice_dims[2]
+    );
+    let mesher_used_label = format!("Conformal Tet10 (Built-in Native, h={h:.2} mm)");
+
+    assemble_discrete_tet10_problem_from_mesh(
+        native_mesh.node_coords,
+        native_mesh.tets,
+        h,
+        strategy_label,
+        mesher_used_label,
+        "Conformal Tet10 (Built-in Native)".to_string(),
+        "Integrierter Tet10-Vernetzer erzeugte kein gueltiges 3D-Tet10-Netz.",
+        meshing_ms,
+        native_mesh.warnings,
+        mesh,
+        config,
+        t0,
+        ctx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_discrete_tet10_problem_from_mesh(
+    node_coords: Vec<[f64; 3]>,
+    mut tets: Vec<[usize; 10]>,
+    clmax: f64,
+    strategy_label: String,
+    mesher_used_label: String,
+    failure_mesher_label: String,
+    empty_mesh_err: &str,
+    meshing_ms: f64,
+    mut warnings: Vec<String>,
+    mesh: &RenderMesh,
+    config: &FemConfig,
+    t0: Instant,
+    ctx: &crate::job::JobContext,
+) -> Result<Tet10BuildOutcome, String> {
+    let e_mpa = config.material.youngs_modulus_mpa();
+    let nu = config.material.poissons_ratio();
+    let sy_mpa = config.material.yield_strength_mpa();
 
     if tets.is_empty() || node_coords.len() < 10 {
         return Ok(Tet10BuildOutcome::FailedResult(Box::new(fail_fem(
             FemStatus::InvalidEmptyMesh,
-            "Conformal Tet10 (Gmsh)",
+            failure_mesher_label,
             e_mpa,
             nu,
             sy_mpa,
             mesh.positions.len(),
             t0,
-            "Gmsh erzeugte kein gueltiges 3D-Tet10-Netz.",
+            empty_mesh_err,
             warnings,
         ))));
     }
-    let meshing_ms = t_mesh.elapsed().as_secs_f64() * 1000.0;
 
     let num_nodes = node_coords.len();
     let ndof = num_nodes * 3;
@@ -14970,7 +15073,7 @@ fn build_discrete_tet10_problem_internal(
     if let Err(msg) = ctx.check_mesh_budget(ndof, actual_bytes) {
         return Ok(Tet10BuildOutcome::FailedResult(Box::new(fail_fem(
             FemStatus::ResourceBudgetExceeded,
-            "Conformal Tet10 (Gmsh)",
+            failure_mesher_label,
             e_mpa,
             nu,
             sy_mpa,
@@ -15009,7 +15112,7 @@ fn build_discrete_tet10_problem_internal(
     if fixed_node_count == 0 {
         return Ok(Tet10BuildOutcome::FailedResult(Box::new(fail_fem(
             FemStatus::InvalidNoFixedNodes,
-            "Conformal Tet10 (Gmsh)",
+            failure_mesher_label,
             e_mpa,
             nu,
             sy_mpa,
@@ -15030,7 +15133,7 @@ fn build_discrete_tet10_problem_internal(
         };
         return Ok(Tet10BuildOutcome::FailedResult(Box::new(fail_fem(
             FemStatus::InvalidInsufficientSupports,
-            "Conformal Tet10 (Gmsh)",
+            failure_mesher_label,
             e_mpa,
             nu,
             sy_mpa,
@@ -15090,7 +15193,7 @@ fn build_discrete_tet10_problem_internal(
         };
         return Ok(Tet10BuildOutcome::FailedResult(Box::new(fail_fem(
             status,
-            "Conformal Tet10 (Gmsh)",
+            failure_mesher_label,
             e_mpa,
             nu,
             sy_mpa,
@@ -15201,7 +15304,7 @@ fn build_discrete_tet10_problem_internal(
     if total_weight <= 1e-12 {
         return Ok(Tet10BuildOutcome::FailedResult(Box::new(fail_fem(
             FemStatus::InvalidNoLoadNodes,
-            "Conformal Tet10 (Gmsh)",
+            failure_mesher_label,
             e_mpa,
             nu,
             sy_mpa,
@@ -15231,7 +15334,7 @@ fn build_discrete_tet10_problem_internal(
     if !rhs_norm.is_finite() || rhs_norm < 1e-12 {
         return Ok(Tet10BuildOutcome::FailedResult(Box::new(fail_fem(
             FemStatus::InvalidZeroForce,
-            "Conformal Tet10 (Gmsh)",
+            failure_mesher_label,
             e_mpa,
             nu,
             sy_mpa,
@@ -15255,12 +15358,14 @@ fn build_discrete_tet10_problem_internal(
         yield_strength_mpa: sy_mpa,
         applied_force_n: config.force_n,
         effective_clmax_mm: clmax,
-        strategy_label: strategy_used.label().to_string(),
+        strategy_label,
         meshing_ms,
         warnings,
         volume_mesh_sha256,
         discrete_bc_sha256,
         source_mesh_geometry_sha256,
+        mesher_used_label,
+        failure_mesher_label,
     })))
 }
 
@@ -15286,6 +15391,7 @@ fn solve_discrete_tet10_problem_internal(
 
     let t_solve = Instant::now();
     let dmat = elasticity_matrix(e_mpa, nu);
+    let fail_label = problem.failure_mesher_label.as_str();
     let Tet10AssembledCsc {
         k_csc,
         rhs,
@@ -15298,7 +15404,7 @@ fn solve_discrete_tet10_problem_internal(
             return (
                 fail_fem(
                     FemStatus::NotConverged,
-                    "Conformal Tet10 (Gmsh)",
+                    fail_label,
                     e_mpa,
                     nu,
                     sy_mpa,
@@ -15318,7 +15424,7 @@ fn solve_discrete_tet10_problem_internal(
         return (
             fail_fem(
                 FemStatus::NotConverged,
-                "Conformal Tet10 (Gmsh)",
+                fail_label,
                 e_mpa,
                 nu,
                 sy_mpa,
@@ -15347,7 +15453,7 @@ fn solve_discrete_tet10_problem_internal(
         return (
             fail_fem(
                 FemStatus::InvalidZeroForce,
-                "Conformal Tet10 (Gmsh)",
+                fail_label,
                 e_mpa,
                 nu,
                 sy_mpa,
@@ -15370,7 +15476,7 @@ fn solve_discrete_tet10_problem_internal(
                 return (
                     fail_fem(
                         FemStatus::Cancelled,
-                        "Conformal Tet10 (Gmsh)",
+                        fail_label,
                         e_mpa,
                         nu,
                         sy_mpa,
@@ -15388,7 +15494,7 @@ fn solve_discrete_tet10_problem_internal(
                 return (
                     fail_fem(
                         FemStatus::NotConverged,
-                        "Conformal Tet10 (Gmsh)",
+                        fail_label,
                         e_mpa,
                         nu,
                         sy_mpa,
@@ -15411,7 +15517,7 @@ fn solve_discrete_tet10_problem_internal(
         return (
             fail_fem(
                 FemStatus::NotConverged,
-                "Conformal Tet10 (Gmsh)",
+                fail_label,
                 e_mpa,
                 nu,
                 sy_mpa,
@@ -15626,7 +15732,7 @@ fn solve_discrete_tet10_problem_internal(
         return (
             fail_fem(
                 FemStatus::NotConverged,
-                "Conformal Tet10 (Gmsh)",
+                fail_label,
                 e_mpa,
                 nu,
                 sy_mpa,
@@ -15649,10 +15755,7 @@ fn solve_discrete_tet10_problem_internal(
     let solve_ms = t_solve.elapsed().as_secs_f64() * 1000.0;
     let mut res = FemResult {
         status: FemStatus::Valid,
-        mesher_used: format!(
-            "Conformal Tet10 (Gmsh {} order=2, clmax={clmax:.1} mm)",
-            problem.strategy_label
-        ),
+        mesher_used: problem.mesher_used_label.clone(),
         num_elements: valid_tets,
         num_nodes,
         num_dofs: ndof,
@@ -15727,18 +15830,105 @@ pub fn build_discrete_tet10_problem(
 ) -> Result<DiscreteTet10Problem, String> {
     verify_solid_matches_mesh_and_mass_props(solid, mesh, mass_props)?;
     let resolved_cfg = resolve_fem_boundaries(config, mesh, registry)?;
-    let gmsh_bin = find_gmsh_binary().ok_or_else(|| gmsh_unavailable_diagnostic("Tet10-Netz"))?;
     let t0 = Instant::now();
-    match build_discrete_tet10_problem_internal(
-        &gmsh_bin,
-        solid,
-        mesh,
-        mass_props,
-        &resolved_cfg,
-        clmax_override_mm,
-        t0,
-        ctx,
-    )? {
+    let outcome = match resolved_cfg.mesher {
+        FemMesherKind::NativeConformalTet10 => build_discrete_native_tet10_problem_internal(
+            solid,
+            mesh,
+            mass_props,
+            &resolved_cfg,
+            clmax_override_mm,
+            t0,
+            ctx,
+        )?,
+        FemMesherKind::AutoConformalTet4 => match find_gmsh_binary() {
+            Some(gmsh_bin) => match build_discrete_tet10_problem_internal(
+                &gmsh_bin,
+                solid,
+                mesh,
+                mass_props,
+                &resolved_cfg,
+                clmax_override_mm,
+                t0,
+                ctx,
+            ) {
+                Ok(Tet10BuildOutcome::Ready(prob)) => Tet10BuildOutcome::Ready(prob),
+                Ok(Tet10BuildOutcome::FailedResult(fr))
+                    if matches!(
+                        fr.status,
+                        FemStatus::MeshingFailed | FemStatus::InvalidEmptyMesh
+                    ) =>
+                {
+                    let mut fallback = build_discrete_native_tet10_problem_internal(
+                        solid,
+                        mesh,
+                        mass_props,
+                        &resolved_cfg,
+                        clmax_override_mm,
+                        t0,
+                        ctx,
+                    )?;
+                    if let Tet10BuildOutcome::Ready(ref mut prob) = fallback {
+                        prob.warnings.insert(
+                            0,
+                            format!(
+                                "Gmsh Tet10 fehlgeschlagen ({:?}: {}) — automatischer Wechsel auf integrierten konformen Tet10-Vernetzer.",
+                                fr.status,
+                                fr.errors.join(" | ")
+                            ),
+                        );
+                    }
+                    fallback
+                }
+                Ok(other_failed) => other_failed,
+                Err(e) if e.starts_with("CANCELLED:") || ctx.is_cancelled() => return Err(e),
+                Err(e) => {
+                    let mut fallback = build_discrete_native_tet10_problem_internal(
+                        solid,
+                        mesh,
+                        mass_props,
+                        &resolved_cfg,
+                        clmax_override_mm,
+                        t0,
+                        ctx,
+                    )?;
+                    if let Tet10BuildOutcome::Ready(ref mut prob) = fallback {
+                        prob.warnings.insert(
+                            0,
+                            format!(
+                                "Gmsh Tet10 fehlgeschlagen ({e}) — automatischer Wechsel auf integrierten konformen Tet10-Vernetzer."
+                            ),
+                        );
+                    }
+                    fallback
+                }
+            },
+            None => build_discrete_native_tet10_problem_internal(
+                solid,
+                mesh,
+                mass_props,
+                &resolved_cfg,
+                clmax_override_mm,
+                t0,
+                ctx,
+            )?,
+        },
+        _ => {
+            let gmsh_bin =
+                find_gmsh_binary().ok_or_else(|| gmsh_unavailable_diagnostic("Tet10-Netz"))?;
+            build_discrete_tet10_problem_internal(
+                &gmsh_bin,
+                solid,
+                mesh,
+                mass_props,
+                &resolved_cfg,
+                clmax_override_mm,
+                t0,
+                ctx,
+            )?
+        }
+    };
+    match outcome {
         Tet10BuildOutcome::Ready(prob) => Ok(*prob),
         Tet10BuildOutcome::FailedResult(fr) => Err(format!(
             "Tet10-Diskretisierung fehlgeschlagen ({:?}): {}",
@@ -16030,6 +16220,33 @@ fn run_conformal_tet10_gmsh(
     Ok(res)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_conformal_tet10_native(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    config: &FemConfig,
+    t0: Instant,
+    ctx: &crate::job::JobContext,
+    discrete_out: &mut Option<DiscreteSolveProof>,
+    probe_eval: Option<VolumeProbeEval<'_>>,
+) -> Result<FemResult, String> {
+    let problem = match build_discrete_native_tet10_problem_internal(
+        solid, mesh, mass_props, config, None, t0, ctx,
+    )? {
+        Tet10BuildOutcome::Ready(p) => *p,
+        Tet10BuildOutcome::FailedResult(fr) => return Ok(*fr),
+    };
+    let (res, _nodal_disp, _stats, tet10_cert) =
+        solve_discrete_tet10_problem_internal(&problem, mesh, t0, ctx, probe_eval);
+    *discrete_out = Some(DiscreteSolveProof {
+        volume_mesh_sha256: problem.volume_mesh_sha256.clone(),
+        discrete_bc_sha256: problem.discrete_bc_sha256.clone(),
+        tet10_jacobian_cert: tet10_cert,
+    });
+    Ok(res)
+}
+
 /// Runs a fail-safe standalone exploratory 3D linear-elastic FEM simulation (Conformal Tet4/Tet10
 /// via Gmsh or Voxel Hex8). Produces a Schema v3 integrity-sealed result (`model_revision_sha256 = None`)
 /// that is strictly exploratory and NEVER eligible for Evidence Graph attachment or release.
@@ -16086,6 +16303,31 @@ fn run_fem_analysis_internal_bound(
     explicit_provenance: Option<&hainbuch_kernel::TessellationProvenance>,
     ctx: &crate::job::JobContext,
 ) -> FemResult {
+    run_fem_analysis_internal_bound_with_gmsh_policy(
+        solid,
+        mesh,
+        mass_props,
+        config,
+        registry,
+        binding,
+        explicit_provenance,
+        true,
+        ctx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_fem_analysis_internal_bound_with_gmsh_policy(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    config: &FemConfig,
+    registry: Option<&crate::tnp::TnpRegistry>,
+    binding: Option<&FemModelBindingContext>,
+    explicit_provenance: Option<&hainbuch_kernel::TessellationProvenance>,
+    allow_external_gmsh: bool,
+    ctx: &crate::job::JobContext,
+) -> FemResult {
     let t0 = Instant::now();
     if let Err(je) = ctx.check() {
         return fail_fem(
@@ -16125,12 +16367,13 @@ fn run_fem_analysis_internal_bound(
         }
     };
     let mut discrete_proof = None;
-    let mut res = run_fem_analysis_with_tnp_inner(
+    let mut res = run_fem_analysis_with_tnp_inner_with_gmsh_policy(
         solid,
         mesh,
         mass_props,
         config,
         registry,
+        allow_external_gmsh,
         ctx,
         &mut discrete_proof,
         None,
@@ -16196,6 +16439,40 @@ pub fn run_fem_analysis_for_document(
     run_fem_analysis_on_snapshot(&snapshot, config, ctx)
 }
 
+/// Runs [`run_fem_analysis_for_document`] with external Gmsh discovery explicitly disabled
+/// (thread-safe, zero environment-variable mutation) so callers and verification labs can deterministically
+/// exercise the zero-dependency built-in mesher path and missing-Gmsh fail-closed diagnostics even on
+/// hosts where `gmsh` is installed.
+pub fn run_fem_analysis_for_document_without_gmsh(
+    doc: &crate::document::PartDocument,
+    rebuild: &crate::eval::RebuildOutput,
+    config: &FemConfig,
+    ctx: &crate::job::JobContext,
+) -> Result<FemResult, String> {
+    ensure_verified_document_material(doc, "Static-FEM")?;
+    if config.material != doc.material {
+        return Err(format!(
+            "Werkstoff-Mismatch vor FEM-Solve: FemConfig.material={:?} stimmt nicht mit PartDocument.material={:?} ueberein.",
+            config.material, doc.material
+        ));
+    }
+    let snapshot = FemSolveSnapshot::capture(doc, rebuild)?;
+    if let Some(ref prov) = snapshot.tessellation_provenance {
+        prov.verify_against(&snapshot.solid, &snapshot.mesh)?;
+    }
+    Ok(run_fem_analysis_internal_bound_with_gmsh_policy(
+        &snapshot.solid,
+        &snapshot.mesh,
+        &snapshot.mass_props,
+        config,
+        Some(&snapshot.tnp_registry),
+        Some(&snapshot.binding),
+        snapshot.tessellation_provenance.as_deref(),
+        false,
+        ctx,
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_fem_analysis_with_tnp_inner(
     solid: &BrepSolid,
@@ -16203,6 +16480,31 @@ fn run_fem_analysis_with_tnp_inner(
     mass_props: &MassProperties,
     config: &FemConfig,
     registry: Option<&crate::tnp::TnpRegistry>,
+    ctx: &crate::job::JobContext,
+    discrete_out: &mut Option<DiscreteSolveProof>,
+    probe_eval: Option<VolumeProbeEval<'_>>,
+) -> FemResult {
+    run_fem_analysis_with_tnp_inner_with_gmsh_policy(
+        solid,
+        mesh,
+        mass_props,
+        config,
+        registry,
+        true,
+        ctx,
+        discrete_out,
+        probe_eval,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_fem_analysis_with_tnp_inner_with_gmsh_policy(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    config: &FemConfig,
+    registry: Option<&crate::tnp::TnpRegistry>,
+    allow_external_gmsh: bool,
     ctx: &crate::job::JobContext,
     discrete_out: &mut Option<DiscreteSolveProof>,
     probe_eval: Option<VolumeProbeEval<'_>>,
@@ -16276,10 +16578,67 @@ fn run_fem_analysis_with_tnp_inner(
         );
     }
 
-    // Try conformal 3D tetrahedral meshing via Gmsh when configured
+    // Try conformal 3D tetrahedral meshing via Native Tet10 or Gmsh when configured
     let mut probe_eval = probe_eval;
+    let resolve_gmsh = || -> Option<PathBuf> {
+        if allow_external_gmsh {
+            find_gmsh_binary()
+        } else {
+            None
+        }
+    };
+    let gmsh_missing_msg = |label: &str| -> String {
+        if allow_external_gmsh {
+            gmsh_unavailable_diagnostic(label)
+        } else {
+            gmsh_disabled_diagnostic(label)
+        }
+    };
     match config.mesher {
-        FemMesherKind::ConformalTet10Gmsh => match find_gmsh_binary() {
+        FemMesherKind::NativeConformalTet10 => {
+            match run_conformal_tet10_native(
+                solid,
+                mesh,
+                mass_props,
+                config,
+                t0,
+                ctx,
+                discrete_out,
+                probe_eval.take(),
+            ) {
+                Ok(res) => {
+                    ctx.set_progress(1.0);
+                    return res;
+                }
+                Err(e) if e.starts_with("CANCELLED:") || ctx.is_cancelled() => {
+                    return fail_fem(
+                        FemStatus::Cancelled,
+                        "Conformal Tet10 (Built-in Native)",
+                        e_mpa,
+                        nu,
+                        sy_mpa,
+                        mesh.positions.len(),
+                        t0,
+                        e,
+                        warnings,
+                    );
+                }
+                Err(e) => {
+                    return fail_fem(
+                        FemStatus::MeshingFailed,
+                        "Conformal Tet10 (Built-in Native)",
+                        e_mpa,
+                        nu,
+                        sy_mpa,
+                        mesh.positions.len(),
+                        t0,
+                        e,
+                        warnings,
+                    );
+                }
+            }
+        }
+        FemMesherKind::ConformalTet10Gmsh => match resolve_gmsh() {
             Some(bin) => {
                 match run_conformal_tet10_gmsh(
                     &bin,
@@ -16333,12 +16692,12 @@ fn run_fem_analysis_with_tnp_inner(
                     sy_mpa,
                     mesh.positions.len(),
                     t0,
-                    gmsh_unavailable_diagnostic("Tet10-Netz"),
+                    gmsh_missing_msg("Tet10-Netz"),
                     warnings,
                 );
             }
         },
-        FemMesherKind::ConformalTet4Gmsh => match find_gmsh_binary() {
+        FemMesherKind::ConformalTet4Gmsh => match resolve_gmsh() {
             Some(bin) => {
                 match run_conformal_tet4_gmsh(
                     &bin,
@@ -16392,20 +16751,21 @@ fn run_fem_analysis_with_tnp_inner(
                     sy_mpa,
                     mesh.positions.len(),
                     t0,
-                    gmsh_unavailable_diagnostic("konformes Tetraedernetz"),
+                    gmsh_missing_msg("konformes Tetraedernetz"),
                     warnings,
                 );
             }
         },
         FemMesherKind::AutoConformalTet4 => {
-            if let Some(bin) = find_gmsh_binary() {
+            if let Some(bin) = resolve_gmsh() {
                 let mut auto_probe_out = Vec::new();
                 let auto_pe = probe_eval.as_ref().map(|pe| VolumeProbeEval {
                     probes: pe.probes,
                     surface_tol_mm: pe.surface_tol_mm,
                     out_vm_mpa: &mut auto_probe_out,
                 });
-                match run_conformal_tet4_gmsh(
+                let mut gmsh_discrete = None;
+                match run_conformal_tet10_gmsh(
                     &bin,
                     solid,
                     mesh,
@@ -16413,20 +16773,50 @@ fn run_fem_analysis_with_tnp_inner(
                     config,
                     t0,
                     ctx,
-                    discrete_out,
+                    &mut gmsh_discrete,
                     auto_pe,
                 ) {
                     Ok(res) => {
-                        if let Some(pe) = probe_eval.take() {
-                            *pe.out_vm_mpa = auto_probe_out;
+                        let gmsh_cert_failed = gmsh_discrete
+                            .as_ref()
+                            .and_then(|d| d.tet10_jacobian_cert.as_ref())
+                            .is_some_and(|c| !c.all_certified_positive());
+                        let is_gmsh_mesh_failure = matches!(
+                            res.status,
+                            FemStatus::MeshingFailed | FemStatus::InvalidEmptyMesh
+                        ) || (res.status == FemStatus::NotConverged
+                            && (gmsh_cert_failed
+                                || res
+                                    .errors
+                                    .iter()
+                                    .any(|e| e.contains("TET10_JACOBIAN_CERT_FAILED"))))
+                            || (res.status == FemStatus::Valid
+                                && (res.physical_validity.mesh_quality_unverified
+                                    || gmsh_cert_failed));
+
+                        if !is_gmsh_mesh_failure || ctx.is_cancelled() {
+                            *discrete_out = gmsh_discrete;
+                            if let Some(pe) = probe_eval.take() {
+                                *pe.out_vm_mpa = auto_probe_out;
+                            }
+                            ctx.set_progress(1.0);
+                            return res;
                         }
-                        ctx.set_progress(1.0);
-                        return res;
+                        let detail = if !res.errors.is_empty() {
+                            res.errors.join(" | ")
+                        } else if !res.physical_validity.reasons.is_empty() {
+                            res.physical_validity.reasons.join(" | ")
+                        } else {
+                            format!("{:?}", res.status)
+                        };
+                        warnings.push(format!(
+                            "Gmsh Tet10 nicht verifiziert/fehlgeschlagen ({detail}) — automatischer Wechsel auf integrierten konformen Tet10-Vernetzer."
+                        ));
                     }
                     Err(e) if e.starts_with("CANCELLED:") || ctx.is_cancelled() => {
                         return fail_fem(
                             FemStatus::Cancelled,
-                            "Conformal Tet4 (Gmsh)",
+                            "Conformal Tet10 (Gmsh)",
                             e_mpa,
                             nu,
                             sy_mpa,
@@ -16438,12 +16828,64 @@ fn run_fem_analysis_with_tnp_inner(
                     }
                     Err(e) => {
                         warnings.push(format!(
-                            "Gmsh Tet4 fehlgeschlagen ({e}) — Fallback auf Voxel-Hex8."
+                            "Gmsh Tet10 fehlgeschlagen ({e}) — automatischer Wechsel auf integrierten konformen Tet10-Vernetzer."
                         ));
                     }
                 }
             } else {
-                warnings.push("Hinweis: Gmsh nicht installiert — es wird die Voxel-Hex8-Näherung genutzt (nicht konturkonform an Rundungen).".into());
+                warnings.push(
+                    "Hinweis: Externes Gmsh nicht installiert — integrierter konformer Tet10-Vernetzer (ohne Zusatzprogramm) verwendet."
+                        .into(),
+                );
+            }
+
+            // Customer-ready zero-dependency conformal Tet10 path before any Voxel-Hex8 fallback
+            let mut native_probe_out = Vec::new();
+            let native_pe = probe_eval.as_ref().map(|pe| VolumeProbeEval {
+                probes: pe.probes,
+                surface_tol_mm: pe.surface_tol_mm,
+                out_vm_mpa: &mut native_probe_out,
+            });
+            match run_conformal_tet10_native(
+                solid,
+                mesh,
+                mass_props,
+                config,
+                t0,
+                ctx,
+                discrete_out,
+                native_pe,
+            ) {
+                Ok(mut res) => {
+                    if let Some(pe) = probe_eval.take() {
+                        *pe.out_vm_mpa = native_probe_out;
+                    }
+                    if !warnings.is_empty() {
+                        let mut merged = warnings;
+                        merged.extend(res.warnings);
+                        res.warnings = merged;
+                    }
+                    ctx.set_progress(1.0);
+                    return res;
+                }
+                Err(e) if e.starts_with("CANCELLED:") || ctx.is_cancelled() => {
+                    return fail_fem(
+                        FemStatus::Cancelled,
+                        "Conformal Tet10 (Built-in Native)",
+                        e_mpa,
+                        nu,
+                        sy_mpa,
+                        mesh.positions.len(),
+                        t0,
+                        e,
+                        warnings,
+                    );
+                }
+                Err(e) => {
+                    warnings.push(format!(
+                        "Integrierter Tet10-Vernetzer fehlgeschlagen ({e}) — Fallback auf Voxel-Hex8 (nicht konturkonform)."
+                    ));
+                }
             }
         }
         FemMesherKind::VoxelHex8 => {
@@ -17915,10 +18357,10 @@ pub fn estimate_fem_dofs_and_memory_bytes(
     let base_nodes = (nx + 1).saturating_mul(ny + 1).saturating_mul(nz + 1);
     let (node_mult, bytes_per_dof) = match mesher {
         FemMesherKind::VoxelHex8 => (1.0_f64, 1_600usize),
-        FemMesherKind::AutoConformalTet4 | FemMesherKind::ConformalTet4Gmsh => {
-            (1.35_f64, 1_800usize)
-        }
-        FemMesherKind::ConformalTet10Gmsh => (6.0_f64, 3_200usize),
+        FemMesherKind::ConformalTet4Gmsh => (1.35_f64, 1_800usize),
+        FemMesherKind::AutoConformalTet4
+        | FemMesherKind::ConformalTet10Gmsh
+        | FemMesherKind::NativeConformalTet10 => (6.0_f64, 3_200usize),
     };
     let est_nodes = ((base_nodes as f64) * node_mult).ceil() as usize;
     let est_dofs = est_nodes.saturating_mul(3);
@@ -18228,7 +18670,9 @@ pub fn compute_richardson_gci(
         return None;
     }
     let formal_p = match mesher {
-        FemMesherKind::ConformalTet10Gmsh => 2.0_f64,
+        FemMesherKind::AutoConformalTet4
+        | FemMesherKind::ConformalTet10Gmsh
+        | FemMesherKind::NativeConformalTet10 => 2.0_f64,
         _ => 1.0_f64,
     };
 
@@ -19407,8 +19851,6 @@ fn assemble_modal_tet10(
     num_modes: usize,
     ctx: &crate::job::JobContext,
 ) -> Result<ModalAssembly, (FemStatus, String, Vec<String>)> {
-    let e_mpa = cfg.material.youngs_modulus_mpa();
-    let nu = cfg.material.poissons_ratio();
     let base_clmax = compute_gmsh_clmax(
         mass_props.bbox_min,
         mass_props.bbox_max,
@@ -19416,10 +19858,10 @@ fn assemble_modal_tet10(
     );
     let ValidatedTet10Mesh {
         node_coords,
-        mut tets,
+        tets,
         strategy_used,
         effective_clmax_mm: clmax,
-        mut warnings,
+        warnings,
     } = generate_validated_tet10_mesh(gmsh_bin, solid, mass_props, base_clmax, "modal10", ctx)
         .map_err(|e| {
             let st = if e.starts_with("CANCELLED:") || ctx.is_cancelled() {
@@ -19429,13 +19871,82 @@ fn assemble_modal_tet10(
             };
             (st, e, Vec::new())
         })?;
+    let mesher_used = format!(
+        "Conformal Tet10 (Gmsh {} order=2, clmax={clmax:.1} mm)",
+        strategy_used.label()
+    );
+    assemble_modal_tet10_from_raw(
+        node_coords,
+        tets,
+        clmax,
+        mesher_used,
+        "Gmsh erzeugte kein gueltiges Tet10-Netz fuer die Modalanalyse.",
+        warnings,
+        mesh,
+        cfg,
+        rho_tonne_per_mm3,
+        num_modes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_modal_tet10_native(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    cfg: &FemConfig,
+    rho_tonne_per_mm3: f64,
+    num_modes: usize,
+    mut extra_warnings: Vec<String>,
+    ctx: &crate::job::JobContext,
+) -> Result<ModalAssembly, (FemStatus, String, Vec<String>)> {
+    let native_cfg =
+        crate::native_tet10::NativeTet10Config::from_grid_resolution(cfg.grid_resolution);
+    let native_mesh =
+        crate::native_tet10::generate_native_tet10_mesh(solid, mass_props, &native_cfg, ctx)
+            .map_err(|e| {
+                let st = if e.starts_with("CANCELLED:") || ctx.is_cancelled() {
+                    FemStatus::Cancelled
+                } else {
+                    FemStatus::MeshingFailed
+                };
+                (st, e, extra_warnings.clone())
+            })?;
+    extra_warnings.extend(native_mesh.warnings);
+    let h = native_mesh.characteristic_size_mm;
+    let mesher_used = format!("Conformal Tet10 (Built-in Native, h={h:.2} mm)");
+    assemble_modal_tet10_from_raw(
+        native_mesh.node_coords,
+        native_mesh.tets,
+        h,
+        mesher_used,
+        "Integrierter Tet10-Vernetzer erzeugte kein gueltiges Tet10-Netz fuer die Modalanalyse.",
+        extra_warnings,
+        mesh,
+        cfg,
+        rho_tonne_per_mm3,
+        num_modes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_modal_tet10_from_raw(
+    node_coords: Vec<[f64; 3]>,
+    mut tets: Vec<[usize; 10]>,
+    clmax: f64,
+    mesher_used: String,
+    empty_mesh_err: &str,
+    mut warnings: Vec<String>,
+    mesh: &RenderMesh,
+    cfg: &FemConfig,
+    rho_tonne_per_mm3: f64,
+    num_modes: usize,
+) -> Result<ModalAssembly, (FemStatus, String, Vec<String>)> {
+    let e_mpa = cfg.material.youngs_modulus_mpa();
+    let nu = cfg.material.poissons_ratio();
 
     if tets.is_empty() || node_coords.len() < 10 {
-        return Err((
-            FemStatus::InvalidEmptyMesh,
-            "Gmsh erzeugte kein gueltiges Tet10-Netz fuer die Modalanalyse.".into(),
-            warnings,
-        ));
+        return Err((FemStatus::InvalidEmptyMesh, empty_mesh_err.into(), warnings));
     }
 
     let num_nodes = node_coords.len();
@@ -19611,10 +20122,7 @@ fn assemble_modal_tet10(
     )
     .map_err(|e| (FemStatus::InvalidBoundaryReference, e, warnings.clone()))?;
     Ok(ModalAssembly {
-        mesher_used: format!(
-            "Conformal Tet10 (Gmsh {} order=2, clmax={clmax:.1} mm)",
-            strategy_used.label()
-        ),
+        mesher_used,
         num_elements: valid_elems,
         node_coords,
         csr_cols,
@@ -20367,6 +20875,58 @@ pub fn run_modal_analysis_for_document(
     run_modal_analysis_on_snapshot(&snapshot, config, ctx)
 }
 
+/// Runs [`run_modal_analysis_for_document`] with external Gmsh discovery explicitly disabled
+/// (thread-safe, zero environment-variable mutation) to deterministically exercise built-in
+/// zero-dependency conformal Tet10 modal meshing and missing-Gmsh fail-closed diagnostics.
+pub fn run_modal_analysis_for_document_without_gmsh(
+    doc: &crate::document::PartDocument,
+    rebuild: &crate::eval::RebuildOutput,
+    config: &ModalFemConfig,
+    ctx: &crate::job::JobContext,
+) -> Result<ModalAnalysisResult, String> {
+    ensure_verified_document_material(doc, "Modal-FEM")?;
+    if config.base.material != doc.material {
+        return Err(format!(
+            "Werkstoff-Mismatch vor Modal-FEM-Solve: ModalFemConfig.base.material={:?} stimmt nicht mit PartDocument.material={:?} ueberein.",
+            config.base.material, doc.material
+        ));
+    }
+    if config.num_modes == 0 {
+        return Err("ModalFemConfig.num_modes muss >= 1 sein.".into());
+    }
+    let snapshot = FemSolveSnapshot::capture(doc, rebuild)?;
+    if let Some(ref prov) = snapshot.tessellation_provenance {
+        prov.verify_against(&snapshot.solid, &snapshot.mesh)?;
+    }
+    let physics_cfg_sha = compute_modal_physics_config_fingerprint_v3(
+        config,
+        &snapshot.mesh,
+        &snapshot.mass_props,
+        Some(&snapshot.tnp_registry),
+    )?;
+    let presolve = capture_presolve_multiphysics_proof(
+        &snapshot.solid,
+        &snapshot.mesh,
+        &snapshot.mass_props,
+        config.base.material,
+        Some(&snapshot.tnp_registry),
+        physics_cfg_sha,
+        Some(&snapshot.binding),
+        snapshot.tessellation_provenance.as_deref(),
+    )?;
+    Ok(run_modal_analysis_internal_bound_with_gmsh_policy(
+        &snapshot.solid,
+        &snapshot.mesh,
+        &snapshot.mass_props,
+        &config.base,
+        config.num_modes,
+        Some(&snapshot.tnp_registry),
+        Some(presolve),
+        false,
+        ctx,
+    ))
+}
+
 /// Cooperative-cancellation and TNP-aware modal eigenvalue analysis (unbound exploratory when
 /// called directly; seals Schema v3 hashes with `model_hash = None` so it is never attachable).
 pub fn run_modal_analysis_with_context(
@@ -20419,6 +20979,23 @@ fn run_modal_analysis_internal_bound(
     num_modes: usize,
     registry: Option<&crate::tnp::TnpRegistry>,
     presolve: Option<PreSolveMultiPhysicsProof>,
+    ctx: &crate::job::JobContext,
+) -> ModalAnalysisResult {
+    run_modal_analysis_internal_bound_with_gmsh_policy(
+        solid, mesh, mass_props, cfg, num_modes, registry, presolve, true, ctx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_modal_analysis_internal_bound_with_gmsh_policy(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    cfg: &FemConfig,
+    num_modes: usize,
+    registry: Option<&crate::tnp::TnpRegistry>,
+    presolve: Option<PreSolveMultiPhysicsProof>,
+    allow_external_gmsh: bool,
     ctx: &crate::job::JobContext,
 ) -> ModalAnalysisResult {
     let t0 = Instant::now();
@@ -20505,8 +21082,33 @@ fn run_modal_analysis_internal_bound(
         );
     }
 
+    let resolve_gmsh = || -> Option<PathBuf> {
+        if allow_external_gmsh {
+            find_gmsh_binary()
+        } else {
+            None
+        }
+    };
+    let gmsh_missing_msg = |label: &str| -> String {
+        if allow_external_gmsh {
+            gmsh_unavailable_diagnostic(label)
+        } else {
+            gmsh_disabled_diagnostic(label)
+        }
+    };
+
     let asm_res: Result<ModalAssembly, (FemStatus, String, Vec<String>)> = match cfg.mesher {
-        FemMesherKind::ConformalTet10Gmsh => match find_gmsh_binary() {
+        FemMesherKind::NativeConformalTet10 => assemble_modal_tet10_native(
+            solid,
+            mesh,
+            mass_props,
+            cfg,
+            rho_tonne_per_mm3,
+            k_req,
+            warnings,
+            ctx,
+        ),
+        FemMesherKind::ConformalTet10Gmsh => match resolve_gmsh() {
             Some(bin) => assemble_modal_tet10(
                 &bin,
                 solid,
@@ -20519,11 +21121,11 @@ fn run_modal_analysis_internal_bound(
             ),
             None => Err((
                 FemStatus::MeshingFailed,
-                "Gmsh nicht gefunden — Tet10-Modalanalyse nicht verfuegbar.".into(),
+                gmsh_missing_msg("Tet10-Modalanalyse"),
                 warnings,
             )),
         },
-        FemMesherKind::ConformalTet4Gmsh => match find_gmsh_binary() {
+        FemMesherKind::ConformalTet4Gmsh => match resolve_gmsh() {
             Some(bin) => assemble_modal_tet4(
                 &bin,
                 solid,
@@ -20536,13 +21138,13 @@ fn run_modal_analysis_internal_bound(
             ),
             None => Err((
                 FemStatus::MeshingFailed,
-                "Gmsh nicht gefunden — Tet4-Modalanalyse nicht verfuegbar.".into(),
+                gmsh_missing_msg("Tet4-Modalanalyse"),
                 warnings,
             )),
         },
         FemMesherKind::AutoConformalTet4 => {
-            if let Some(bin) = find_gmsh_binary() {
-                match assemble_modal_tet4(
+            if let Some(bin) = resolve_gmsh() {
+                match assemble_modal_tet10(
                     &bin,
                     solid,
                     mesh,
@@ -20553,9 +21155,63 @@ fn run_modal_analysis_internal_bound(
                     ctx,
                 ) {
                     Ok(a) => Ok(a),
-                    Err((FemStatus::MeshingFailed, e, mut w)) => {
+                    Err((FemStatus::MeshingFailed | FemStatus::InvalidEmptyMesh, e, mut w)) => {
                         w.push(format!(
-                            "Gmsh Tet4 fehlgeschlagen ({e}) — Fallback auf Voxel-Hex8."
+                            "Gmsh Tet10 fehlgeschlagen ({e}) — automatischer Wechsel auf integrierten konformen Tet10-Vernetzer."
+                        ));
+                        match assemble_modal_tet10_native(
+                            solid,
+                            mesh,
+                            mass_props,
+                            cfg,
+                            rho_tonne_per_mm3,
+                            k_req,
+                            w,
+                            ctx,
+                        ) {
+                            Ok(a) => Ok(a),
+                            Err((
+                                FemStatus::MeshingFailed | FemStatus::InvalidEmptyMesh,
+                                e2,
+                                mut w2,
+                            )) => {
+                                w2.push(format!(
+                                    "Integrierter Tet10-Vernetzer fehlgeschlagen ({e2}) — Fallback auf Voxel-Hex8."
+                                ));
+                                assemble_modal_hex8(
+                                    solid,
+                                    mesh,
+                                    mass_props,
+                                    cfg,
+                                    rho_tonne_per_mm3,
+                                    k_req,
+                                    w2,
+                                )
+                            }
+                            Err((status, msg, w2)) => Err((status, msg, w2)),
+                        }
+                    }
+                    Err((status, msg, w)) => Err((status, msg, w)),
+                }
+            } else {
+                warnings.push(
+                    "Hinweis: Externes Gmsh nicht installiert — Modalanalyse nutzt integrierten konformen Tet10-Vernetzer."
+                        .into(),
+                );
+                match assemble_modal_tet10_native(
+                    solid,
+                    mesh,
+                    mass_props,
+                    cfg,
+                    rho_tonne_per_mm3,
+                    k_req,
+                    warnings,
+                    ctx,
+                ) {
+                    Ok(a) => Ok(a),
+                    Err((FemStatus::MeshingFailed | FemStatus::InvalidEmptyMesh, e, mut w)) => {
+                        w.push(format!(
+                            "Integrierter Tet10-Vernetzer fehlgeschlagen ({e}) — Fallback auf Voxel-Hex8."
                         ));
                         assemble_modal_hex8(
                             solid,
@@ -20569,19 +21225,6 @@ fn run_modal_analysis_internal_bound(
                     }
                     Err((status, msg, w)) => Err((status, msg, w)),
                 }
-            } else {
-                warnings.push(
-                    "Hinweis: Gmsh nicht installiert — Modalanalyse nutzt Voxel-Hex8.".into(),
-                );
-                assemble_modal_hex8(
-                    solid,
-                    mesh,
-                    mass_props,
-                    cfg,
-                    rho_tonne_per_mm3,
-                    k_req,
-                    warnings,
-                )
             }
         }
         FemMesherKind::VoxelHex8 => assemble_modal_hex8(
@@ -20609,7 +21252,14 @@ fn run_modal_analysis_internal_bound(
 
     let num_nodes = asm.node_coords.len();
     let ndof = num_nodes * 3;
-    let est_modal_bytes = estimate_actual_fem_solver_bytes(ndof, asm.num_elements, 8);
+    let nodes_per_elem = if asm.mesher_used.contains("Tet10") {
+        10
+    } else if asm.mesher_used.contains("Tet4") {
+        4
+    } else {
+        8
+    };
+    let est_modal_bytes = estimate_actual_fem_solver_bytes(ndof, asm.num_elements, nodes_per_elem);
     if let Err(err) = ctx.check_mesh_budget(ndof, est_modal_bytes) {
         return fail_modal(
             FemStatus::ResourceBudgetExceeded,
@@ -23535,7 +24185,21 @@ mod tests {
         let res = run_fem_analysis(&solid, &mesh, &mp, &cfg);
         assert_eq!(res.status, FemStatus::Valid, "errors: {:?}", res.errors);
         assert!(res.converged);
-        assert!(res.mesher_used.contains("Conformal Tet4"));
+        assert!(
+            res.mesher_used.contains("Conformal Tet10"),
+            "AutoConformalTet4 must run verified quadratic Conformal Tet10, got: {}",
+            res.mesher_used
+        );
+        let cert = res
+            .integrity
+            .as_ref()
+            .and_then(|i| i.tet10_jacobian_cert.as_ref())
+            .expect("AutoConformalTet4 must carry whole-element Tet10 Jacobian certificate");
+        assert!(
+            cert.all_certified_positive(),
+            "AutoConformalTet4 Tet10 Jacobian certificate must be all positive: {cert:?}"
+        );
+        assert_eq!(cert.certified_inverted_elements, 0);
         assert!(res.num_elements > 100);
         assert!(res.max_von_mises_mpa > 0.5 && res.min_safety_factor > 1.0);
     }
@@ -24602,6 +25266,82 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("Fallback auf Voxel-Hex8")),
             "AutoConformalTet4 must NOT fall back to Voxel-Hex8 on BC errors, warnings={:?}",
+            res.warnings
+        );
+    }
+
+    #[test]
+    fn auto_conformal_tet10_consistency_and_static_bc_guard() {
+        assert_eq!(
+            FemMesherKind::AutoConformalTet4.label(),
+            "Auto (Konformes Tet10: Gmsh / Integriert)"
+        );
+        assert_eq!(
+            estimate_fem_dofs_and_memory_bytes(
+                8,
+                FemMesherKind::AutoConformalTet4,
+                [0.0, 0.0, 0.0],
+                [100.0, 40.0, 40.0]
+            ),
+            estimate_fem_dofs_and_memory_bytes(
+                8,
+                FemMesherKind::ConformalTet10Gmsh,
+                [0.0, 0.0, 0.0],
+                [100.0, 40.0, 40.0]
+            )
+        );
+        let synth_steps: Vec<AdaptiveConvergenceStep> = [4.0_f64, 2.0, 1.0]
+            .iter()
+            .enumerate()
+            .map(|(idx, &h)| AdaptiveConvergenceStep {
+                grid_resolution: 4 + idx * 4,
+                num_elements: 100 * (1usize << (idx * 3)),
+                num_dofs: 600 * (1usize << (idx * 3)),
+                characteristic_h_mm: Some(h),
+                max_displacement_mm: 1.0 - 0.01 * h * h,
+                strain_energy_mj: 50.0 - 0.5 * h * h,
+                max_von_mises_mpa: 100.0,
+                probe_von_mises_mpa: Vec::new(),
+                disp_delta_pct: None,
+                energy_delta_pct: None,
+                stress_delta_pct: None,
+                equilibrium_error_rel: 1e-10,
+                elapsed_ms: 10.0,
+            })
+            .collect();
+        let gci_auto = compute_richardson_gci(&synth_steps, FemMesherKind::AutoConformalTet4)
+            .expect("AutoConformalTet4 Richardson GCI");
+        let gci_tet10 = compute_richardson_gci(&synth_steps, FemMesherKind::ConformalTet10Gmsh)
+            .expect("ConformalTet10Gmsh Richardson GCI");
+        assert!((gci_auto.observed_order_disp - 2.0).abs() < 1e-3);
+        assert!((gci_auto.gci_disp_fine_pct - gci_tet10.gci_disp_fine_pct).abs() < 1e-9);
+
+        let bar = BrepSolid::make_box([60.0, 20.0, 20.0], [0.0, 0.0, 0.0]).expect("box solid");
+        let mesh = bar.tessellate(0.5, 0.3);
+        let mp = bar.mass_properties();
+        let bad_bc_cfg = FemConfig {
+            grid_resolution: 6,
+            fixed_side: BoundarySide::LeftX,
+            load_side: BoundarySide::RightX,
+            fixed_face_ids: vec![999_999],
+            force_n: [0.0, -500.0, 0.0],
+            material: MaterialKind::AlloySteel42CrMo4,
+            mesher: FemMesherKind::AutoConformalTet4,
+            ..FemConfig::default()
+        };
+        let res = run_fem_analysis(&bar, &mesh, &mp, &bad_bc_cfg);
+        assert_eq!(
+            res.status,
+            FemStatus::InvalidNoFixedNodes,
+            "AutoConformalTet4 static FEM must NOT swallow BC errors, got {:?}, warnings={:?}",
+            res.status,
+            res.warnings
+        );
+        assert!(
+            !res.warnings.iter().any(|w| {
+                w.contains("automatischer Wechsel") || w.contains("Fallback auf Voxel-Hex8")
+            }),
+            "AutoConformalTet4 static FEM must NOT fall back on BC errors: {:?}",
             res.warnings
         );
     }

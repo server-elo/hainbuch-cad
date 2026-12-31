@@ -250,6 +250,8 @@ pub struct PendingFeatureCmd {
     pub cmd_type: PendingFeatureType,
     pub name: String,
     pub kind: FeatureKind,
+    /// Optional authoritative ISO/DIN thread attached when creating a `CircularHolePattern`.
+    pub pending_pattern_thread: Option<hainbuch_core::document::PatternThreadSpec>,
     /// Optional feature-tree index when editing an existing feature (hashed into [`PreviewRequestIdentity`]).
     pub edit_index: Option<usize>,
     pub preview_enabled: bool,
@@ -1068,6 +1070,7 @@ impl PendingFeatureCmd {
             cmd_type,
             name,
             kind,
+            pending_pattern_thread: None,
             edit_index: None,
             preview_enabled: true,
             preview_dirty: true,
@@ -1142,6 +1145,7 @@ impl PendingFeatureCmd {
                 }),
                 visible: true,
             },
+            pending_pattern_thread: None,
             edit_index: None,
             preview_enabled: true,
             preview_dirty: true,
@@ -1269,6 +1273,7 @@ impl PendingFeatureCmd {
                 target_diameter_mm: Some(hole.diameter_mm),
                 target_depth_mm,
             },
+            pending_pattern_thread: None,
             edit_index: None,
             preview_enabled: true,
             preview_dirty: true,
@@ -3059,6 +3064,19 @@ impl PendingFeatureCmd {
         } else {
             scratch.push_feature(self.name.clone(), self.kind.clone())
         };
+        if let Some(ref pspec) = self.pending_pattern_thread {
+            if matches!(
+                scratch.feature(fid).map(|f| &f.kind),
+                Some(FeatureKind::CircularHolePattern { .. })
+            ) {
+                let _ = scratch.set_circular_hole_pattern_thread(
+                    fid,
+                    &pspec.designation,
+                    pspec.modeled_3d,
+                    pspec.left_hand,
+                );
+            }
+        }
         let out = scratch.rebuild_incremental(&mut self.rebuild_cache, 0.28);
         self.preview_heal_report = out.last_heal_report;
         self.preview_surface_continuity = out.surface_continuity_reports.get(&fid).cloned();
@@ -3909,6 +3927,19 @@ impl PendingFeatureCmd {
             FeatureKind::PipeRouting { spec } => candidate.add_pipe_routing(self.name, spec),
             other => candidate.push_feature(self.name, other),
         };
+        if let Some(ref pspec) = self.pending_pattern_thread {
+            if matches!(
+                candidate.feature(fid).map(|f| &f.kind),
+                Some(FeatureKind::CircularHolePattern { .. })
+            ) {
+                candidate.set_circular_hole_pattern_thread(
+                    fid,
+                    &pspec.designation,
+                    pspec.modeled_3d,
+                    pspec.left_hand,
+                )?;
+            }
+        }
         // Align committed insertion position with sync & async preview when rollback bar is active:
         // unconditionally advance `rollback_count = Some(insert_idx + 1)` whenever rolled back
         // (including `rb == prev_len` end-of-tree and `rb == 0` on empty docs) so the newly

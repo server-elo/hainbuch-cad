@@ -1202,7 +1202,7 @@ mod tests {
             prod.contains("pub use hainbuch_core::version::"),
             "startup.rs must re-export directly from hainbuch_core::version"
         );
-        for forbidden in ["\"19C3\"", "\"19C6\"", "\"19C7\"", "\"v19.25."] {
+        for forbidden in ["\"19C3\"", "\"19C6\"", "\"19C7\"", "\"19C8\"", "\"v19.25."] {
             assert!(
                 !prod.contains(forbidden),
                 "startup.rs non-test code must contain ZERO hardcoded {forbidden} literals"
@@ -1219,7 +1219,7 @@ mod tests {
                 } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
                     let content = std::fs::read_to_string(&path).expect("read rs file");
                     let prod_part = content.split("#[cfg(test)]").next().unwrap_or(&content);
-                    for forbidden in ["\"19C3\"", "\"19C6\"", "\"19C7\"", "\"v19.25."] {
+                    for forbidden in ["\"19C3\"", "\"19C6\"", "\"19C7\"", "\"19C8\"", "\"v19.25."] {
                         assert!(
                             !prod_part.contains(forbidden),
                             "Non-test code in {} must NOT hardcode {forbidden}",

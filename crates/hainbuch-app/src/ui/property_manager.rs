@@ -15,12 +15,13 @@ use crate::ui::icons::{draw_icon_button, draw_icon_chip, draw_inline_icon, CadIc
 use crate::ui::theme::active_theme_tokens;
 use crate::viewport::{SectionAxis, SectionViewManager, SelectionEngine};
 use egui::{Frame, Margin, RichText, Stroke};
+use hainbuch_core::document::PatternThreadSpec;
 use hainbuch_core::sheet_metal::{
     compute_flat_pattern, BendDirection, EdgeFlangeSpec, FlangeEdge, SheetHoleSpec,
 };
 use hainbuch_core::threads::{
-    cylinder_face_axial_interval, match_external_nominal_diameter, match_internal_core_diameter,
-    DIN82_PITCHES_MM, ISO_THREAD_SPECS,
+    cylinder_face_axial_interval, lookup_thread_spec, match_external_nominal_diameter,
+    match_internal_core_diameter, DIN82_PITCHES_MM, ISO_THREAD_SPECS,
 };
 use hainbuch_core::{
     BasePlane, BooleanOp, BoundaryPatchMode, EdgeSignature, FaceSignature, FeatureId, FeatureKind,
@@ -459,6 +460,7 @@ pub fn draw_property_manager_contents(
                             preview_error_snapshot.as_deref(),
                             Some(&mut cmd.show_surface_zebra_diagnostic),
                             hole_remaining_wall,
+                            Some(&mut cmd.pending_pattern_thread),
                         ) {
                             if let (
                                 Some((old_plane, old_x, old_y)),
@@ -1218,6 +1220,8 @@ pub fn draw_property_manager_contents(
                 ui.push_id(("existing_feat_edit", fid), |ui| {
                     let mut refs_changed = false;
                     let solid_ref = ctrl.solid.as_ref();
+                    let prev_pattern_thread = ctrl.doc.circular_hole_pattern_thread(fid).cloned();
+                    let mut edited_pattern_thread = prev_pattern_thread.clone();
                     if let Some(node) = ctrl.doc.feature_mut(fid) {
                         ui.horizontal(|ui| {
                             ui.label("Name:");
@@ -1251,6 +1255,7 @@ pub fn draw_property_manager_contents(
                             None,
                             None,
                             None,
+                            Some(&mut edited_pattern_thread),
                         ) {
                             mutated = true;
                             if node.kind.explicit_topo_ref_ids() != prev_refs {
@@ -1271,6 +1276,27 @@ pub fn draw_property_manager_contents(
                             .clicked()
                             {
                                 action = PropertyAction::ExportSheetMetalDxf(fid);
+                            }
+                        }
+                    }
+                    if edited_pattern_thread != prev_pattern_thread {
+                        match &edited_pattern_thread {
+                            Some(spec) => {
+                                if let Err(err) = ctrl.doc.set_circular_hole_pattern_thread(
+                                    fid,
+                                    &spec.designation,
+                                    spec.modeled_3d,
+                                    spec.left_hand,
+                                ) {
+                                    action = PropertyAction::Toast(err);
+                                } else {
+                                    mutated = true;
+                                }
+                            }
+                            None => {
+                                if ctrl.doc.clear_circular_hole_pattern_thread(fid) {
+                                    mutated = true;
+                                }
                             }
                         }
                     }
@@ -1542,6 +1568,7 @@ fn draw_feature_kind_editor(
     preview_error: Option<&str>,
     show_surface_zebra_diagnostic: Option<&mut bool>,
     recognized_hole_remaining_wall_mm: Option<f64>,
+    pattern_thread_edit: Option<&mut Option<PatternThreadSpec>>,
 ) -> bool {
     let mut changed = false;
     let tk = active_theme_tokens();
@@ -2047,6 +2074,79 @@ fn draw_feature_kind_editor(
                     ui.label(t("Tiefe:", "Depth:"));
                     changed |= drag_length_mm(ui, depth_mm, 0.5, 1.0..=500.0).changed();
                 });
+            }
+            if let Some(thread_opt) = pattern_thread_edit {
+                const BOLT_CIRCLE_THREAD_PRESETS: [&str; 9] = [
+                    "M4", "M5", "M6", "M8", "M10", "M12", "M12x1.5", "M16", "M20",
+                ];
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(t("Echtes Gewinde (DIN/ISO):", "Real Thread (DIN/ISO):"));
+                    let current_lbl = thread_opt
+                        .as_ref()
+                        .map(|s| s.designation.as_str())
+                        .unwrap_or("Kein (glatte Bohrung)");
+                    egui::ComboBox::from_id_salt(("chp_real_thread_cb", current_fid))
+                        .selected_text(current_lbl)
+                        .show_ui(ui, |ui| {
+                            let is_none = thread_opt.is_none();
+                            if ui
+                                .selectable_label(is_none, "Kein (glatte Bohrung)")
+                                .clicked()
+                                && !is_none
+                            {
+                                *thread_opt = None;
+                                changed = true;
+                            }
+                            if let Some(existing) = thread_opt
+                                .as_ref()
+                                .map(|s| s.designation.clone())
+                                .filter(|d| !BOLT_CIRCLE_THREAD_PRESETS.iter().any(|p| p == d))
+                            {
+                                let _ = ui.selectable_label(true, &existing);
+                            }
+                            for preset in BOLT_CIRCLE_THREAD_PRESETS {
+                                let is_sel =
+                                    thread_opt.as_ref().is_some_and(|s| s.designation == preset);
+                                if ui.selectable_label(is_sel, preset).clicked() && !is_sel {
+                                    let (prev_modeled, prev_lh) = thread_opt
+                                        .as_ref()
+                                        .map(|s| (s.modeled_3d, s.left_hand))
+                                        .unwrap_or((false, false));
+                                    if let Some(iso_spec) = lookup_thread_spec(preset) {
+                                        *hole_dia_mm = iso_spec.core_drill_mm;
+                                        *thread_opt = Some(PatternThreadSpec {
+                                            designation: iso_spec.designation.to_string(),
+                                            modeled_3d: prev_modeled,
+                                            left_hand: prev_lh,
+                                        });
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        });
+                });
+                if let Some(spec) = thread_opt.as_mut() {
+                    if let Some(iso_spec) = lookup_thread_spec(&spec.designation) {
+                        ui.label(
+                            RichText::new(format!(
+                                "DIN/ISO {}: Kernloch Ø{:.2} mm | Steigung {:.2} mm",
+                                iso_spec.designation, iso_spec.core_drill_mm, iso_spec.pitch_mm
+                            ))
+                            .small()
+                            .color(tk.accent_info),
+                        );
+                    }
+                    changed |= ui
+                        .checkbox(
+                            &mut spec.modeled_3d,
+                            t("3D-Helix modellieren", "Model 3D Helix"),
+                        )
+                        .on_hover_text(
+                            "Schneidet echte 3D-ISO-68-1-Gewindegaenge (sonst autoritatives kosmetisches DIN-ISO-6410-1-Gewinde)",
+                        )
+                        .changed();
+                }
             }
         }
         FeatureKind::Fillet {

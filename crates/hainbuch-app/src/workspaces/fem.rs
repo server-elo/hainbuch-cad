@@ -1,4 +1,4 @@
-//! Structural 3D FEM Simulation Workspace (Conformal Tet4 Gmsh / Voxel Hex8 + Mesh Convergence)
+//! Structural 3D FEM Simulation Workspace (Built-In Native Tet10 / Conformal Tet10-Tet4 Gmsh / Voxel Hex8 + Mesh Convergence)
 //! with 3D Viewport Face-Selection Binding for Fixed & Load Boundary Conditions.
 
 use crate::ui::i18n::{active_unit_system, t};
@@ -1132,8 +1132,45 @@ pub fn ui_fem(
         ui.ctx().request_repaint_after(Duration::from_millis(50));
     }
     let gmsh_status = state.gmsh_probe_report.as_ref().map(|r| r.status.clone());
+    let uses_builtin_tet10 = matches!(
+        state.fem_cfg.mesher,
+        FemMesherKind::AutoConformalTet4 | FemMesherKind::NativeConformalTet10
+    );
+    let requires_external_gmsh = matches!(
+        state.fem_cfg.mesher,
+        FemMesherKind::ConformalTet10Gmsh | FemMesherKind::ConformalTet4Gmsh
+    );
 
-    // Honest 4-tier Gmsh solver probe banner (non-blocking, NEVER green for LocatedNotRunnable!)
+    if uses_builtin_tet10 {
+        Frame::NONE
+            .fill(Color32::from_rgb(235, 249, 240))
+            .stroke(Stroke::new(1.2_f32, CAD_GREEN))
+            .corner_radius(CornerRadius::same(5))
+            .inner_margin(Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                ui.colored_label(
+                    CAD_GREEN,
+                    RichText::new(
+                        "Integrierter Tet10-Vernetzer: Bereit (kein Zusatzprogramm noetig)",
+                    )
+                    .strong()
+                    .small(),
+                );
+                let builtin_detail = match state.fem_cfg.mesher {
+                    FemMesherKind::NativeConformalTet10 => {
+                        "Konformes quadratisches Tet10 laeuft direkt eingebaut (Bernstein-Jacobi-zertifiziert, 0 externe Abhaengigkeiten)."
+                    }
+                    _ => {
+                        "Auto-Modus nutzt externes Gmsh falls verfuegbar und sonst automatisch den eingebauten konformen Tet10-Vernetzer."
+                    }
+                };
+                ui.label(RichText::new(builtin_detail).small().color(CAD_NAVY));
+            });
+        ui.add_space(4.0);
+    }
+
+    // Honest 4-tier external Gmsh solver probe banner (optional info for Auto/Built-In;
+    // strict RED only when external Gmsh is explicitly required or a broken binary is LocatedNotRunnable!)
     let (g_bg, g_stroke, g_col, g_txt, g_detail) = if gmsh_verifying_minimal {
         (
             Color32::from_rgb(236, 243, 254),
@@ -1151,11 +1188,27 @@ pub fn ui_fem(
                 "Gmsh: Solver-Pruefung laeuft im Hintergrund...".to_string(),
                 None,
             ),
+            Some(SolverProbeStatus::NotFound) if requires_external_gmsh => (
+                Color32::from_rgb(254, 240, 240),
+                HAINBUCH_RED,
+                HAINBUCH_RED,
+                "Gmsh nicht gefunden — fuer den explizit gewaehlten Gmsh-Vernetzer erforderlich"
+                    .to_string(),
+                Some(
+                    "Abhilfe: Auf 'Auto' oder 'Integriert: Konformes Tet10 (ohne Zusatzprogramm)' wechseln oder Gmsh 4.15.2 bereitstellen."
+                        .to_string(),
+                ),
+            ),
             Some(SolverProbeStatus::NotFound) => (
                 Color32::from_rgb(245, 247, 250),
                 SW_BORDER,
                 CAD_MUTED,
-                "Gmsh: Nicht gefunden (Voxel-Hex8-Fallback aktiv)".to_string(),
+                if uses_builtin_tet10 {
+                    "Optionales externes Gmsh: Nicht installiert (integrierter Tet10-Vernetzer aktiv)"
+                        .to_string()
+                } else {
+                    "Optionales externes Gmsh: Nicht installiert (Voxel Hex8 aktiv)".to_string()
+                },
                 None,
             ),
             Some(SolverProbeStatus::LocatedNotRunnable { path, reason }) => (
@@ -1230,7 +1283,13 @@ pub fn ui_fem(
                         let prov_col = if res_rep.is_known_problematic_debian_4_13_1() {
                             CAD_AMBER
                         } else if !res_rep.is_runnable() {
-                            HAINBUCH_RED
+                            if matches!(gmsh_status, Some(SolverProbeStatus::NotFound))
+                                && !requires_external_gmsh
+                            {
+                                CAD_MUTED
+                            } else {
+                                HAINBUCH_RED
+                            }
                         } else {
                             CAD_MUTED
                         };
@@ -1385,21 +1444,24 @@ pub fn ui_fem(
         ui.label("Vernetzer:");
         egui::ComboBox::from_id_salt("fem_mesher_cb_v3")
             .selected_text(match state.fem_cfg.mesher {
-                FemMesherKind::AutoConformalTet4 => "Auto: Tet4 (Gmsh) -> Hex8",
-                FemMesherKind::ConformalTet4Gmsh => "Conformal Tet4 (Gmsh)",
+                FemMesherKind::AutoConformalTet4 => "Auto: Konformes Tet10 (Gmsh / Integriert)",
+                FemMesherKind::NativeConformalTet10 => {
+                    "Integriert: Konformes Tet10 (ohne Zusatzprogramm)"
+                }
                 FemMesherKind::ConformalTet10Gmsh => "Konformes Tet10 (Quadratisch via Gmsh)",
-                FemMesherKind::VoxelHex8 => "Voxel Hex8 (Naeherung)",
+                FemMesherKind::ConformalTet4Gmsh => "Konformes Tet4 (via Gmsh)",
+                FemMesherKind::VoxelHex8 => "Voxel Hex8 (Schnell-Naeherung)",
             })
             .show_ui(ui, |ui| {
                 ui.selectable_value(
                     &mut state.fem_cfg.mesher,
                     FemMesherKind::AutoConformalTet4,
-                    "Auto: Tet4 (Gmsh) -> Hex8",
+                    "Auto: Konformes Tet10 (Gmsh / Integriert)",
                 );
                 ui.selectable_value(
                     &mut state.fem_cfg.mesher,
-                    FemMesherKind::ConformalTet4Gmsh,
-                    "Conformal Tet4 (Gmsh)",
+                    FemMesherKind::NativeConformalTet10,
+                    "Integriert: Konformes Tet10 (ohne Zusatzprogramm)",
                 );
                 ui.selectable_value(
                     &mut state.fem_cfg.mesher,
@@ -1408,8 +1470,13 @@ pub fn ui_fem(
                 );
                 ui.selectable_value(
                     &mut state.fem_cfg.mesher,
+                    FemMesherKind::ConformalTet4Gmsh,
+                    "Konformes Tet4 (via Gmsh)",
+                );
+                ui.selectable_value(
+                    &mut state.fem_cfg.mesher,
                     FemMesherKind::VoxelHex8,
-                    "Voxel Hex8 (Naeherung)",
+                    "Voxel Hex8 (Schnell-Naeherung)",
                 );
             });
         ui.separator();
@@ -1955,7 +2022,7 @@ pub fn ui_fem(
                         }
                         ui.label(
                             RichText::new(
-                                "Abhilfe: Offizielles Gmsh 4.15.2 buendeln oder ueber GMSH_BIN / PATH bereitstellen (Bernstein-Tet10-Positivitaetspruefung bleibt strikt aktiv).",
+                                "Abhilfe: Auf 'Auto' oder 'Integriert: Konformes Tet10 (ohne Zusatzprogramm)' wechseln oder offizielles Gmsh 4.15.2 ueber GMSH_BIN / PATH bereitstellen (Bernstein-Tet10-Positivitaetspruefung bleibt strikt aktiv).",
                             )
                             .small()
                             .color(CAD_NAVY),
@@ -2027,12 +2094,35 @@ pub fn ui_fem(
                     "FEM_PHYSICAL_VALIDITY_FAILED / NUMERICAL_FAILURE",
                 ),
             };
+            let human_verdict_tag = if !material_verified {
+                "NICHT VERIFIZIERT"
+            } else {
+                match r.overall_verdict {
+                    OverallEngineeringVerdict::Pass if is_current && r.safety_release_allowed => {
+                        "GEHT (PASS)"
+                    }
+                    OverallEngineeringVerdict::Fail | OverallEngineeringVerdict::ReleaseBlocked => {
+                        "GEHT NICHT (FAIL)"
+                    }
+                    _ => "NICHT VERIFIZIERT",
+                }
+            };
+            let human_verdict_header = format!(
+                "{human_verdict_tag} — Max. Von-Mises: {} | Sicherheit: {:.2}x | Vernetzer: {}",
+                unit.format_stress_mpa(r.max_von_mises_mpa),
+                r.min_safety_factor,
+                sanitize_ui_text(&r.mesher_used),
+            );
             Frame::NONE
                 .fill(ov_bg)
                 .stroke(Stroke::new(1.3_f32, ov_col))
                 .corner_radius(CornerRadius::same(5))
                 .inner_margin(Margin::symmetric(10, 6))
                 .show(ui, |ui| {
+                    ui.colored_label(
+                        ov_col,
+                        RichText::new(human_verdict_header).strong().size(14.0),
+                    );
                     ui.colored_label(ov_col, RichText::new(ov_lbl).strong());
                     ui.colored_label(
                         if r.numerical_solve_converged {
@@ -2948,5 +3038,306 @@ mod tests {
                 assert_eq!(act, FemAction::None);
             });
         });
+    }
+
+    #[test]
+    fn c19c8_desktop_fem_builtin_tet10_ready_and_solves_without_gmsh() {
+        use hainbuch_core::fem::{
+            capture_fem_model_binding_from_parts, run_fem_analysis_for_document_without_gmsh,
+        };
+        use hainbuch_core::job::JobContext;
+        use hainbuch_core::{BasePlane, FeatureKind, PlaneRef};
+        use hainbuch_sketch::Sketch2D;
+
+        fn collect_texts_and_colors(out: &egui::FullOutput) -> Vec<(String, Color32)> {
+            fn walk(shape: &egui::Shape, acc: &mut Vec<(String, Color32)>) {
+                match shape {
+                    egui::Shape::Text(ts) => {
+                        let col = ts
+                            .galley
+                            .job
+                            .sections
+                            .first()
+                            .map(|s| s.format.color)
+                            .unwrap_or(ts.fallback_color);
+                        acc.push((ts.galley.text().to_string(), col));
+                    }
+                    egui::Shape::Vec(list) => {
+                        for s in list {
+                            walk(s, acc);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut acc = Vec::new();
+            for clipped in &out.shapes {
+                walk(&clipped.shape, &mut acc);
+            }
+            acc
+        }
+
+        // Build real 200x20x20 mm 42CrMo4 cantilever beam (fast, analytical, watertight B-Rep)
+        let mut doc = PartDocument::empty("C19C8_DesktopFemBeam");
+        doc.material = MaterialKind::AlloySteel42CrMo4;
+        let mut sk = Sketch2D::new();
+        sk.add_rectangle(100.0, 0.0, 200.0, 20.0, false);
+        let sk_id = doc.push_feature(
+            "BeamSketch",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "BeamExtrude",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let out_part = doc.rebuild(0.25);
+        let solid = out_part.solid.as_ref().expect("beam solid");
+        let binding = capture_fem_model_binding_from_parts(
+            &doc,
+            out_part.geometry_stale,
+            &out_part.blocked_feature_ids,
+            solid,
+            &out_part.mesh,
+            &out_part.mass_props,
+            &out_part.tnp_registry,
+        )
+        .expect("fem model binding");
+
+        let mut state = FemWorkspaceState::default();
+        // Force deterministic NotFound without touching process-global PATH/GMSH_BIN!
+        state.set_test_gmsh_probe_override(Some((
+            PathBuf::from("/nonexistent/hainbuch_c19c8_gmsh_absent"),
+            Duration::from_secs(1),
+        )));
+        let rep = state
+            .wait_gmsh_probe_settled(Duration::from_secs(5))
+            .expect("settled probe report");
+        assert!(
+            matches!(rep.status, SolverProbeStatus::NotFound),
+            "Expected SolverProbeStatus::NotFound, got {:?}",
+            rep.status
+        );
+
+        let sel = SelectionEngine::default();
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(1280.0, 1200.0),
+            )),
+            ..Default::default()
+        };
+        let mut toast = String::new();
+
+        // 1. Both AutoConformalTet4 & NativeConformalTet10 show calm GREEN built-in readiness
+        //    WITHOUT any scary red "Gmsh nicht gefunden" blocker!
+        for mesher in [
+            FemMesherKind::AutoConformalTet4,
+            FemMesherKind::NativeConformalTet10,
+        ] {
+            state.fem_cfg.mesher = mesher;
+            let frame_out = ctx.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = ui_fem(
+                        &mut state,
+                        ui,
+                        &doc,
+                        true,
+                        out_part.mass_grams,
+                        &out_part.mesh,
+                        1,
+                        &out_part.tnp_registry,
+                        Some(&binding),
+                        None,
+                        None,
+                        None,
+                        &sel,
+                        false,
+                        None,
+                        0.0,
+                        &mut toast,
+                    );
+                });
+            });
+            let items = collect_texts_and_colors(&frame_out);
+            assert!(
+                items.iter().any(|(t, c)| {
+                    t.contains("Integrierter Tet10-Vernetzer: Bereit (kein Zusatzprogramm noetig)")
+                        && *c == CAD_GREEN
+                }),
+                "{mesher:?} must show calm GREEN built-in Tet10 readiness badge without Gmsh: {items:?}"
+            );
+            assert!(
+                !items
+                    .iter()
+                    .any(|(t, c)| t.contains("Gmsh nicht gefunden") && *c == HAINBUCH_RED),
+                "{mesher:?} must NEVER display a scary red 'Gmsh nicht gefunden' blocker: {items:?}"
+            );
+        }
+
+        // 2. Explicit Gmsh mode WITHOUT Gmsh keeps strict RED diagnostic!
+        state.fem_cfg.mesher = FemMesherKind::ConformalTet10Gmsh;
+        let frame_gmsh_req = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = ui_fem(
+                    &mut state,
+                    ui,
+                    &doc,
+                    true,
+                    out_part.mass_grams,
+                    &out_part.mesh,
+                    1,
+                    &out_part.tnp_registry,
+                    Some(&binding),
+                    None,
+                    None,
+                    None,
+                    &sel,
+                    false,
+                    None,
+                    0.0,
+                    &mut toast,
+                );
+            });
+        });
+        let gmsh_req_items = collect_texts_and_colors(&frame_gmsh_req);
+        assert!(
+            gmsh_req_items
+                .iter()
+                .any(|(t, c)| t.contains("Gmsh nicht gefunden") && *c == HAINBUCH_RED),
+            "Explicit ConformalTet10Gmsh without Gmsh must show RED diagnostic: {gmsh_req_items:?}"
+        );
+
+        // 3. Solve real part WITHOUT Gmsh via NativeConformalTet10 -> FemStatus::Valid + GEHT (PASS)!
+        let cfg = FemConfig {
+            grid_resolution: 6,
+            fixed_side: BoundarySide::LeftX,
+            load_side: BoundarySide::RightX,
+            force_n: [0.0, -500.0, 0.0],
+            material: doc.material,
+            mesher: FemMesherKind::NativeConformalTet10,
+            ..FemConfig::default()
+        };
+        state.fem_cfg = cfg.clone();
+        let res =
+            run_fem_analysis_for_document_without_gmsh(&doc, &out_part, &cfg, &JobContext::new())
+                .expect("native tet10 solve without gmsh");
+        assert_eq!(res.status, FemStatus::Valid, "errors: {:?}", res.errors);
+        assert!(res.mesher_used.contains("Tet10"));
+        assert_eq!(res.overall_verdict, OverallEngineeringVerdict::Pass);
+        assert!(res.safety_release_allowed);
+
+        let identity = FemWorkspaceIdentity::compute(
+            &doc,
+            &binding,
+            &cfg,
+            &out_part.mesh,
+            &out_part.tnp_registry,
+        )
+        .expect("identity");
+        state.apply_verified_result(res, identity, cfg);
+        let frame_pass = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = ui_fem(
+                    &mut state,
+                    ui,
+                    &doc,
+                    true,
+                    out_part.mass_grams,
+                    &out_part.mesh,
+                    1,
+                    &out_part.tnp_registry,
+                    Some(&binding),
+                    None,
+                    None,
+                    None,
+                    &sel,
+                    false,
+                    None,
+                    0.0,
+                    &mut toast,
+                );
+            });
+        });
+        let pass_items = collect_texts_and_colors(&frame_pass);
+        assert!(
+            pass_items.iter().any(|(t, c)| {
+                t.contains("GEHT (PASS)")
+                    && t.contains("Max. Von-Mises:")
+                    && t.contains("Sicherheit:")
+                    && t.contains("Tet10")
+                    && *c == CAD_GREEN
+            }),
+            "PASS result banner must show unmistakable GREEN 'GEHT (PASS)' with stress/SF/mesher: {pass_items:?}"
+        );
+
+        // 4. Negative physics check: overloaded force -> GEHT NICHT (FAIL) in RED!
+        let cfg_fail = FemConfig {
+            grid_resolution: 6,
+            fixed_side: BoundarySide::LeftX,
+            load_side: BoundarySide::RightX,
+            force_n: [0.0, -50_000.0, 0.0],
+            material: doc.material,
+            mesher: FemMesherKind::NativeConformalTet10,
+            ..FemConfig::default()
+        };
+        state.fem_cfg = cfg_fail.clone();
+        let res_fail = run_fem_analysis_for_document_without_gmsh(
+            &doc,
+            &out_part,
+            &cfg_fail,
+            &JobContext::new(),
+        )
+        .expect("overloaded native tet10 solve");
+        assert_eq!(res_fail.status, FemStatus::Valid);
+        assert_eq!(res_fail.overall_verdict, OverallEngineeringVerdict::Fail);
+        let id_fail = FemWorkspaceIdentity::compute(
+            &doc,
+            &binding,
+            &cfg_fail,
+            &out_part.mesh,
+            &out_part.tnp_registry,
+        )
+        .expect("fail identity");
+        state.apply_verified_result(res_fail, id_fail, cfg_fail);
+        let frame_fail = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = ui_fem(
+                    &mut state,
+                    ui,
+                    &doc,
+                    true,
+                    out_part.mass_grams,
+                    &out_part.mesh,
+                    1,
+                    &out_part.tnp_registry,
+                    Some(&binding),
+                    None,
+                    None,
+                    None,
+                    &sel,
+                    false,
+                    None,
+                    0.0,
+                    &mut toast,
+                );
+            });
+        });
+        let fail_items = collect_texts_and_colors(&frame_fail);
+        assert!(
+            fail_items
+                .iter()
+                .any(|(t, c)| t.contains("GEHT NICHT (FAIL)") && *c == HAINBUCH_RED),
+            "Overloaded FAIL result banner must show unmistakable RED 'GEHT NICHT (FAIL)': {fail_items:?}"
+        );
     }
 }

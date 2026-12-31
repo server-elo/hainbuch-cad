@@ -36,6 +36,7 @@ pub mod live_sync;
 pub mod mesh_fit;
 pub mod metrology;
 pub mod naming;
+pub mod native_tet10;
 pub mod openfoam;
 pub mod optimizer;
 pub mod params;
