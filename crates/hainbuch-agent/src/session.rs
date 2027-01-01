@@ -57,14 +57,16 @@ use hainbuch_core::sheet_metal::{
     SheetMetalPart,
 };
 use hainbuch_core::tolerance_scan::{
-    compute_tolerance_scan_identity_assembly, compute_tolerance_scan_identity_part,
-    defeature_for_simulation, detect_calculix_solver_verified, export_assembly_calculix_inp,
-    export_calculix_inp, infer_scan_params_from_assembly, infer_scan_params_from_part,
-    refresh_calculix_solver_verified, run_assembly_tolerance_scan_with_options,
-    run_calculix_solver, run_tolerance_scan_with_context, validate_calculix_inp,
-    CalculixExportConfig, CalculixExportReport, CalculixProbeTier, DefeatureConfig, ScanLoadCase,
-    ToleranceParameterSpec, ToleranceScanIdentity, ToleranceSpecProvenance,
-    ToleranceTargetBindingReport,
+    default_part_monte_carlo_config, defeature_for_simulation, detect_calculix_solver_verified,
+    export_assembly_calculix_inp, export_calculix_inp, infer_scan_params_from_assembly,
+    infer_scan_params_from_part, refresh_calculix_solver_verified,
+    run_3d_monte_carlo_for_assembly_checked, run_3d_monte_carlo_for_part_checked,
+    run_assembly_tolerance_scan_bound_checked, run_calculix_solver,
+    run_tolerance_scan_with_context_checked, validate_assembly_geometry_for_tolerance_scan,
+    validate_calculix_inp, validate_part_geometry_for_tolerance_scan, CalculixExportConfig,
+    CalculixExportReport, CalculixProbeTier, DefeatureConfig, ScanLoadCase, ToleranceParameterSpec,
+    ToleranceScanIdentity, ToleranceSpecProvenance, ToleranceTargetBindingReport,
+    TOLERANCE_GEOMETRY_INVALID_CODE,
 };
 use hainbuch_core::toolbox::{generate_toolbox_part_document, list_toolbox_catalog, ToolboxSpec};
 use hainbuch_core::verify::{DfmVerdictSummary, OverallEngineeringVerdict, PmiVerificationScope};
@@ -13730,6 +13732,31 @@ impl AgentSession {
             .to_ascii_lowercase();
 
         if mode == "clamping_curve" {
+            let geom_check = if self.active_target_is_assembly {
+                if let Some(ref asm) = self.last_assembly {
+                    validate_assembly_geometry_for_tolerance_scan(
+                        asm,
+                        self.last_assembly_build.as_ref(),
+                    )
+                } else {
+                    validate_part_geometry_for_tolerance_scan(&self.doc, &self.last_build)
+                }
+            } else {
+                validate_part_geometry_for_tolerance_scan(&self.doc, &self.last_build)
+            };
+            if let Err(e) = geom_check {
+                return ToolResult::err(
+                    e.to_string(),
+                    json!({
+                        "mode": "clamping_curve",
+                        "geometry_valid": false,
+                        "passed": false,
+                        "overall_verdict": OverallEngineeringVerdict::Fail,
+                        "verdict_reason": e.to_string(),
+                        "error_code": TOLERANCE_GEOMETRY_INVALID_CODE,
+                    }),
+                );
+            }
             let mut ccfg = hainbuch_core::clamping::infer_clamping_config_from_part(
                 &self.doc,
                 &self.last_build,
@@ -13867,7 +13894,7 @@ impl AgentSession {
             };
         }
         if mode == "monte_carlo_3d" {
-            let mut mc_cfg = hainbuch_core::metrology::MonteCarlo3DConfig::default();
+            let mut mc_cfg = default_part_monte_carlo_config();
             if let Some(src_val) = args.get("sources") {
                 match serde_json::from_value(src_val.clone()) {
                     Ok(s) => mc_cfg.sources = s,
@@ -13899,14 +13926,53 @@ impl AgentSession {
             if let Some(v) = args.get("sample_count").and_then(|v| v.as_u64()) {
                 mc_cfg.sample_count = v as usize;
             }
-            if let Some(v) = args.get("seed").and_then(|v| v.as_u64()) {
+            if let Some(v) = args
+                .get("seed")
+                .or_else(|| args.get("halton_seed"))
+                .and_then(|v| v.as_u64())
+            {
                 mc_cfg.seed = v;
             }
-            let rep = hainbuch_core::metrology::run_3d_tolerance_monte_carlo(&mc_cfg);
+            let mc_res = if self.active_target_is_assembly {
+                if let Some(ref asm) = self.last_assembly {
+                    run_3d_monte_carlo_for_assembly_checked(
+                        asm,
+                        self.last_assembly_build.as_ref(),
+                        &mc_cfg,
+                    )
+                } else {
+                    run_3d_monte_carlo_for_part_checked(&self.doc, &self.last_build, &mc_cfg)
+                }
+            } else {
+                run_3d_monte_carlo_for_part_checked(&self.doc, &self.last_build, &mc_cfg)
+            };
+            let rep = match mc_res {
+                Ok(r) => r,
+                Err(e) => {
+                    return ToolResult::err(
+                        e.to_string(),
+                        json!({
+                            "mode": "monte_carlo_3d",
+                            "geometry_valid": false,
+                            "passed": false,
+                            "target_runout_met": false,
+                            "overall_verdict": OverallEngineeringVerdict::Fail,
+                            "verdict_reason": e.to_string(),
+                            "error_code": TOLERANCE_GEOMETRY_INVALID_CODE,
+                        }),
+                    );
+                }
+            };
+            let mc_ok = rep.geometry_valid
+                && rep.report.passed
+                && rep.target_runout_met
+                && rep.cpk_target_met
+                && rep.overall_verdict != OverallEngineeringVerdict::Fail;
             let mut payload = serde_json::to_value(&rep).unwrap_or_default();
             if let Some(obj) = payload.as_object_mut() {
-                obj.insert("ok".into(), json!(true));
+                obj.insert("ok".into(), json!(mc_ok));
                 obj.insert("mode".into(), json!("monte_carlo_3d"));
+                obj.insert("p99_runout_um".into(), json!(rep.report.p9973_tir_um));
             }
             return ToolResult::ok(payload);
         }
@@ -13988,26 +14054,48 @@ impl AgentSession {
             .map(|(a, _)| a)
             .or(self.last_assembly.as_ref());
 
-        // Determine baseline load case, tolerance specs, assembly name, and target PartDocument
+        // Determine baseline load case, tolerance specs, and target PartDocument
         let loaded_asm_build = loaded_asm_opt
             .as_ref()
             .map(|(asm, _)| asm.solve_and_build(self.deflection.max(0.2)));
-        let (mut load_case, mut specs, assembly_name, source_label, target_part_doc): (
+        let active_asm_build: Option<&AssemblyBuildOutput> = if loaded_asm_opt.is_some() {
+            loaded_asm_build.as_ref()
+        } else {
+            self.last_assembly_build.as_ref()
+        };
+
+        // Fail-closed 3D geometry gate across ALL modes (scan, full, defeature_preview,
+        // export_calculix, run_calculix): empty 0-feature / zero-volume parts or assemblies
+        // MUST NEVER fabricate synthetic clamping force, runout, or PASS reports!
+        let geom_check = if let Some(asm) = active_asm_ref {
+            validate_assembly_geometry_for_tolerance_scan(asm, active_asm_build)
+        } else {
+            validate_part_geometry_for_tolerance_scan(&self.doc, &self.last_build)
+        };
+        if let Err(e) = geom_check {
+            return ToolResult::err(
+                e.to_string(),
+                json!({
+                    "mode": mode,
+                    "geometry_valid": false,
+                    "passed": false,
+                    "target_runout_met": false,
+                    "overall_verdict": OverallEngineeringVerdict::Fail,
+                    "verdict_reason": e.to_string(),
+                    "error_code": TOLERANCE_GEOMETRY_INVALID_CODE,
+                }),
+            );
+        }
+
+        let (mut load_case, mut specs, source_label, target_part_doc): (
             ScanLoadCase,
             Vec<ToleranceParameterSpec>,
-            String,
             String,
             &PartDocument,
         ) = if let Some((ref asm, ref asm_path_label)) = loaded_asm_opt {
             let (lc, sp) = infer_scan_params_from_assembly(asm, loaded_asm_build.as_ref());
             let part_doc = first_embedded_part_in_assembly(asm).unwrap_or(&self.doc);
-            (
-                lc,
-                sp,
-                asm.name.clone(),
-                format!("assembly_file:{asm_path_label}"),
-                part_doc,
-            )
+            (lc, sp, format!("assembly_file:{asm_path_label}"), part_doc)
         } else if let Some(ref asm) = self.last_assembly {
             let (lc, sp) = infer_scan_params_from_assembly(asm, self.last_assembly_build.as_ref());
             let part_doc = if self.last_build.solid.is_some() {
@@ -14015,22 +14103,10 @@ impl AgentSession {
             } else {
                 first_embedded_part_in_assembly(asm).unwrap_or(&self.doc)
             };
-            (
-                lc,
-                sp,
-                asm.name.clone(),
-                "active_assembly".to_string(),
-                part_doc,
-            )
+            (lc, sp, "active_assembly".to_string(), part_doc)
         } else {
             let (lc, sp) = infer_scan_params_from_part(&self.doc);
-            (
-                lc,
-                sp,
-                self.doc.name.clone(),
-                "active_part".to_string(),
-                &self.doc,
-            )
+            (lc, sp, "active_part".to_string(), &self.doc)
         };
 
         // Parse & apply optional load-case overrides
@@ -14188,34 +14264,6 @@ impl AgentSession {
             .or_else(|| args.get("seed"))
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
-        let scan_identity = if let Some((ref asm, _)) = loaded_asm_opt {
-            compute_tolerance_scan_identity_assembly(
-                asm,
-                loaded_asm_build.as_ref(),
-                &load_case,
-                &specs,
-                sample_count,
-                halton_seed,
-            )
-        } else if let Some(ref asm) = self.last_assembly {
-            compute_tolerance_scan_identity_assembly(
-                asm,
-                self.last_assembly_build.as_ref(),
-                &load_case,
-                &specs,
-                sample_count,
-                halton_seed,
-            )
-        } else {
-            compute_tolerance_scan_identity_part(
-                &self.doc,
-                self.last_build.solid.as_ref(),
-                &load_case,
-                &specs,
-                sample_count,
-                halton_seed,
-            )
-        };
         let auto_defeature = args
             .get("auto_defeature")
             .and_then(|v| v.as_bool())
@@ -14570,8 +14618,17 @@ impl AgentSession {
                 ToolResult::ok(payload)
             }
             "scan" => {
-                let scan_report = if active_asm_ref.is_none() {
-                    run_tolerance_scan_with_context(
+                let scan_res = if let Some(asm) = active_asm_ref {
+                    run_assembly_tolerance_scan_bound_checked(
+                        asm,
+                        active_asm_build,
+                        &load_case,
+                        &specs,
+                        sample_count,
+                        halton_seed,
+                    )
+                } else {
+                    run_tolerance_scan_with_context_checked(
                         target_part_doc,
                         &self.last_build,
                         &load_case,
@@ -14579,15 +14636,23 @@ impl AgentSession {
                         sample_count,
                         halton_seed,
                     )
-                } else {
-                    run_assembly_tolerance_scan_with_options(
-                        &assembly_name,
-                        &load_case,
-                        &specs,
-                        sample_count,
-                        halton_seed,
-                        Some(scan_identity),
-                    )
+                };
+                let scan_report = match scan_res {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return ToolResult::err(
+                            e.to_string(),
+                            json!({
+                                "mode": "scan",
+                                "geometry_valid": false,
+                                "passed": false,
+                                "target_runout_met": false,
+                                "overall_verdict": OverallEngineeringVerdict::Fail,
+                                "verdict_reason": e.to_string(),
+                                "error_code": TOLERANCE_GEOMETRY_INVALID_CODE,
+                            }),
+                        );
+                    }
                 };
                 let (calculix_export, validation_errors) =
                     if let Some(ref out_p) = validated_out_path {
@@ -14598,11 +14663,19 @@ impl AgentSession {
                     } else {
                         (None, None)
                     };
+                let scan_ok = scan_report.geometry_valid
+                    && scan_report.passed
+                    && scan_report.target_runout_met
+                    && scan_report.overall_verdict != OverallEngineeringVerdict::Fail;
                 let mut payload = serde_json::to_value(&scan_report).unwrap_or_default();
                 if let Some(obj) = payload.as_object_mut() {
-                    obj.insert("ok".into(), json!(true));
+                    obj.insert("ok".into(), json!(scan_ok));
                     obj.insert("mode".into(), json!("scan"));
                     obj.insert("source".into(), json!(source_label));
+                    obj.insert(
+                        "p99_runout_um".into(),
+                        json!(scan_report.elastic_p99_runout_um),
+                    );
                     obj.insert("multi_body_assembly".into(), json!(use_multi_body));
                     obj.insert("calculix_installed".into(), json!(calculix_installed));
                     obj.insert(
@@ -14638,8 +14711,17 @@ impl AgentSession {
             "full" => {
                 let (_def_doc, defeature_report) =
                     defeature_for_simulation(target_part_doc, &defeature_cfg, true);
-                let scan_report = if active_asm_ref.is_none() {
-                    run_tolerance_scan_with_context(
+                let scan_res = if let Some(asm) = active_asm_ref {
+                    run_assembly_tolerance_scan_bound_checked(
+                        asm,
+                        active_asm_build,
+                        &load_case,
+                        &specs,
+                        sample_count,
+                        halton_seed,
+                    )
+                } else {
+                    run_tolerance_scan_with_context_checked(
                         target_part_doc,
                         &self.last_build,
                         &load_case,
@@ -14647,15 +14729,23 @@ impl AgentSession {
                         sample_count,
                         halton_seed,
                     )
-                } else {
-                    run_assembly_tolerance_scan_with_options(
-                        &assembly_name,
-                        &load_case,
-                        &specs,
-                        sample_count,
-                        halton_seed,
-                        Some(scan_identity),
-                    )
+                };
+                let scan_report = match scan_res {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return ToolResult::err(
+                            e.to_string(),
+                            json!({
+                                "mode": "full",
+                                "geometry_valid": false,
+                                "passed": false,
+                                "target_runout_met": false,
+                                "overall_verdict": OverallEngineeringVerdict::Fail,
+                                "verdict_reason": e.to_string(),
+                                "error_code": TOLERANCE_GEOMETRY_INVALID_CODE,
+                            }),
+                        );
+                    }
                 };
 
                 let _temp_dir: Option<PrivateTempDir>;
@@ -14762,11 +14852,23 @@ impl AgentSession {
                     scan_report.using_exploratory_template_defaults;
                 let pmi_bound_spec_count = scan_report.pmi_bound_spec_count;
                 let exploratory_template_warning = scan_report.exploratory_template_warning.clone();
+                let scan_ok = scan_report.geometry_valid
+                    && scan_report.passed
+                    && scan_report.target_runout_met
+                    && scan_report.overall_verdict != OverallEngineeringVerdict::Fail;
                 ToolResult::ok(json!({
-                    "ok": true,
+                    "ok": scan_ok,
                     "mode": "full",
                     "source": source_label,
                     "part_name": target_part_doc.name,
+                    "geometry_valid": scan_report.geometry_valid,
+                    "target_max_runout_um": scan_report.target_max_runout_um,
+                    "elastic_p99_runout_um": scan_report.elastic_p99_runout_um,
+                    "p99_runout_um": scan_report.elastic_p99_runout_um,
+                    "target_runout_met": scan_report.target_runout_met,
+                    "passed": scan_report.passed,
+                    "overall_verdict": scan_report.overall_verdict,
+                    "verdict_reason": scan_report.verdict_reason,
                     "multi_body_assembly": use_multi_body,
                     "calculix_installed": calculix_installed,
                     "calculix_probe_tier": calculix_probe.tier,
@@ -15289,6 +15391,11 @@ impl AgentSession {
                     obj.insert("mode".into(), json!("run_solver"));
                     obj.insert("part_name".into(), json!(self.doc.name));
                     obj.insert("openfoam_installed".into(), json!(openfoam_installed));
+                    obj.insert("verified_cfd_score".into(), json!(wf.verified_cfd_score()));
+                    obj.insert(
+                        "screening_index_0_100".into(),
+                        json!(wf.screening_index_0_100()),
+                    );
                     obj.insert(
                         "flushing_verdict".into(),
                         serde_json::to_value(wf_flushing).unwrap_or_default(),
@@ -15376,6 +15483,30 @@ impl AgentSession {
                         "tune_parameters",
                         "workholding_multifidelity"
                     ]
+                }),
+            );
+        }
+
+        // Fail-closed 3D geometry gate across ALL optimize actions: empty 0-feature / zero-volume
+        // documents MUST NEVER fabricate workholding finalists, balance results, or PASS!
+        if let Err(geom_err) =
+            validate_part_geometry_for_tolerance_scan(&self.doc, &self.last_build)
+        {
+            return ToolResult::err(
+                format!(
+                    "Part optimization '{action}' rejected: active document '{}' has no valid 3D solid ({geom_err})",
+                    self.doc.name
+                ),
+                json!({
+                    "action": action,
+                    "part_name": self.doc.name,
+                    "geometry_valid": false,
+                    "committed": false,
+                    "applied": false,
+                    "persisted_to_disk": false,
+                    "saved_to": Value::Null,
+                    "overall_verdict": OverallEngineeringVerdict::Fail,
+                    "error_code": TOLERANCE_GEOMETRY_INVALID_CODE,
                 }),
             );
         }
@@ -15762,16 +15893,12 @@ impl AgentSession {
                     .as_ref()
                     .map(|asm| asm.solve_and_build(self.deflection.max(0.2)));
                 let active_asm_for_opt = loaded_asm_opt.is_some() || self.last_assembly.is_some();
-                let (mut load_case, mut specs, asm_name) = if let Some(ref asm) = loaded_asm_opt {
-                    let (lc, sp) = infer_scan_params_from_assembly(asm, loaded_asm_build.as_ref());
-                    (lc, sp, asm.name.clone())
+                let (mut load_case, mut specs) = if let Some(ref asm) = loaded_asm_opt {
+                    infer_scan_params_from_assembly(asm, loaded_asm_build.as_ref())
                 } else if let Some(ref asm) = self.last_assembly {
-                    let (lc, sp) =
-                        infer_scan_params_from_assembly(asm, self.last_assembly_build.as_ref());
-                    (lc, sp, asm.name.clone())
+                    infer_scan_params_from_assembly(asm, self.last_assembly_build.as_ref())
                 } else {
-                    let (lc, sp) = infer_scan_params_from_part(&working);
-                    (lc, sp, working.name.clone())
+                    infer_scan_params_from_part(&working)
                 };
                 if let Some(ct_val) = args.get("custom_tolerances").filter(|v| !v.is_null()) {
                     match serde_json::from_value::<Vec<ToleranceParameterSpec>>(ct_val.clone()) {
@@ -15877,8 +16004,8 @@ impl AgentSession {
                     .and_then(|v| v.as_u64())
                     .unwrap_or(128)
                     .clamp(16, 100_000) as usize;
-                let scan_report = if !active_asm_for_opt {
-                    run_tolerance_scan_with_context(
+                let scan_res = if !active_asm_for_opt {
+                    run_tolerance_scan_with_context_checked(
                         &working,
                         &self.last_build,
                         &load_case,
@@ -15886,43 +16013,49 @@ impl AgentSession {
                         sample_count,
                         halton_seed,
                     )
-                } else {
-                    let scan_identity = if let Some(ref asm) = loaded_asm_opt {
-                        compute_tolerance_scan_identity_assembly(
-                            asm,
-                            loaded_asm_build.as_ref(),
-                            &load_case,
-                            &specs,
-                            sample_count,
-                            halton_seed,
-                        )
-                    } else if let Some(ref asm) = self.last_assembly {
-                        compute_tolerance_scan_identity_assembly(
-                            asm,
-                            self.last_assembly_build.as_ref(),
-                            &load_case,
-                            &specs,
-                            sample_count,
-                            halton_seed,
-                        )
-                    } else {
-                        compute_tolerance_scan_identity_part(
-                            &working,
-                            self.last_build.solid.as_ref(),
-                            &load_case,
-                            &specs,
-                            sample_count,
-                            halton_seed,
-                        )
-                    };
-                    run_assembly_tolerance_scan_with_options(
-                        &asm_name,
+                } else if let Some(ref asm) = loaded_asm_opt {
+                    run_assembly_tolerance_scan_bound_checked(
+                        asm,
+                        loaded_asm_build.as_ref(),
                         &load_case,
                         &specs,
                         sample_count,
                         halton_seed,
-                        Some(scan_identity),
                     )
+                } else if let Some(ref asm) = self.last_assembly {
+                    run_assembly_tolerance_scan_bound_checked(
+                        asm,
+                        self.last_assembly_build.as_ref(),
+                        &load_case,
+                        &specs,
+                        sample_count,
+                        halton_seed,
+                    )
+                } else {
+                    run_tolerance_scan_with_context_checked(
+                        &working,
+                        &self.last_build,
+                        &load_case,
+                        &specs,
+                        sample_count,
+                        halton_seed,
+                    )
+                };
+                let scan_report = match scan_res {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return ToolResult::err(
+                            format!("Part optimization 'apply_tolerances' failed: {e}"),
+                            json!({
+                                "action": "apply_tolerances",
+                                "geometry_valid": false,
+                                "committed": false,
+                                "applied": false,
+                                "overall_verdict": OverallEngineeringVerdict::Fail,
+                                "error_code": TOLERANCE_GEOMETRY_INVALID_CODE,
+                            }),
+                        );
+                    }
                 };
                 let plan = plan_tolerance_optimizations_with_build(
                     &working,

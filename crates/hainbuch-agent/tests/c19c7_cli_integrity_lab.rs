@@ -1020,7 +1020,12 @@ fn bug20_all_six_cli_honesty_and_consistency_fixes() {
     .success());
     assert!(ws.path().join("ok_proj.hcproj").is_file());
 
-    // 2. `tolerance-scan --samples 128` executes exact 128 samples (in both scan and monte_carlo_3d, plus 16 & 600!)
+    // 2. `tolerance-scan <file> --samples 128` executes exact 128 samples (in both scan and monte_carlo_3d, plus 16 & 600!)
+    let unannotated = hainbuch_core::PartDocument::sample_hainbuch_flange();
+    unannotated
+        .save_to_file(&ws.path().join("unannotated_flange.hcad"))
+        .expect("save unannotated_flange.hcad");
+
     let j_ts_128 = parse_stdout_json(&run_cli(
         &[
             "tolerance-scan",
@@ -1039,6 +1044,7 @@ fn bug20_all_six_cli_honesty_and_consistency_fixes() {
     let j_mc_128 = parse_stdout_json(&run_cli(
         &[
             "tolerance-scan",
+            "unannotated_flange.hcad",
             "--mode",
             "monte_carlo_3d",
             "--samples",
@@ -1054,6 +1060,7 @@ fn bug20_all_six_cli_honesty_and_consistency_fixes() {
     let j_ts_16 = parse_stdout_json(&run_cli(
         &[
             "tolerance-scan",
+            "unannotated_flange.hcad",
             "--samples",
             "16",
             "--json",
@@ -1081,6 +1088,7 @@ fn bug20_all_six_cli_honesty_and_consistency_fixes() {
     let j_full = parse_stdout_json(&run_cli(
         &[
             "tolerance-scan",
+            "unannotated_flange.hcad",
             "--mode",
             "full",
             "--samples",
@@ -1187,7 +1195,7 @@ fn bug20_all_six_cli_honesty_and_consistency_fixes() {
     );
     assert_eq!(
         expected_ver,
-        "hainbuch-cli 19.4.0 (Zyklus 19C9 / v19.25.14-Kandidat)"
+        "hainbuch-cli 19.4.0 (Zyklus 19C10 / v19.25.15-Kandidat)"
     );
     for flag in ["--version", "-V"] {
         let out_v = run_cli(&[flag], ws.path());
@@ -1220,6 +1228,7 @@ fn bug20_all_six_cli_honesty_and_consistency_fixes() {
         !cli_non_test.contains("19C7")
             && !cli_non_test.contains("19C8")
             && !cli_non_test.contains("19C9")
+            && !cli_non_test.contains("19C10")
             && !cli_non_test.contains("v19.25."),
         "hainbuch-cli.rs must read version strictly from hainbuch_core::version (zero second constant!)"
     );

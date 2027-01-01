@@ -185,8 +185,11 @@ fn t1_optimizer_readonly_default_plan_binding_undo_reopen_step_and_live_face_id_
         .save_to_file(&unsafe_path)
         .expect("save unsafe 0.50 mm part");
 
-    // 1. Default CLI `optimize <file> apply-tolerances` WITHOUT `--confirm-spec` MUST stay read-only
-    //    and NEVER overwrite `--out` sentinel!
+    // 1. Default CLI `optimize <file> apply-tolerances` WITHOUT `--confirm-spec`:
+    //    - WITH `--out` (no `--dry-run`): MUST stay read-only, NEVER overwrite `--out` sentinel,
+    //      AND fail closed (exit 1, ok=false, persisted_to_disk=false, saved_to=null) so the caller
+    //      is NEVER misled into thinking `--out` was written!
+    //    - WITHOUT `--out`: read-only preview exits 0 with ok=true and persisted_to_disk=false.
     let sent_ro = ws.write_sentinel("sentinel_readonly.hcad", b"READONLY_SENTINEL_INTACT");
     let ro_out = run_cli(
         &[
@@ -206,14 +209,16 @@ fn t1_optimizer_readonly_default_plan_binding_undo_reopen_step_and_live_face_id_
         ws.path(),
     );
     assert!(
-        ro_out.status.success(),
-        "default read-only preview should exit 0: {}",
+        !ro_out.status.success(),
+        "unconfirmed apply-tolerances with --out (without --dry-run) must fail closed (exit 1): {}",
         String::from_utf8_lossy(&ro_out.stdout)
     );
     let ro_j = parse_stdout_json(&ro_out);
-    assert_eq!(ro_j["ok"], true);
+    assert_eq!(ro_j["ok"], false);
     assert_eq!(ro_j["applied"], false);
     assert_eq!(ro_j["committed"], false);
+    assert_eq!(ro_j["persisted_to_disk"], false);
+    assert!(ro_j["saved_to"].is_null());
     assert_eq!(ro_j["read_only_preview"], true);
     let plan_fp = ro_j["plan_fingerprint_sha256"]
         .as_str()
@@ -225,6 +230,32 @@ fn t1_optimizer_readonly_default_plan_binding_undo_reopen_step_and_live_face_id_
         b"READONLY_SENTINEL_INTACT",
         "default unconfirmed CLI optimize must NOT overwrite sentinel"
     );
+
+    let ro_preview_no_out = run_cli(
+        &[
+            "optimize",
+            "dn110_bound_safe.hcad",
+            "apply-tolerances",
+            "--samples",
+            "64",
+            "--seed",
+            "42",
+            "--json",
+            "--workspace-root",
+            &ws_str,
+        ],
+        ws.path(),
+    );
+    assert!(
+        ro_preview_no_out.status.success(),
+        "read-only preview without --out should exit 0: {}",
+        String::from_utf8_lossy(&ro_preview_no_out.stdout)
+    );
+    let ro_prev_j = parse_stdout_json(&ro_preview_no_out);
+    assert_eq!(ro_prev_j["ok"], true);
+    assert_eq!(ro_prev_j["persisted_to_disk"], false);
+    assert!(ro_prev_j["saved_to"].is_null());
+    assert_eq!(ro_prev_j["read_only_preview"], true);
 
     // 2. Reject duplicate, unknown, stale fingerprint, and unsafe 0.50 mm policy violation fail-closed
     //    with non-zero CLI exit and untouched sentinel!
@@ -1147,6 +1178,8 @@ fn t3_strict_fem_modal_dfm_inputs_honest_ccx_probe_and_dfm_blocking_verdict() {
             &[
                 "tolerance-scan",
                 "dn110.hcad",
+                "--target-runout",
+                "25",
                 "--samples",
                 "32",
                 "--refresh-probe",
@@ -1215,6 +1248,8 @@ fn t3_strict_fem_modal_dfm_inputs_honest_ccx_probe_and_dfm_blocking_verdict() {
             &[
                 "tolerance-scan",
                 "dn110.hcad",
+                "--target-runout",
+                "25",
                 "--samples",
                 "32",
                 "--refresh-probe",

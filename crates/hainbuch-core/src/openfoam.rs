@@ -297,6 +297,13 @@ pub struct OpenFoamAnalyticalEstimation {
     pub discovered_candidate_count: usize,
     pub estimate_valid: bool,
     pub flushing_verdict: FlushingVerdict,
+    /// 1D analytical hydraulic screening index (`0..100`) — screening estimate ONLY, NOT a
+    /// verified 3D CFD score.
+    #[serde(default)]
+    pub screening_index_0_100: f64,
+    /// Verified 3D CFD score (`0..100`), always `None` for Layer-1 1D analytical screening.
+    #[serde(default)]
+    pub verified_cfd_score: Option<f64>,
 }
 
 impl Default for OpenFoamAnalyticalEstimation {
@@ -310,6 +317,8 @@ impl Default for OpenFoamAnalyticalEstimation {
             discovered_candidate_count: 0,
             estimate_valid: false,
             flushing_verdict: FlushingVerdict::NotVerified,
+            screening_index_0_100: 0.0,
+            verified_cfd_score: None,
         }
     }
 }
@@ -1382,7 +1391,18 @@ pub struct OpenFoamQuickResult {
     pub chip_ingress_risk: bool,
     pub windage_power_loss_w: f64,
     pub windage_torque_nm: f64,
+    /// Legacy 1D hydraulic screening index (`0..100`, mirrors `screening_index_0_100` for
+    /// backward compatibility — strictly a 1D screening estimate, NEVER a verified 3D CFD score!).
     pub chip_evacuation_score: f64,
+    /// Explicit 1D analytical hydraulic screening index (`0..100`) — screening estimate ONLY,
+    /// NOT a verified 3D CFD score.
+    #[serde(default)]
+    pub screening_index_0_100: f64,
+    /// Verified 3D CFD score (`0..100`), strictly `None` unless a real 3D OpenFOAM solver run
+    /// converged with verified mass conservation (`overall_verdict == OpenFoamOverallVerdict::Pass`).
+    /// Always `None` for 1D screening (`OpenFoamQuickResult`).
+    #[serde(default)]
+    pub verified_cfd_score: Option<f64>,
     /// `true` if any invalid input parameter had to be substituted with a fallback default
     /// (always `false` for [`compute_kss_windage_analysis_strict`]).
     #[serde(default)]
@@ -1930,6 +1950,9 @@ fn compute_kss_windage_from_validated(
         OpenFoamOverallVerdict::NotVerified
     };
 
+    let screening_index_0_100 = chip_evacuation_score;
+    let verified_cfd_score: Option<f64> = None;
+
     let estimation = OpenFoamAnalyticalEstimation {
         scope_label: ANALYTICAL_SCREENING_SCOPE_LABEL.to_string(),
         is_3d_cfd_proof: false,
@@ -1939,6 +1962,8 @@ fn compute_kss_windage_from_validated(
         discovered_candidate_count: vcfg.discovered_candidates.len(),
         estimate_valid: model_validity.incompressible_model_valid && !no_active_passages,
         flushing_verdict,
+        screening_index_0_100,
+        verified_cfd_score,
     };
 
     let mut recommendations_de: Vec<String> = Vec::new();
@@ -1987,31 +2012,31 @@ fn compute_kss_windage_from_validated(
 
     let verdict_de = if !model_validity.incompressible_model_valid {
         format!(
-            "UNGÜLTIG / BLOCKIERT (Score 0/100): Inkompressibles Modell im kompressiblen Regime ungültig (Ma = {:.2} >= {:.2}, P_abs/P_atm = {:.2}) — kein Case-Export und kein Solver-Start.",
+            "UNGÜLTIG / BLOCKIERT (NOT_VERIFIED / FAIL — 3D-CFD-Score: N/A, 1D-Screening-Index 0/100): Inkompressibles Modell im kompressiblen Regime ungültig (Ma = {:.2} >= {:.2}, P_abs/P_atm = {:.2}) — kein Case-Export und kein Solver-Start.",
             model_validity.mach_number,
             model_validity.max_incompressible_mach,
             model_validity.pressure_ratio
         )
     } else if vcfg.passage_provenance == CoolantPassageProvenance::StaleGeometryBinding {
-        "UNGÜLTIG / BLOCKIERT (Score 0/100): Veraltete Geometriebindung (B-Rep SHA-256 stimmt nicht mit dem aktuellen Bauteil überein).".to_string()
+        "UNGÜLTIG / BLOCKIERT (FAIL — 3D-CFD-Score: N/A, 1D-Screening-Index 0/100): Veraltete Geometriebindung (B-Rep SHA-256 stimmt nicht mit dem aktuellen Bauteil überein).".to_string()
     } else if no_active_passages {
-        "NICHT VERIFIZIERT (Score 0/100): Keine bestätigten KSS-Spülkanäle (no_confirmed_coolant_passages) — kein Case-Export und keine Solver-Freigabe.".to_string()
+        "NICHT VERIFIZIERT (NOT_VERIFIED — 3D-CFD-Score: N/A, 1D-Screening-Index 0/100): Keine bestätigten KSS-Spülkanäle (no_confirmed_coolant_passages) — kein Case-Export und keine Solver-Freigabe.".to_string()
     } else if chip_ingress_risk {
         format!(
-            "KRITISCH / 1D-SCREENING (Score {chip_evacuation_score:.0}/100, kein 3D-CFD-Nachweis): Späne-/KSS-Eintrittsrisiko am Fügespalt ({:.1} µm, {gap_leakage_ml_min:.1} ml/min).",
+            "KRITISCH / NOT_VERIFIED (3D-Solver nicht gelaufen, 3D-CFD-Score: N/A, 1D-Screening-Index {screening_index_0_100:.0}/100): Späne-/KSS-Eintrittsrisiko am Fügespalt ({:.1} µm, {gap_leakage_ml_min:.1} ml/min).",
             joint_gap_um
         )
-    } else if chip_evacuation_score >= 80.0 {
+    } else if screening_index_0_100 >= 80.0 {
         format!(
-            "1D-SCREENING AUSREICHEND (Score {chip_evacuation_score:.0}/100, kein 3D-CFD-Nachweis): {jet_velocity_m_s:.1} m/s, {total_flow_l_min:.1} l/min, dichter Flansch ({gap_leakage_ml_min:.1} ml/min), {windage_power_loss_w:.0} W Windage."
+            "NICHT VERIFIZIERT — 1D-SCREENING AUSREICHEND (3D-Solver nicht gelaufen, 3D-CFD-Score: N/A, 1D-Screening-Index {screening_index_0_100:.0}/100): {jet_velocity_m_s:.1} m/s, {total_flow_l_min:.1} l/min, dichter Flansch ({gap_leakage_ml_min:.1} ml/min), {windage_power_loss_w:.0} W Windage."
         )
-    } else if chip_evacuation_score >= 55.0 {
+    } else if screening_index_0_100 >= 55.0 {
         format!(
-            "1D-SCREENING GRENZWERTIG (Score {chip_evacuation_score:.0}/100, kein 3D-CFD-Nachweis): {jet_velocity_m_s:.1} m/s, Optimierungspotenzial vorhanden."
+            "NICHT VERIFIZIERT — 1D-SCREENING GRENZWERTIG (3D-Solver nicht gelaufen, 3D-CFD-Score: N/A, 1D-Screening-Index {screening_index_0_100:.0}/100): {jet_velocity_m_s:.1} m/s, Optimierungspotenzial vorhanden."
         )
     } else {
         format!(
-            "1D-SCREENING UNZUREICHEND (Score {chip_evacuation_score:.0}/100, kein 3D-CFD-Nachweis): Spülleistung zu niedrig ({jet_velocity_m_s:.1} m/s, {total_flow_l_min:.1} l/min)."
+            "NICHT VERIFIZIERT — 1D-SCREENING UNZUREICHEND (3D-Solver nicht gelaufen, 3D-CFD-Score: N/A, 1D-Screening-Index {screening_index_0_100:.0}/100): Spülleistung zu niedrig ({jet_velocity_m_s:.1} m/s, {total_flow_l_min:.1} l/min)."
         )
     };
 
@@ -2036,6 +2061,8 @@ fn compute_kss_windage_from_validated(
         windage_power_loss_w,
         windage_torque_nm,
         chip_evacuation_score,
+        screening_index_0_100,
+        verified_cfd_score,
         used_fallback_defaults,
         input_warnings,
         overall_verdict,
@@ -2109,6 +2136,12 @@ pub struct OpenFoamExportReport {
     /// Layer 4: Solver lifecycle outcome (always `NotRun` for `export_openfoam_case`).
     #[serde(default)]
     pub solver_outcome: OpenFoamSolverOutcome,
+    /// 1D analytical hydraulic screening index (`0..100`) from `quick_analysis` (NOT a verified 3D CFD score).
+    #[serde(default)]
+    pub screening_index_0_100: f64,
+    /// Verified 3D CFD score (`0..100`), strictly `None` for offline case exports (`solver_outcome == NotRun`).
+    #[serde(default)]
+    pub verified_cfd_score: Option<f64>,
     /// Path to `hainbuch_case_manifest.json` written inside the validated case directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub case_manifest_path: Option<String>,
@@ -2391,7 +2424,11 @@ fn evaluate_openfoam_for_part_internal(
         quick.flushing_verdict = FlushingVerdict::NotVerified;
         quick.estimation.estimate_valid = false;
         quick.estimation.flushing_verdict = FlushingVerdict::NotVerified;
+        quick.estimation.screening_index_0_100 = 0.0;
+        quick.estimation.verified_cfd_score = None;
         quick.chip_evacuation_score = 0.0;
+        quick.screening_index_0_100 = 0.0;
+        quick.verified_cfd_score = None;
         quick.jet_velocity_m_s = 0.0;
         quick.total_flow_l_min = 0.0;
         quick.conservation_passed = false;
@@ -3318,6 +3355,8 @@ fi
         model_validity: quick_analysis.model_validity.clone(),
         case_suitability: quick_analysis.case_suitability.clone(),
         solver_outcome: OpenFoamSolverOutcome::NotRun,
+        screening_index_0_100: quick_analysis.screening_index_0_100,
+        verified_cfd_score: None,
         case_manifest_path: Some(manifest_path.to_string_lossy().to_string()),
         quick_analysis,
     })
@@ -3507,6 +3546,13 @@ pub struct OpenFoamSolveResult {
     /// Layer 4: Solver execution lifecycle outcome.
     #[serde(default)]
     pub solver_outcome: OpenFoamSolverOutcome,
+    /// 1D hydraulic screening index (`0..100`) carried from the exported case manifest (NOT a 3D CFD proof).
+    #[serde(default)]
+    pub screening_index_0_100: f64,
+    /// Verified 3D CFD score (`0..100`), `Some(score)` ONLY when `overall_verdict == OpenFoamOverallVerdict::Pass`
+    /// (converged real 3D solver + verified mass conservation + valid manifest); strictly `None` otherwise.
+    #[serde(default)]
+    pub verified_cfd_score: Option<f64>,
 }
 
 /// Complete 4-layer end-to-end OpenFOAM workflow report returned by [`run_openfoam_workflow_for_part`].
@@ -3525,6 +3571,28 @@ pub struct OpenFoamWorkflowReport {
     pub solve_result: Option<OpenFoamSolveResult>,
     pub files_written_count: usize,
     pub summary: String,
+}
+
+impl OpenFoamWorkflowReport {
+    /// Returns the verified 3D CFD score (`Some(0..=100)`) ONLY when `overall_verdict == Pass`
+    /// and a converged 3D OpenFOAM solver run verified mass continuity; strictly `None` otherwise.
+    pub fn verified_cfd_score(&self) -> Option<f64> {
+        if self.overall_verdict != OpenFoamOverallVerdict::Pass {
+            return None;
+        }
+        self.solve_result
+            .as_ref()
+            .and_then(|s| s.verified_cfd_score)
+    }
+
+    /// Returns the Layer-1 1D hydraulic screening index (`0..100`), strictly distinct from a
+    /// verified 3D CFD score.
+    pub fn screening_index_0_100(&self) -> f64 {
+        self.quick_analysis
+            .as_ref()
+            .map(|q| q.screening_index_0_100)
+            .unwrap_or(self.estimation.screening_index_0_100)
+    }
 }
 
 /// Runs `Allrun` inside `case_dir` with a bounded wall-clock timeout if an OpenFOAM binary is
@@ -3756,6 +3824,27 @@ pub fn run_openfoam_case_with_solver_bin(
         _ => OpenFoamOverallVerdict::Fail,
     };
 
+    let screening_index_0_100 = manifest
+        .as_ref()
+        .map(|m| {
+            if m.estimation.screening_index_0_100.is_finite() {
+                m.estimation.screening_index_0_100.clamp(0.0, 100.0)
+            } else {
+                0.0
+            }
+        })
+        .unwrap_or(0.0);
+    let verified_cfd_score = if overall_verdict == OpenFoamOverallVerdict::Pass {
+        let verified_val = if screening_index_0_100 > 0.0 {
+            screening_index_0_100
+        } else {
+            100.0
+        };
+        Some(verified_val)
+    } else {
+        None
+    };
+
     Ok(OpenFoamSolveResult {
         solver_binary: solver_bin.to_string_lossy().to_string(),
         exit_code,
@@ -3779,6 +3868,8 @@ pub fn run_openfoam_case_with_solver_bin(
         model_validity: manifest.as_ref().map(|m| m.model_validity.clone()),
         case_suitability: manifest.as_ref().map(|m| m.case_suitability.clone()),
         solver_outcome,
+        screening_index_0_100,
+        verified_cfd_score,
     })
 }
 

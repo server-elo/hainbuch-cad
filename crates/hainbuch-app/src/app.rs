@@ -40370,8 +40370,8 @@ So
         let declared = load_live_declared_candidate_from_repo_docs();
         assert_eq!(declared.latest_github_release, "v19.2.1");
         assert_eq!(declared.cargo_version, env!("CARGO_PKG_VERSION"));
-        assert_eq!(declared.cycle_tag, "19C9");
-        assert_eq!(declared.candidate_version, "v19.25.14-Kandidat");
+        assert_eq!(declared.cycle_tag, "19C10");
+        assert_eq!(declared.candidate_version, "v19.25.15-Kandidat");
         assert_ne!(
             declared.latest_github_release,
             format!("v{}", declared.cargo_version),
@@ -40528,12 +40528,13 @@ So
             live_check.unwrap_err()
         );
 
-        // 6. Explicit negative check: stale 19C3, 19C6, 19C7, AND 19C8 MUST FAIL on ALL 8 surfaces
+        // 6. Explicit negative check: stale 19C3, 19C6, 19C7, 19C8, AND 19C9 MUST FAIL on ALL 8 surfaces
         for (stale_cycle, stale_candidate) in [
             ("19C3", "v19.25.7-Kandidat"),
             ("19C6", "v19.25.11-Kandidat"),
             ("19C7", "v19.25.12-Kandidat"),
             ("19C8", "v19.25.13-Kandidat"),
+            ("19C9", "v19.25.14-Kandidat"),
         ] {
             let cli_ver = format!("Hainbuch CAD 19.4.0 (Zyklus {stale_cycle} / {stale_candidate})");
             let cli_help = format!("{cli_ver}\n");

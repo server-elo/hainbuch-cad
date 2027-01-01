@@ -1071,8 +1071,14 @@ pub fn ui_drawing(
         ui.separator();
         if ui
             .add(
-                egui::Button::new(RichText::new("Inspektor").small().strong())
-                    .selected(state.show_inspector),
+                egui::Button::new(RichText::new("Inspektor").small().strong().color(
+                    if state.show_inspector {
+                        Color32::WHITE
+                    } else {
+                        tk.text_primary
+                    },
+                ))
+                .selected(state.show_inspector),
             )
             .on_hover_text(
                 "Rechten Zeichnungs-Inspektor (Freigabe, GD&T, Werkzeuge) ein-/ausblenden",

@@ -3704,11 +3704,12 @@ pub fn generate_cam_program(
         .filter(|h| h.diameter_mm <= MAX_STANDARD_DRILL_DIA)
         .cloned()
         .collect();
-    let helical_bores: Vec<DetectedHole> = detected_holes
+    let mut helical_bores: Vec<DetectedHole> = detected_holes
         .iter()
         .filter(|h| h.diameter_mm > MAX_STANDARD_DRILL_DIA)
         .cloned()
         .collect();
+    helical_bores.sort_by(|a, b| b.top_y.total_cmp(&a.top_y));
     if let Some(first_drill) = drill_holes.first() {
         // Auto-select drill diameter matching the primary drillable bore pattern
         let d = (first_drill.diameter_mm * 10.0).round() / 10.0;
@@ -4031,12 +4032,18 @@ pub fn generate_cam_program(
                     (((t2.diameter_mm * config.stepover_ratio.clamp(0.25, 0.65)).max(3.0) / gdz)
                         .floor() as usize)
                         .max(1);
-                let mut z_rows: Vec<usize> = (0..GZ).step_by(row_step_cells).collect();
-                if z_rows.last().copied() != Some(GZ - 1) {
-                    z_rows.push(GZ - 1);
+                let mut base_z_rows: Vec<usize> = (0..GZ).step_by(row_step_cells).collect();
+                if base_z_rows.last().copied() != Some(GZ - 1) {
+                    base_z_rows.push(GZ - 1);
                 }
+                let r_reach_cells = ((t2.diameter_mm * 0.5 / gdz).floor() as usize).max(1);
+                let rough_top_y = if config.enable_facing {
+                    mp.bbox_max[1]
+                } else {
+                    stock_max[1]
+                };
                 let mut z_levels = Vec::new();
-                let mut lvl = (mp.bbox_max[1] - stepdown).max(target_floor_y);
+                let mut lvl = (rough_top_y - stepdown).max(target_floor_y);
                 loop {
                     z_levels.push(lvl);
                     if lvl <= target_floor_y + 0.05 {
@@ -4044,15 +4051,96 @@ pub fn generate_cam_program(
                     }
                     lvl = (lvl - stepdown).max(target_floor_y);
                 }
+                let mut clear_mask = vec![false; GX * GZ];
+                let mut reachable = vec![false; GX * GZ];
+                let mut covered = vec![false; GX * GZ];
                 for y_lvl in z_levels {
-                    for (r_idx, &iz) in z_rows.iter().enumerate() {
+                    clear_mask.fill(false);
+                    reachable.fill(false);
+                    covered.fill(false);
+                    for ix in 0..GX {
+                        let base = ix * GZ;
+                        for iz in 0..GZ {
+                            if safe_floor[base + iz] <= y_lvl - 0.35 {
+                                clear_mask[base + iz] = true;
+                                let lo = iz.saturating_sub(r_reach_cells);
+                                let hi = (iz + r_reach_cells).min(GZ - 1);
+                                for rz in lo..=hi {
+                                    reachable[base + rz] = true;
+                                }
+                            }
+                        }
+                    }
+
+                    // Start from the regular stepover rows and greedily augment with boundary-hugging
+                    // clear Z-rows so horizontal shelves adjacent to vertical walls/fillets are
+                    // roughed right up to `r_clear` without leaving tall unroughed strips for OP4.
+                    let mut level_z_rows = base_z_rows.clone();
+                    let mut in_level = [false; GZ];
+                    for &sr in &level_z_rows {
+                        in_level[sr] = true;
+                        for ix in 0..GX {
+                            let base = ix * GZ;
+                            if clear_mask[base + sr] {
+                                let lo = sr.saturating_sub(r_reach_cells);
+                                let hi = (sr + r_reach_cells).min(GZ - 1);
+                                for rz in lo..=hi {
+                                    covered[base + rz] = true;
+                                }
+                            }
+                        }
+                    }
+                    loop {
+                        let mut best_iz: Option<usize> = None;
+                        let mut best_gain = 0usize;
+                        for iz in 0..GZ {
+                            if in_level[iz] {
+                                continue;
+                            }
+                            let lo = iz.saturating_sub(r_reach_cells);
+                            let hi = (iz + r_reach_cells).min(GZ - 1);
+                            let mut gain = 0usize;
+                            for ix in 0..GX {
+                                let base = ix * GZ;
+                                if !clear_mask[base + iz] {
+                                    continue;
+                                }
+                                for rz in lo..=hi {
+                                    if reachable[base + rz] && !covered[base + rz] {
+                                        gain += 1;
+                                    }
+                                }
+                            }
+                            if gain > best_gain {
+                                best_gain = gain;
+                                best_iz = Some(iz);
+                            }
+                        }
+                        let Some(iz_add) = best_iz else {
+                            break;
+                        };
+                        in_level[iz_add] = true;
+                        level_z_rows.push(iz_add);
+                        let lo = iz_add.saturating_sub(r_reach_cells);
+                        let hi = (iz_add + r_reach_cells).min(GZ - 1);
+                        for ix in 0..GX {
+                            let base = ix * GZ;
+                            if clear_mask[base + iz_add] {
+                                for rz in lo..=hi {
+                                    covered[base + rz] = true;
+                                }
+                            }
+                        }
+                    }
+                    level_z_rows.sort_unstable();
+
+                    for (r_idx, &iz) in level_z_rows.iter().enumerate() {
                         let cz = stock_min[2] + (iz as f64 + 0.5) * gdz;
                         let rev = r_idx % 2 == 1;
                         let mut runs: Vec<(usize, usize)> = Vec::new();
                         let mut run_start: Option<usize> = None;
                         for ix in 0..GX {
-                            let sf = safe_floor[ix * GZ + iz];
-                            let clear = sf <= y_lvl - 0.35;
+                            let clear = clear_mask[ix * GZ + iz];
                             if clear {
                                 if run_start.is_none() {
                                     run_start = Some(ix);
@@ -4630,7 +4718,7 @@ pub fn generate_cam_program(
                 ),
                 3,
             );
-            for tap in grp {
+            for mut tap in grp {
                 tap_idx_global += 1;
                 if tap.is_tilted {
                     tilted_ops.push(TiltedPlaneOp {
@@ -4655,9 +4743,7 @@ pub fn generate_cam_program(
                         25.0,
                         tap_radial_margin,
                     );
-                    if let Some(emitted_last) = emitted_tap_ops.last_mut() {
-                        emitted_last.local_clear_z_mm = local_clear_z;
-                    }
+                    tap.local_clear_z_mm = local_clear_z;
                     let p_clear_f = [
                         p_entry_f[0] + tap.cad_dir[0] * local_clear_z,
                         p_entry_f[1] + tap.cad_dir[1] * local_clear_z,
@@ -4713,6 +4799,15 @@ pub fn generate_cam_program(
                         tap.feed_mm_min,
                         3,
                     );
+                    // Controlled G01 feed approach from stock-clear plane to R2.0 bore mouth
+                    // so rapid G00 never plunges into remaining workpiece stock near the wall.
+                    em.move_tilted(
+                        p_r_f,
+                        [0.0, 0.0, 2.0],
+                        false,
+                        (tap.feed_mm_min * 0.75).max(150.0),
+                        3,
+                    );
                     let _ = writeln!(em.gcode, "M29 S{}", tap.rpm);
                     let _ = writeln!(
                         em.gcode,
@@ -4735,8 +4830,7 @@ pub fn generate_cam_program(
                         p_bottom_f[1] as f32,
                         p_bottom_f[2] as f32,
                     ];
-                    // G84 rapids from local_clear_z to R2.0 along cleared bore mouth, taps to -depth, feeds back to R2.0
-                    em.push_seg(p_clear, p_r, true, 3);
+                    // G84 starts at R2.0 (reached via G01 above), taps to -depth, and feeds back to R2.0.
                     em.push_seg(p_r, p_bottom, false, 3);
                     em.push_seg(p_bottom, p_r, false, 3);
                     em.cur_cad = p_r_f;

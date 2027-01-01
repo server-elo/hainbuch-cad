@@ -310,7 +310,7 @@ impl Default for AssemblyWorkspaceState {
             motion_kind: MotionKind::TranslateMm,
             motion_axis: MateAxis::Y,
             motion_start: 0.0,
-            motion_end: -15.0,
+            motion_end: 15.0,
             motion_steps: 6,
             motion_coverage_mode: MotionCoverageMode::ConservativeInterval,
             motion_target_comp_id: None,
@@ -2486,6 +2486,39 @@ pub fn ui_assembly(
                 );
             }
         });
+        if hits > 0 {
+            ui.add_space(4.0);
+            Frame::NONE
+                .fill(tk.error_bg)
+                .stroke(Stroke::new(1.3_f32, tk.accent_primary))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.colored_label(
+                        tk.accent_primary,
+                        RichText::new(format!(
+                            "[!] Kollisions-Diagnose: {hits} Durchdringung(en) erkannt"
+                        ))
+                        .small()
+                        .strong(),
+                    );
+                    for col in out.collisions.iter().filter(|c| c.report.interferes) {
+                        ui.label(
+                            RichText::new(format!(
+                                "• #{} {} <-> #{} {} (Volumen: {:.2} mm³)",
+                                col.comp_a_id,
+                                sanitize_ui_text(&col.comp_a_name),
+                                col.comp_b_id,
+                                sanitize_ui_text(&col.comp_b_name),
+                                col.report.interference_volume_mm3,
+                            ))
+                            .small()
+                            .color(tk.text_primary),
+                        );
+                    }
+                });
+        }
         if !all_mat_verified {
             let banner_col = if any_drift {
                 tk.accent_primary
@@ -2717,15 +2750,16 @@ pub fn ui_assembly(
                     ui.horizontal(|ui| {
                         let (sw_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                         ui.painter().rect_filled(sw_rect, 2.0, swatch);
-                        let lbl_btn = egui::Button::new(
-                            RichText::new(&row_title).color(if sel {
-                                tk.accent_primary
-                            } else {
-                                tk.text_primary
-                            }),
-                        )
-                        .selected(sel)
-                        .truncate();
+                        let title_rt = if sel {
+                            RichText::new(&row_title).strong().color(Color32::WHITE)
+                        } else {
+                            RichText::new(&row_title).color(tk.text_primary)
+                        };
+                        let btn_w = ui.available_width().max(1.0);
+                        let lbl_btn = egui::Button::new(title_rt)
+                            .selected(sel)
+                            .min_size(Vec2::new(btn_w, 22.0))
+                            .truncate();
                         if ui.add(lbl_btn).on_hover_text(&row_title).clicked() {
                             state.selected_comp = Some(c.id);
                         }
@@ -7606,6 +7640,259 @@ mod tests {
                 }
             }
         }
+
+        set_active_theme_mode(ThemeMode::Light);
+    }
+
+    #[test]
+    fn c19c10_assembly_selected_name_contrast_and_collision_diagnostics() {
+        use crate::ui::theme::{
+            apply_hainbuch_theme_mode, set_active_theme_mode, wcag_contrast_ratio, ThemeMode,
+            ThemeTokens,
+        };
+        use hainbuch_core::assembly::{AssemblyDocument, MateAxis, MateKind, MotionStudyStatus};
+
+        fn collect_texts_and_colors(out: &egui::FullOutput) -> Vec<(String, Color32)> {
+            fn walk(shape: &egui::epaint::Shape, acc: &mut Vec<(String, Color32)>) {
+                match shape {
+                    egui::epaint::Shape::Text(ts) => {
+                        let txt = ts.galley.text().to_string();
+                        if txt.trim().is_empty() {
+                            return;
+                        }
+                        let color = ts
+                            .override_text_color
+                            .or_else(|| {
+                                ts.galley
+                                    .job
+                                    .sections
+                                    .first()
+                                    .map(|s| s.format.color)
+                                    .filter(|c| *c != Color32::PLACEHOLDER)
+                            })
+                            .unwrap_or(ts.fallback_color);
+                        acc.push((txt, color));
+                    }
+                    egui::epaint::Shape::Vec(v) => {
+                        for s in v {
+                            walk(s, acc);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut acc = Vec::new();
+            for clipped in &out.shapes {
+                walk(&clipped.shape, &mut acc);
+            }
+            acc
+        }
+
+        // 1. Default AssemblyWorkspaceState: motion_end == +15.0 (clean non-colliding stroke),
+        //    selected_comp == Some(2) (#2 Spannkopf SK65 [FREI]), and 0 collisions on baseline!
+        let active_part = PartDocument::sample_hainbuch_flange();
+        let mut ws = AssemblyWorkspaceState::default();
+        assert!(
+            (ws.motion_end - 15.0).abs() < 1e-9,
+            "Default motion_end must be +15.0 mm (clean axial opening), got {}",
+            ws.motion_end
+        );
+        assert_eq!(ws.selected_comp, Some(2));
+        let _ = ws.resolve_and_sync();
+
+        let expected_selected_label = ws
+            .assembly
+            .components
+            .iter()
+            .find(|c| c.id == 2)
+            .map(|c| {
+                format!(
+                    "#{} {} {}",
+                    c.id,
+                    c.name,
+                    if c.fixed { "[FIX]" } else { "[FREI]" }
+                )
+            })
+            .expect("component #2 exists");
+
+        // Verify ALL 3 themes (Light, Dark, HighContrast): selected button text is WHITE with
+        // WCAG contrast >= 4.5:1 against tk.selection_fill (proving 1.00:1 red-on-red is dead!)
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::HighContrast] {
+            let tk = ThemeTokens::for_mode(mode);
+            let ctx = egui::Context::default();
+            apply_hainbuch_theme_mode(&ctx, mode);
+            let mut toast = String::new();
+            let mut out = Default::default();
+            for frame_idx in 0..2 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(1280.0, 1800.0),
+                    )),
+                    time: Some(frame_idx as f64 * 0.05),
+                    ..Default::default()
+                };
+                out = ctx.run(raw, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            let _ = ui_assembly(&mut ws, ui, &active_part, &mut toast);
+                        });
+                    });
+                });
+            }
+            let texts = collect_texts_and_colors(&out);
+            let sel_entry = texts
+                .iter()
+                .find(|(t, _)| t == &expected_selected_label)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{mode:?}: full selected component name '{expected_selected_label}' must render unclipped! Got: {texts:?}"
+                    )
+                });
+            let cr = wcag_contrast_ratio(sel_entry.1, tk.selection_fill);
+            assert!(
+                cr >= 4.5,
+                "{mode:?}: selected component text '{expected_selected_label}' contrast {cr:.2}:1 < 4.5:1 against selection_fill={:?} (fg={:?})",
+                tk.selection_fill,
+                sel_entry.1
+            );
+            assert_eq!(
+                sel_entry.1,
+                Color32::WHITE,
+                "{mode:?}: selected component button text must be Color32::WHITE on selection_fill"
+            );
+            assert!(
+                texts.iter().any(|(t, _)| t.contains("0 Kollisionen (OK)")),
+                "{mode:?}: clean sample chuck assembly must render '0 Kollisionen (OK)'"
+            );
+            assert!(
+                !texts.iter().any(|(t, _)| t.contains("Kollisions-Diagnose")),
+                "{mode:?}: clean sample chuck assembly must NOT render collision diagnostics card"
+            );
+        }
+
+        // 2. Default motion study (+15 mm) on axial-sliding Spannkopf -> 0 collisions!
+        //    Negative sweep (-15 mm) MUST STILL detect the collision (zero safety weakening)!
+        let mut slide_ws = AssemblyWorkspaceState::default();
+        assert!((slide_ws.motion_end - 15.0).abs() < 1e-9);
+        // Sync shaft to its solved Revolute height (46.5 + 7.5 = 54.0 mm) before releasing
+        // the axial Distance mate so baseline t=0 stays at Y=46.5 with 0 residual.
+        if let Some(shaft) = slide_ws.assembly.components.iter_mut().find(|c| c.id == 3) {
+            shaft.translation_mm[1] = 54.0;
+        }
+        for mate in &mut slide_ws.assembly.mates {
+            if mate.comp_a == 1
+                && mate.comp_b == 2
+                && matches!(mate.kind, MateKind::Distance { .. })
+            {
+                mate.suppressed = true; // allow axial Y translation along Concentric guide
+            }
+        }
+        let clean_cfg = slide_ws
+            .build_motion_study_config()
+            .expect("default +15 mm motion config must build cleanly");
+        let clean_rep = hainbuch_core::assembly::run_motion_study_with_config(
+            &slide_ws.assembly,
+            &clean_cfg,
+            None,
+        );
+        assert_ne!(
+            clean_rep.status,
+            MotionStudyStatus::Colliding,
+            "Default +15 mm motion sweep must NOT self-collide: {:?}",
+            clean_rep.status
+        );
+        assert_eq!(
+            clean_rep.first_collision_value, None,
+            "Default +15 mm motion sweep must have 0 collisions"
+        );
+
+        slide_ws.motion_end = -15.0;
+        let colliding_cfg = slide_ws
+            .build_motion_study_config()
+            .expect("explicit -15 mm motion config must build cleanly");
+        let colliding_rep = hainbuch_core::assembly::run_motion_study_with_config(
+            &slide_ws.assembly,
+            &colliding_cfg,
+            None,
+        );
+        assert_eq!(
+            colliding_rep.status,
+            MotionStudyStatus::Colliding,
+            "Explicit negative -15 mm sweep MUST still detect Spannkopf<->Spannflansch collision!"
+        );
+
+        // 3. Colliding assembly renders exact colliding pair names & interference volume in main card!
+        let mut col_asm = AssemblyDocument::sample_hainbuch_chuck_assembly();
+        for mate in &mut col_asm.mates {
+            if mate.comp_a == 1 && mate.comp_b == 2 {
+                if let MateKind::Distance {
+                    axis: MateAxis::Y,
+                    ref mut distance_mm,
+                } = mate.kind
+                {
+                    *distance_mm = 30.0; // pushes #2 Spannkopf 16 mm into #1 Spannflansch!
+                }
+            }
+        }
+        let mut col_ws = AssemblyWorkspaceState::default();
+        col_ws.load_assembly(col_asm);
+        let _ = col_ws.resolve_and_sync();
+        let col_out = col_ws
+            .assembly_out_arc()
+            .expect("solved colliding assembly output");
+        let col_hits: Vec<_> = col_out
+            .collisions
+            .iter()
+            .filter(|c| c.report.interferes)
+            .collect();
+        assert!(
+            !col_hits.is_empty(),
+            "Pushed Distance=30 mm assembly must produce real OCCT interference"
+        );
+
+        let ctx_col = egui::Context::default();
+        apply_hainbuch_theme_mode(&ctx_col, ThemeMode::Light);
+        let mut toast = String::new();
+        let out_col = ctx_col.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(1280.0, 1400.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        let _ = ui_assembly(&mut col_ws, ui, &active_part, &mut toast);
+                    });
+                });
+            },
+        );
+        let col_texts = collect_texts_and_colors(&out_col);
+        assert!(
+            col_texts
+                .iter()
+                .any(|(t, _)| t.contains("Kollisions-Diagnose:")),
+            "Colliding assembly must paint collision diagnostics banner: {col_texts:?}"
+        );
+        let hit0 = col_hits[0];
+        assert!(
+            col_texts.iter().any(|(t, _)| {
+                t.contains(&format!("#{}", hit0.comp_a_id))
+                    && t.contains(&hit0.comp_a_name)
+                    && t.contains(&format!("#{}", hit0.comp_b_id))
+                    && t.contains(&hit0.comp_b_name)
+                    && t.contains("Volumen:")
+                    && t.contains("mm³")
+            }),
+            "Collision banner must list exact colliding pair '#{} {} <-> #{} {} (Volumen: ... mm³)'! Rendered: {col_texts:?}",
+            hit0.comp_a_id,
+            hit0.comp_a_name,
+            hit0.comp_b_id,
+            hit0.comp_b_name
+        );
 
         set_active_theme_mode(ThemeMode::Light);
     }

@@ -895,7 +895,9 @@ fn task1e_positive_control_confirmed_bore_emulsion_2bar_export_human_and_spy_sol
         .expect("bore face_id");
     let bore_fid_str = bore_fid.to_string();
 
-    // 2. Positive control CLI analyze WITH --confirm-passage-face -> honest 1D screening (~15.92 m/s, ~18.75 L/min)
+    // 2. Default CLI analyze WITH --confirm-passage-face (no --screening-only) ->
+    //    honest 1D screening (~15.92 m/s, ~18.75 L/min), NOT_VERIFIED, verified_cfd_score=null,
+    //    ok=false, exit 1 (MUST NOT exit 0 without explicit --screening-only or converged 3D solve!)
     let out_an = run_cli(
         &[
             "openfoam",
@@ -911,13 +913,20 @@ fn task1e_positive_control_confirmed_bore_emulsion_2bar_export_human_and_spy_sol
         ws.path(),
     );
     assert!(
-        out_an.status.success(),
-        "confirmed positive control analyze must exit 0: {}",
+        !out_an.status.success(),
+        "default openfoam analyze with NOT_VERIFIED MUST fail closed (exit 1): {}",
         String::from_utf8_lossy(&out_an.stdout)
     );
     let ja = parse_stdout_json(&out_an);
-    assert_eq!(ja["ok"], true);
+    assert_eq!(ja["ok"], false);
+    assert_eq!(ja["transport_ok"], true);
+    assert_eq!(ja["verified"], false);
     assert_eq!(ja["overall_verdict"], "NOT_VERIFIED");
+    assert!(ja["verified_cfd_score"].is_null(), "{ja}");
+    assert!(
+        ja["screening_index_0_100"].as_f64().unwrap_or(0.0) > 0.0,
+        "{ja}"
+    );
     assert_eq!(ja["estimation"]["is_3d_cfd_proof"], false);
     assert_eq!(ja["estimation"]["grants_production_approval"], false);
     assert_eq!(ja["model_validity"]["status"], "INCOMPRESSIBLE_VALID");
@@ -935,7 +944,35 @@ fn task1e_positive_control_confirmed_bore_emulsion_2bar_export_human_and_spy_sol
         "expected ~18.75 L/min, got {q_lmin:.3}"
     );
 
-    // 3. Human CLI output cleanly renders all 4 layers
+    // 2b. Explicit --screening-only opt-in -> exit 0 while STILL reporting NOT_VERIFIED & verified_cfd_score=null!
+    let out_an_scr = run_cli(
+        &[
+            "openfoam",
+            "box_bore.hcad",
+            "--fluid",
+            "emulsion",
+            "--pressure",
+            "2",
+            "--confirm-passage-face",
+            &bore_fid_str,
+            "--screening-only",
+            "--json",
+        ],
+        ws.path(),
+    );
+    assert!(
+        out_an_scr.status.success(),
+        "explicit --screening-only analyze must exit 0: {}",
+        String::from_utf8_lossy(&out_an_scr.stdout)
+    );
+    let jas = parse_stdout_json(&out_an_scr);
+    assert_eq!(jas["ok"], true);
+    assert_eq!(jas["verified"], false);
+    assert_eq!(jas["screening_only"], true);
+    assert_eq!(jas["overall_verdict"], "NOT_VERIFIED");
+    assert!(jas["verified_cfd_score"].is_null(), "{jas}");
+
+    // 3. Human CLI output cleanly renders all 4 layers, NEVER prints GEHT (PASS) or Score=100/100
     let out_human = run_cli(
         &[
             "openfoam",
@@ -949,14 +986,27 @@ fn task1e_positive_control_confirmed_bore_emulsion_2bar_export_human_and_spy_sol
         ],
         ws.path(),
     );
-    assert!(out_human.status.success());
+    assert!(
+        !out_human.status.success(),
+        "default human openfoam without --screening-only must exit 1"
+    );
     let human_txt = String::from_utf8_lossy(&out_human.stdout);
+    assert!(
+        human_txt.starts_with("NICHT VERIFIZIERT"),
+        "expected NICHT VERIFIZIERT prefix:\n{human_txt}"
+    );
+    assert!(
+        !human_txt.contains("GEHT (PASS)") && !human_txt.contains("Score=100/100"),
+        "NOT_VERIFIED openfoam MUST NOT print GEHT (PASS) or Score=100/100:\n{human_txt}"
+    );
     for needle in [
         "overall=NOT_VERIFIED",
         "Layer 1 (1D)",
         "Layer 2 (Model)",
         "INCOMPRESSIBLE_VALID",
         "Layer 3 (Case)",
+        "3D-CFD-Score   : N/A",
+        "1D-Screening-Index:",
         "Layer 4 (Solve)",
     ] {
         assert!(
@@ -965,7 +1015,36 @@ fn task1e_positive_control_confirmed_bore_emulsion_2bar_export_human_and_spy_sol
         );
     }
 
-    // 4. Offline export_case writes valid 0/U, Allrun, STL, manifest & marks offline draft (NOT 3D CFD proof!)
+    let out_human_scr = run_cli(
+        &[
+            "openfoam",
+            "box_bore.hcad",
+            "--fluid",
+            "emulsion",
+            "--pressure",
+            "2",
+            "--confirm-passage-face",
+            &bore_fid_str,
+            "--screening-only",
+        ],
+        ws.path(),
+    );
+    assert!(
+        out_human_scr.status.success(),
+        "human --screening-only must exit 0"
+    );
+    let human_scr_txt = String::from_utf8_lossy(&out_human_scr.stdout);
+    assert!(
+        human_scr_txt.starts_with("NICHT VERIFIZIERT"),
+        "human --screening-only must STILL print NICHT VERIFIZIERT:\n{human_scr_txt}"
+    );
+    assert!(
+        !human_scr_txt.contains("GEHT (PASS)") && !human_scr_txt.contains("Score=100/100"),
+        "human --screening-only must NEVER print GEHT (PASS) or Score=100/100:\n{human_scr_txt}"
+    );
+
+    // 4. Offline export_case writes valid 0/U, Allrun, STL, manifest & marks offline draft (NOT 3D CFD proof!):
+    //    default exits 1 (NOT_VERIFIED), explicit --screening-only exits 0 while staying NOT_VERIFIED!
     let out_exp = run_cli(
         &[
             "openfoam",
@@ -982,10 +1061,14 @@ fn task1e_positive_control_confirmed_bore_emulsion_2bar_export_human_and_spy_sol
         ],
         ws.path(),
     );
-    assert!(out_exp.status.success());
+    assert!(
+        !out_exp.status.success(),
+        "default offline export_case without --screening-only must exit 1 (NOT_VERIFIED)"
+    );
     let je = parse_stdout_json(&out_exp);
-    assert_eq!(je["ok"], true);
+    assert_eq!(je["ok"], false);
     assert_eq!(je["overall_verdict"], "NOT_VERIFIED");
+    assert!(je["verified_cfd_score"].is_null(), "{je}");
     assert_eq!(je["offline_case_draft_only"], true);
     assert_eq!(je["is_3d_cfd_proof"], false);
     assert_eq!(je["grants_production_approval"], false);
@@ -996,6 +1079,34 @@ fn task1e_positive_control_confirmed_bore_emulsion_2bar_export_human_and_spy_sol
         .path()
         .join("pos_case_draft/hainbuch_case_manifest.json")
         .is_file());
+
+    let out_exp_scr = run_cli(
+        &[
+            "openfoam",
+            "box_bore.hcad",
+            "--fluid",
+            "emulsion",
+            "--pressure",
+            "2",
+            "--confirm-passage-face",
+            &bore_fid_str,
+            "--export-dir",
+            "pos_case_draft_scr",
+            "--screening-only",
+            "--json",
+        ],
+        ws.path(),
+    );
+    assert!(
+        out_exp_scr.status.success(),
+        "offline export_case with --screening-only must exit 0"
+    );
+    let jes = parse_stdout_json(&out_exp_scr);
+    assert_eq!(jes["ok"], true);
+    assert_eq!(jes["verified"], false);
+    assert_eq!(jes["overall_verdict"], "NOT_VERIFIED");
+    assert!(jes["verified_cfd_score"].is_null(), "{jes}");
+    assert!(ws.path().join("pos_case_draft_scr/Allrun").is_file());
 
     // 5. Hermetic spy solver run: converged with verified continuity -> PASS (exit 0), spy invoked!
     let out_spy_pass = run_cli_with_openfoam_bin(
@@ -1023,10 +1134,15 @@ fn task1e_positive_control_confirmed_bore_emulsion_2bar_export_human_and_spy_sol
     );
     let jsp = parse_stdout_json(&out_spy_pass);
     assert_eq!(jsp["ok"], true);
+    assert_eq!(jsp["verified"], true);
     assert_eq!(jsp["overall_verdict"], "PASS");
     assert_eq!(jsp["solver_outcome"], "COMPLETED");
     assert_eq!(jsp["converged"], true);
     assert_eq!(jsp["continuity_ok"], true);
+    assert!(
+        jsp["verified_cfd_score"].as_f64().is_some(),
+        "converged PASS solve must populate verified_cfd_score: {jsp}"
+    );
     let spy_log = std::fs::read_to_string(&spy_ok_marker).expect("spy log written");
     assert!(spy_log.contains("simpleFoam"));
 
@@ -1057,6 +1173,7 @@ fn task1e_positive_control_confirmed_bore_emulsion_2bar_export_human_and_spy_sol
     assert_eq!(jsn["ok"], false);
     assert_eq!(jsn["details"]["overall_verdict"], "NOT_VERIFIED");
     assert_eq!(jsn["details"]["continuity_ok"], false);
+    assert!(jsn["details"]["verified_cfd_score"].is_null(), "{jsn}");
 }
 
 // ============================================================================

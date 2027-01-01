@@ -882,12 +882,13 @@ mod tests {
             res.unwrap_err()
         );
 
-        // Explicit negative check: deliberately stale 19C3 AND 19C6 metadata MUST fail ALL 8 surfaces!
+        // Explicit negative check: deliberately stale 19C3..19C9 metadata MUST fail ALL 8 surfaces!
         for (stale_cycle, stale_candidate) in [
             ("19C3", "v19.25.7-Kandidat"),
             ("19C6", "v19.25.11-Kandidat"),
             ("19C7", "v19.25.12-Kandidat"),
             ("19C8", "v19.25.13-Kandidat"),
+            ("19C9", "v19.25.14-Kandidat"),
         ] {
             let cli_ver = format!("Hainbuch CAD 19.4.0 (Zyklus {stale_cycle} / {stale_candidate})");
             let cli_help = format!("{cli_ver}\n");
@@ -1210,6 +1211,7 @@ mod tests {
             "\"19C7\"",
             "\"19C8\"",
             "\"19C9\"",
+            "\"19C10\"",
             "\"v19.25.",
         ] {
             assert!(
@@ -1234,6 +1236,7 @@ mod tests {
                         "\"19C7\"",
                         "\"19C8\"",
                         "\"19C9\"",
+                        "\"19C10\"",
                         "\"v19.25.",
                     ] {
                         assert!(

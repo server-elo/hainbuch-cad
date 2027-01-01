@@ -32,6 +32,7 @@ use hainbuch_core::tolerance_scan::{
     ToleranceParameterSpec, ToleranceScanIdentity, ToleranceScanReport, ToleranceSpecProvenance,
     ToleranceTargetBindingReport, ToleranceTargetValidationStatus, TrafficLight,
 };
+use hainbuch_core::verify::OverallEngineeringVerdict;
 use hainbuch_core::{MaterialKind, PartDocument};
 use hainbuch_kernel::BrepSolid;
 use std::path::{Path, PathBuf};
@@ -1364,18 +1365,39 @@ fn draw_tolerance_scan_tab(
                 .corner_radius(CornerRadius::same(4));
                 if ui.add(run_btn).clicked() {
                     let rep = state.run_tolerance_scan(doc, solid, assembly_ctx);
-                    let bound_tag = if rep.all_tolerances_bound {
-                        "CAD-gebunden"
+                    if !rep.geometry_valid {
+                        let reason = rep
+                            .geometry_rejection_reason
+                            .as_deref()
+                            .unwrap_or(&rep.verdict_reason);
+                        *status_toast = format!(
+                            "360-Grad Scan abgelehnt (ungueltige/leere Geometrie): {}",
+                            sanitize_ui_text(reason)
+                        );
+                    } else if rep.overall_verdict == OverallEngineeringVerdict::Fail
+                        || !rep.target_runout_met
+                        || !rep.passed
+                    {
+                        *status_toast = format!(
+                            "360-Grad Scan FAIL (Rundlauf-Ziel verfehlt: P99 {:.2} um vs. Ziel {:.2} um — {})",
+                            rep.elastic_p99_runout_um,
+                            rep.target_max_runout_um,
+                            sanitize_ui_text(&rep.verdict_reason)
+                        );
                     } else {
-                        "nicht vollstaendig gebunden / explorativ"
-                    };
-                    *status_toast = format!(
-                        "360-Grad Scan fertig ({bound_tag}, Seed={}): Elastisch P99 {:.2} um vs. Starr {:.2} um (Sparpotenzial {:.0}%)",
-                        rep.halton_seed,
-                        rep.elastic_p99_runout_um,
-                        rep.rigid_worst_case_runout_um,
-                        rep.total_safe_cost_saving_pct
-                    );
+                        let bound_tag = if rep.all_tolerances_bound {
+                            "CAD-gebunden"
+                        } else {
+                            "nicht vollstaendig gebunden / explorativ"
+                        };
+                        *status_toast = format!(
+                            "360-Grad Scan fertig ({bound_tag}, Seed={}): Elastisch P99 {:.2} um vs. Starr {:.2} um (Sparpotenzial {:.0}%)",
+                            rep.halton_seed,
+                            rep.elastic_p99_runout_um,
+                            rep.rigid_worst_case_runout_um,
+                            rep.total_safe_cost_saving_pct
+                        );
+                    }
                 }
             },
         );
@@ -1427,68 +1449,166 @@ fn draw_tolerance_scan_tab(
                     .collect();
                 let all_live_targets_verified =
                     rep.all_tolerances_bound && failed_bindings.is_empty();
-                if scan_is_fresh {
-                    let (id_bg, id_stroke, id_col, id_txt) = if all_live_targets_verified {
-                        (
-                            tk.success_bg,
-                            tk.accent_success,
-                            tk.accent_success,
+                let scan_failed_verdict = !rep.geometry_valid
+                    || rep.overall_verdict == OverallEngineeringVerdict::Fail
+                    || !rep.target_runout_met
+                    || !rep.passed;
+
+                if !rep.geometry_valid {
+                    let reason = rep
+                        .geometry_rejection_reason
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&rep.verdict_reason);
+                    Frame::NONE
+                        .fill(tk.error_bg)
+                        .stroke(Stroke::new(1.5_f32, tk.accent_primary))
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.colored_label(
+                                tk.accent_primary,
+                                RichText::new("FAIL — ABGELEHNT / UNGUELTIGE GEOMETRIE")
+                                    .strong()
+                                    .size(13.0),
+                            );
+                            ui.label(
+                                RichText::new(sanitize_ui_text(reason))
+                                    .small()
+                                    .color(tk.text_primary),
+                            );
+                        });
+                    ui.add_space(6.0);
+                } else {
+                    if scan_is_fresh {
+                        let (id_bg, id_stroke, id_col, id_txt) = if scan_failed_verdict {
+                            (
+                                tk.error_bg,
+                                tk.accent_primary,
+                                tk.accent_primary,
+                                format!(
+                                    "AKTUELL (NICHT BESTANDEN / FAIL) | Seed {} | ID {}",
+                                    rep.halton_seed,
+                                    rep.scan_identity
+                                        .as_ref()
+                                        .map(|i| {
+                                            let s = i.combined_identity_sha256.as_str();
+                                            &s[..s.len().min(12)]
+                                        })
+                                        .unwrap_or("-")
+                                ),
+                            )
+                        } else if all_live_targets_verified {
+                            (
+                                tk.success_bg,
+                                tk.accent_success,
+                                tk.accent_success,
+                                format!(
+                                    "AKTUELL: Alle {} Toleranz(en) CAD-gebunden (BoundVerified) | Seed {} | ID {}",
+                                    rep.items.len(),
+                                    rep.halton_seed,
+                                    rep.scan_identity
+                                        .as_ref()
+                                        .map(|i| {
+                                            let s = i.combined_identity_sha256.as_str();
+                                            &s[..s.len().min(12)]
+                                        })
+                                        .unwrap_or("-")
+                                ),
+                            )
+                        } else if !failed_bindings.is_empty() {
+                            (
+                                tk.error_bg,
+                                tk.accent_primary,
+                                tk.accent_primary,
+                                format!(
+                                    "AKTUELL (NICHT GEBUNDEN: {} ungueltige Zielbindung(en)!) | Seed {} | ID {}",
+                                    failed_bindings.len(),
+                                    rep.halton_seed,
+                                    rep.scan_identity
+                                        .as_ref()
+                                        .map(|i| {
+                                            let s = i.combined_identity_sha256.as_str();
+                                            &s[..s.len().min(12)]
+                                        })
+                                        .unwrap_or("-")
+                                ),
+                            )
+                        } else {
+                            (
+                                tk.warning_bg,
+                                tk.accent_warning,
+                                tk.accent_warning,
+                                format!(
+                                    "AKTUELL (NICHT freigabefaehig: Vorlage/Override/Ungebunden) | Seed {} | ID {}",
+                                    rep.halton_seed,
+                                    rep.scan_identity
+                                        .as_ref()
+                                        .map(|i| {
+                                            let s = i.combined_identity_sha256.as_str();
+                                            &s[..s.len().min(12)]
+                                        })
+                                        .unwrap_or("-")
+                                ),
+                            )
+                        };
+                        Frame::NONE
+                            .fill(id_bg)
+                            .stroke(Stroke::new(1.0_f32, id_stroke))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(8, 5))
+                            .show(ui, |ui| {
+                                ui.colored_label(id_col, RichText::new(id_txt).small().strong());
+                            });
+                        ui.add_space(5.0);
+                    }
+
+                    // Authoritative Runout-Target & Engineering Verdict Banner (NEVER green on missed target!)
+                    let (v_bg, v_col, v_title) = if scan_failed_verdict {
+                        let title = if !rep.target_runout_met {
                             format!(
-                                "AKTUELL: Alle {} Toleranz(en) CAD-gebunden (BoundVerified) | Seed {} | ID {}",
-                                rep.items.len(),
-                                rep.halton_seed,
-                                rep.scan_identity
-                                    .as_ref()
-                                    .map(|i| {
-                                        let s = i.combined_identity_sha256.as_str();
-                                        &s[..s.len().min(12)]
-                                    })
-                                    .unwrap_or("-")
-                            ),
-                        )
-                    } else if !failed_bindings.is_empty() {
+                                "FAIL — Rundlauf-Ziel verfehlt (P99 {:.2} um > Ziel {:.2} um)",
+                                rep.elastic_p99_runout_um, rep.target_max_runout_um
+                            )
+                        } else {
+                            "FAIL — Toleranz-Scan nicht bestanden".to_string()
+                        };
+                        (tk.error_bg, tk.accent_primary, title)
+                    } else if rep.overall_verdict == OverallEngineeringVerdict::NotVerified {
                         (
-                            tk.error_bg,
-                            tk.accent_primary,
-                            tk.accent_primary,
+                            tk.warning_bg,
+                            tk.accent_warning,
                             format!(
-                                "AKTUELL (NICHT GEBUNDEN: {} ungueltige Zielbindung(en)!) | Seed {} | ID {}",
-                                failed_bindings.len(),
-                                rep.halton_seed,
-                                rep.scan_identity
-                                    .as_ref()
-                                    .map(|i| {
-                                        let s = i.combined_identity_sha256.as_str();
-                                        &s[..s.len().min(12)]
-                                    })
-                                    .unwrap_or("-")
+                                "NICHT VERIFIZIERT (NOT_VERIFIED — explorative Vorlage): P99 {:.2} um <= Ziel {:.2} um",
+                                rep.elastic_p99_runout_um, rep.target_max_runout_um
                             ),
                         )
                     } else {
                         (
-                            tk.warning_bg,
-                            tk.accent_warning,
-                            tk.accent_warning,
+                            tk.success_bg,
+                            tk.accent_success,
                             format!(
-                                "AKTUELL (NICHT freigabefaehig: Vorlage/Override/Ungebunden) | Seed {} | ID {}",
-                                rep.halton_seed,
-                                rep.scan_identity
-                                    .as_ref()
-                                    .map(|i| {
-                                        let s = i.combined_identity_sha256.as_str();
-                                        &s[..s.len().min(12)]
-                                    })
-                                    .unwrap_or("-")
+                                "PASS — Rundlauf-Ziel eingehalten (P99 {:.2} um <= Ziel {:.2} um)",
+                                rep.elastic_p99_runout_um, rep.target_max_runout_um
                             ),
                         )
                     };
                     Frame::NONE
-                        .fill(id_bg)
-                        .stroke(Stroke::new(1.0_f32, id_stroke))
-                        .corner_radius(CornerRadius::same(4))
-                        .inner_margin(Margin::symmetric(8, 5))
+                        .fill(v_bg)
+                        .stroke(Stroke::new(1.4_f32, v_col))
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(Margin::symmetric(10, 6))
                         .show(ui, |ui| {
-                            ui.colored_label(id_col, RichText::new(id_txt).small().strong());
+                            ui.set_width(ui.available_width());
+                            ui.colored_label(v_col, RichText::new(v_title).strong());
+                            if !rep.verdict_reason.trim().is_empty() {
+                                ui.label(
+                                    RichText::new(sanitize_ui_text(&rep.verdict_reason))
+                                        .small()
+                                        .color(tk.text_primary),
+                                );
+                            }
                         });
                     ui.add_space(5.0);
                 }
@@ -1611,9 +1731,9 @@ fn draw_tolerance_scan_tab(
                         ui.end_row();
 
                         ui.strong("Kegel-Traganteil / Reibarbeit:");
-                        let bcol = if rep.cone_edge_loading_risk {
+                        let bcol = if !rep.geometry_valid || rep.cone_edge_loading_risk {
                             tk.accent_primary
-                        } else if scan_is_fresh {
+                        } else if scan_is_fresh && !scan_failed_verdict {
                             tk.accent_success
                         } else {
                             tk.text_muted
@@ -1623,7 +1743,9 @@ fn draw_tolerance_scan_tab(
                             format!(
                                 "{:.1}% {} | {:.0} mJ/Zyklus",
                                 rep.cone_contact_bearing_pct,
-                                if rep.cone_edge_loading_risk {
+                                if !rep.geometry_valid {
+                                    "(abgelehnt)"
+                                } else if rep.cone_edge_loading_risk {
                                     "(Kantentragen)"
                                 } else {
                                     "(OK)"
@@ -1758,22 +1880,23 @@ fn draw_tolerance_scan_tab(
                 } else {
                     tk.disabled_text
                 };
+                let apply_enabled = scan_is_fresh && rep.geometry_valid;
                 let apply_btn = egui::Button::new(
                     RichText::new("GRUEN/UEBERBESTIMMT im Optimierer pruefen ->")
                         .strong()
-                        .color(if scan_is_fresh {
+                        .color(if apply_enabled {
                             Color32::WHITE
                         } else {
                             disabled_txt
                         }),
                 )
-                .fill(if scan_is_fresh {
+                .fill(if apply_enabled {
                     CAD_GREEN
                 } else {
                     disabled_fill
                 })
                 .corner_radius(CornerRadius::same(4));
-                if ui.add_enabled(scan_is_fresh, apply_btn).clicked() {
+                if ui.add_enabled(apply_enabled, apply_btn).clicked() {
                     *action = CalculixLabAction::ApplyTolerancesInOptimizer;
                 }
             } else {
@@ -2726,6 +2849,189 @@ mod tests {
                     assert_eq!(act, CalculixLabAction::None);
                 });
             });
+        }
+    }
+
+    #[test]
+    fn c19c10_calculix_gui_missed_runout_and_empty_part_paint_red_fail() {
+        use crate::ui::theme::{set_active_theme_mode, ThemeMode, ThemeTokens};
+
+        fn collect_colored_texts(out: &egui::FullOutput) -> Vec<(String, Color32)> {
+            fn walk(shape: &egui::epaint::Shape, acc: &mut Vec<(String, Color32)>) {
+                match shape {
+                    egui::epaint::Shape::Text(ts) => {
+                        let col = ts
+                            .override_text_color
+                            .or_else(|| {
+                                ts.galley
+                                    .job
+                                    .sections
+                                    .first()
+                                    .map(|s| s.format.color)
+                                    .filter(|c| *c != Color32::PLACEHOLDER)
+                            })
+                            .unwrap_or(ts.fallback_color);
+                        acc.push((ts.galley.text().to_string(), col));
+                    }
+                    egui::epaint::Shape::Vec(v) => {
+                        for s in v {
+                            walk(s, acc);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut acc = Vec::new();
+            for clipped in &out.shapes {
+                walk(&clipped.shape, &mut acc);
+            }
+            acc
+        }
+
+        set_active_theme_mode(ThemeMode::Light);
+        let tk = ThemeTokens::for_mode(ThemeMode::Light);
+
+        // 1. Empty 0-feature part -> RED rejected banner, ZERO green PASS!
+        {
+            let empty_doc = PartDocument::empty("C19C10_EmptyPart");
+            let mut state = CalculixLabState {
+                active_tab: CalculixSubTab::ToleranceScan360,
+                ..Default::default()
+            };
+            let rep = state.run_tolerance_scan(&empty_doc, None, None);
+            assert!(!rep.geometry_valid);
+            assert_eq!(rep.overall_verdict, OverallEngineeringVerdict::Fail);
+            assert!(!rep.passed);
+
+            let ctx = egui::Context::default();
+            let mut toast = String::new();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(1280.0, 1400.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = ui_calculix_lab(&mut state, ui, &empty_doc, None, None, &mut toast);
+                    });
+                },
+            );
+            let texts = collect_colored_texts(&out);
+            assert!(
+                texts.iter().any(|(t, c)| {
+                    *c == tk.accent_primary && t.contains("ABGELEHNT / UNGUELTIGE GEOMETRIE")
+                }),
+                "Empty part must paint RED rejected geometry banner: {texts:?}"
+            );
+            assert!(
+                !texts
+                    .iter()
+                    .any(|(t, c)| *c == tk.accent_success && t.contains("PASS")),
+                "Empty part must NEVER paint green PASS: {texts:?}"
+            );
+        }
+
+        // 2. Missed runout target (target = 5.0 um on sample_hainbuch_flange -> P99 > 5.0 um)
+        //    -> RED FAIL 'Rundlauf-Ziel verfehlt' banner, ZERO green PASS!
+        {
+            let doc = PartDocument::sample_hainbuch_flange();
+            let out_build = doc.rebuild(0.3);
+            let mut state = CalculixLabState {
+                active_tab: CalculixSubTab::ToleranceScan360,
+                ..Default::default()
+            };
+            state.load_case.target_max_runout_um = 5.0;
+            let rep = state.run_tolerance_scan(&doc, out_build.solid.as_ref(), None);
+            assert!(rep.geometry_valid);
+            assert!(!rep.target_runout_met);
+            assert_eq!(rep.overall_verdict, OverallEngineeringVerdict::Fail);
+            assert!(!rep.passed);
+
+            let ctx = egui::Context::default();
+            let mut toast = String::new();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(1280.0, 1400.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = ui_calculix_lab(
+                            &mut state,
+                            ui,
+                            &doc,
+                            out_build.solid.as_ref(),
+                            None,
+                            &mut toast,
+                        );
+                    });
+                },
+            );
+            let texts = collect_colored_texts(&out);
+            assert!(
+                texts.iter().any(|(t, c)| {
+                    *c == tk.accent_primary && t.contains("FAIL — Rundlauf-Ziel verfehlt")
+                }),
+                "Missed runout target must paint RED 'FAIL — Rundlauf-Ziel verfehlt': {texts:?}"
+            );
+            assert!(
+                !texts
+                    .iter()
+                    .any(|(t, c)| *c == tk.accent_success && t.contains("PASS")),
+                "Missed runout target must NEVER paint green PASS: {texts:?}"
+            );
+        }
+
+        // 3. Positive control: achievable target = 25.0 um -> target_runout_met == true, no FAIL!
+        {
+            let doc = PartDocument::sample_hainbuch_flange();
+            let out_build = doc.rebuild(0.3);
+            let mut state = CalculixLabState {
+                active_tab: CalculixSubTab::ToleranceScan360,
+                ..Default::default()
+            };
+            state.load_case.target_max_runout_um = 25.0;
+            let rep = state.run_tolerance_scan(&doc, out_build.solid.as_ref(), None);
+            assert!(rep.geometry_valid);
+            assert!(rep.target_runout_met);
+            assert_ne!(rep.overall_verdict, OverallEngineeringVerdict::Fail);
+
+            let ctx = egui::Context::default();
+            let mut toast = String::new();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(1280.0, 1400.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = ui_calculix_lab(
+                            &mut state,
+                            ui,
+                            &doc,
+                            out_build.solid.as_ref(),
+                            None,
+                            &mut toast,
+                        );
+                    });
+                },
+            );
+            let texts = collect_colored_texts(&out);
+            assert!(
+                !texts
+                    .iter()
+                    .any(|(t, _)| t.contains("FAIL — Rundlauf-Ziel verfehlt")),
+                "Achievable target must NOT paint missed-runout FAIL banner: {texts:?}"
+            );
         }
     }
 }

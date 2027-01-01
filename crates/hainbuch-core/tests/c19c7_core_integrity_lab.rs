@@ -385,29 +385,29 @@ fn c19c7_extended_api_contracts_version_optimizer_threads_cam_iges_drawing() {
     // 1. Single-source version module (`hainbuch_core::version`)
     use hainbuch_core::version;
     assert_eq!(version::CARGO_VERSION, "19.4.0");
-    assert_eq!(version::CYCLE_TAG, "19C9");
-    assert_eq!(version::CANDIDATE_VERSION, "v19.25.14-Kandidat");
-    assert_eq!(version::display_version_short(), "19.4.0 (19C9)");
+    assert_eq!(version::CYCLE_TAG, "19C10");
+    assert_eq!(version::CANDIDATE_VERSION, "v19.25.15-Kandidat");
+    assert_eq!(version::display_version_short(), "19.4.0 (19C10)");
     assert_eq!(
         version::display_version_long(),
-        "19.4.0 (Zyklus 19C9 / v19.25.14-Kandidat)"
+        "19.4.0 (Zyklus 19C10 / v19.25.15-Kandidat)"
     );
     assert_eq!(
         version::display_version_badge(),
-        "HAINBUCH CAD 19.4.0 (19C9)"
+        "HAINBUCH CAD 19.4.0 (19C10)"
     );
-    assert_eq!(version::display_version_badge_compact(), "HAINBUCH 19C9");
+    assert_eq!(version::display_version_badge_compact(), "HAINBUCH 19C10");
     assert_eq!(
         version::display_version_about_title(),
-        "HAINBUCH CAD v19.4.0 (Zyklus 19C9 / v19.25.14-Kandidat)"
+        "HAINBUCH CAD v19.4.0 (Zyklus 19C10 / v19.25.15-Kandidat)"
     );
     assert_eq!(
         version::display_version_about_subtitle(),
-        "Cargo-Basis: 19.4.0 | Entwicklungsstand: Zyklus 19C9 (nicht veröffentlicht)"
+        "Cargo-Basis: 19.4.0 | Entwicklungsstand: Zyklus 19C10 (nicht veröffentlicht)"
     );
     assert_eq!(
         version::window_title_for_doc(Some("Spannflansch_DN110"), true),
-        "Hainbuch CAD 19.4.0 (19C9) — Spannflansch_DN110 *"
+        "Hainbuch CAD 19.4.0 (19C10) — Spannflansch_DN110 *"
     );
 
     // 2. Auto-balance verified report (`BalancingOptimizationReport`)

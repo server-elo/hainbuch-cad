@@ -991,6 +991,68 @@ struct DragLengthEditState {
     error_msg: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct LengthInputErrorScope {
+    active: bool,
+    errors: Vec<String>,
+}
+
+fn length_input_error_scope_id() -> egui::Id {
+    egui::Id::new("hainbuch_drag_length_error_scope")
+}
+
+/// Starts collecting active `drag_length_mm*` validation errors rendered inside the current panel pass.
+pub fn begin_length_input_error_scope(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            length_input_error_scope_id(),
+            LengthInputErrorScope {
+                active: true,
+                errors: Vec::new(),
+            },
+        );
+    });
+}
+
+/// Records an active `drag_length_mm*` validation error into the current scope (when active).
+pub fn record_length_input_error(ctx: &egui::Context, msg: &str) {
+    if msg.trim().is_empty() {
+        return;
+    }
+    ctx.data_mut(|d| {
+        let scope =
+            d.get_temp_mut_or_default::<LengthInputErrorScope>(length_input_error_scope_id());
+        if scope.active {
+            scope.errors.push(msg.to_string());
+        }
+    });
+}
+
+/// Returns all validation errors recorded so far in the active scope without closing it.
+pub fn active_length_input_errors(ctx: &egui::Context) -> Vec<String> {
+    ctx.data(|d| {
+        d.get_temp::<LengthInputErrorScope>(length_input_error_scope_id())
+            .filter(|s| s.active)
+            .map(|s| s.errors)
+            .unwrap_or_default()
+    })
+}
+
+/// Closes the current validation error scope and returns all recorded active errors.
+pub fn take_length_input_errors(ctx: &egui::Context) -> Vec<String> {
+    ctx.data_mut(|d| {
+        let scope =
+            d.get_temp_mut_or_default::<LengthInputErrorScope>(length_input_error_scope_id());
+        let out = if scope.active {
+            std::mem::take(&mut scope.errors)
+        } else {
+            Vec::new()
+        };
+        scope.active = false;
+        out
+    })
+}
+
 fn validate_drag_length_input_mm(
     raw: &str,
     prefix: &str,
@@ -1217,6 +1279,7 @@ pub fn drag_length_mm_precision(
             }
 
             if let Some(ref err_msg) = state.error_msg {
+                record_length_input_error(ui.ctx(), err_msg);
                 let tk = crate::ui::theme::active_theme_tokens();
                 ui.label(
                     egui::RichText::new(err_msg)

@@ -24,6 +24,12 @@ use std::time::{Duration, Instant};
 
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(60);
 
+static NEXT_PENDING_CMD_UI_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_pending_cmd_ui_id() -> u64 {
+    NEXT_PENDING_CMD_UI_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Ready-to-use industrial 3D curve presets for creating or resetting a `FeatureKind::Sketch3D`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sketch3DCreateMode {
@@ -277,6 +283,12 @@ pub struct PendingFeatureCmd {
     pub preview_tnp_registry: Option<TnpRegistry>,
     pub preview_revision: u64,
     pub preview_error: Option<String>,
+    /// Transient PropertyManager input-validation error (e.g., rejected typed `drag_length_mm` text).
+    /// Blocks OK button, green "gültig" banners, and `commit()` until cleared by valid input.
+    pub active_input_error: Option<String>,
+    /// Unique per-command UI salt preventing stale `egui` text-edit error state from leaking across
+    /// cancelled/restarted pending commands.
+    pub ui_instance_id: u64,
     pub preview_warning: Option<String>,
     pub preview_failure_report: Option<hainbuch_core::failure::GeometryFailureReport>,
     pub preview_elapsed_ms: f64,
@@ -1088,6 +1100,8 @@ impl PendingFeatureCmd {
             preview_tnp_registry: None,
             preview_revision: 500_000,
             preview_error: None,
+            active_input_error: None,
+            ui_instance_id: next_pending_cmd_ui_id(),
             preview_warning: None,
             preview_failure_report: None,
             preview_elapsed_ms: 0.0,
@@ -1163,6 +1177,8 @@ impl PendingFeatureCmd {
             preview_tnp_registry: None,
             preview_revision: 500_000,
             preview_error: None,
+            active_input_error: None,
+            ui_instance_id: next_pending_cmd_ui_id(),
             preview_warning: None,
             preview_failure_report: None,
             preview_elapsed_ms: 0.0,
@@ -1291,6 +1307,8 @@ impl PendingFeatureCmd {
             preview_tnp_registry: None,
             preview_revision: 500_000,
             preview_error: None,
+            active_input_error: None,
+            ui_instance_id: next_pending_cmd_ui_id(),
             preview_warning: None,
             preview_failure_report: None,
             preview_elapsed_ms: 0.0,
@@ -3770,6 +3788,15 @@ impl PendingFeatureCmd {
                 "Feature '{}' abgebrochen (kooperative Stornierung, atomarer Rollback — 0 Aenderungen).",
                 self.name
             ));
+        }
+
+        if let Some(input_err) = self.active_input_error.clone() {
+            self.cancel_preview();
+            return Err(if Self::is_sheet_metal_kind(&self.kind) {
+                format!("Blech ungültig (Eingabefehler): {input_err}")
+            } else {
+                format!("Ungültige Eingabe: {input_err}")
+            });
         }
 
         Self::normalize_edit_recognized_hole_kind(&mut self.kind);

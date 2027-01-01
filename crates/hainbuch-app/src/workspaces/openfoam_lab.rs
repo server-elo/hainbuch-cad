@@ -1004,6 +1004,15 @@ pub fn ui_openfoam_lab(
             }
             _ => quick.overall_verdict,
         };
+        let effective_verified_cfd_score: Option<f64> =
+            if effective_overall_verdict == OpenFoamOverallVerdict::Pass {
+                state
+                    .last_solve_result
+                    .as_ref()
+                    .and_then(|s| s.verified_cfd_score)
+            } else {
+                None
+            };
 
         // Right Column: 4 Strictly Separated Integrity Layers
         let (ov_bg, ov_col, ov_lbl) = match effective_overall_verdict {
@@ -1031,6 +1040,22 @@ pub fn ui_openfoam_lab(
             .show(&mut cols[1], |ui| {
                 ui.set_width(ui.available_width());
                 ui.colored_label(ov_col, RichText::new(ov_lbl).strong());
+                let score_line = match effective_verified_cfd_score {
+                    Some(s) => format!("3D-CFD-Score (verifiziert): {s:.0} / 100"),
+                    None => format!(
+                        "3D-CFD-Score: N/A (NICHT VERIFIZIERT — 3D-Solver nicht konvergiert) | 1D-Screening-Index: {:.0} / 100 (nur Vorabschaetzung)",
+                        quick.screening_index_0_100
+                    ),
+                };
+                ui.label(
+                    RichText::new(score_line)
+                        .small()
+                        .color(if effective_verified_cfd_score.is_some() {
+                            tk.accent_success
+                        } else {
+                            tk.text_primary
+                        }),
+                );
             });
         cols[1].add_space(8.0);
 
@@ -1097,15 +1122,25 @@ pub fn ui_openfoam_lab(
                             RichText::new(sanitize_ui_text(&quick.verdict_de)).strong(),
                         );
                         ui.add_space(4.0);
-                        let frac = (quick.chip_evacuation_score / 100.0).clamp(0.0, 1.0) as f32;
+                        let screening_idx = quick.screening_index_0_100;
+                        let frac = (screening_idx / 100.0).clamp(0.0, 1.0) as f32;
                         ui.add(
                             egui::ProgressBar::new(frac)
                                 .text(format!(
-                                    "1D-Screening-Score: {:.0} / 100",
-                                    quick.chip_evacuation_score
+                                    "1D-Screening-Index (nur Vorabschaetzung, kein 3D-CFD-Score): {:.0} / 100",
+                                    screening_idx
                                 ))
                                 .desired_height(16.0),
                         );
+                        if effective_verified_cfd_score.is_none() {
+                            ui.label(
+                                RichText::new(
+                                    "Verifizierter 3D-CFD-Score: N/A (kein konvergierter 3D-OpenFOAM-Lauf)",
+                                )
+                                .small()
+                                .color(tk.text_muted),
+                            );
+                        }
                     });
 
                 ui.add_space(8.0);
@@ -1625,5 +1660,139 @@ mod tests {
             .expect("live quick evaluation cached");
         assert!(!q.case_suitability.case_export_allowed);
         assert_eq!(q.chip_evacuation_score, 0.0);
+        assert_eq!(q.verified_cfd_score, None);
+    }
+
+    #[test]
+    fn c19c10_openfoam_gui_not_verified_never_claims_verified_score_100() {
+        use hainbuch_core::openfoam::confirm_coolant_passages_for_part;
+        use hainbuch_core::{BasePlane, FeatureKind, PlaneRef};
+        use hainbuch_sketch::Sketch2D;
+
+        let mut doc = PartDocument::empty("C19C10_OpenFoamGuiHonesty");
+        let mut sk = Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, 50.0, 40.0, false);
+        let sk_id = doc.push_feature(
+            "BaseSketch",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "BaseBoss",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let mut sk_b = Sketch2D::new();
+        sk_b.add_circle(0.0, 0.0, 2.5, false);
+        let sk_b_id = doc.push_feature(
+            "BoreSketch",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk_b,
+            },
+        );
+        doc.push_feature(
+            "ThroughBore_D5",
+            FeatureKind::ExtrudeCut {
+                sketch_id: sk_b_id,
+                depth_mm: 20.0,
+                through_all: true,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+
+        let mut state = OpenFoamLabState::default();
+        state.infer_geometry_from_part(&doc);
+        let candidate_ids: Vec<u32> = state
+            .cfg
+            .discovered_candidates
+            .iter()
+            .filter(|c| c.role == CoolantPassageRole::CandidateThroughHoleUnconfirmed)
+            .map(|c| c.face_id)
+            .collect();
+        assert!(
+            !candidate_ids.is_empty(),
+            "ThroughBore_D5 must produce a confirmable coolant passage candidate"
+        );
+        confirm_coolant_passages_for_part(
+            &doc,
+            None,
+            &mut state.cfg,
+            &candidate_ids,
+            Some("c19c10_test"),
+        )
+        .expect("confirm passage");
+        state.fluid_choice = OpenFoamFluidChoice::Emulsion5Pct;
+        state.cfg.supply_pressure_bar = 2.0;
+
+        let ctx = egui::Context::default();
+        let mut toast = String::new();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(1280.0, 1400.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = ui_openfoam_lab(&mut state, ui, &doc, true, 1, None, &mut toast);
+                });
+            },
+        );
+
+        let mut texts = Vec::new();
+        fn collect(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(ts) => out.push(ts.galley.text().to_string()),
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        collect(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in &out.shapes {
+            collect(&clipped.shape, &mut texts);
+        }
+
+        let quick = state.last_quick_result.as_ref().expect("quick result");
+        assert_eq!(quick.overall_verdict, OpenFoamOverallVerdict::NotVerified);
+        assert_eq!(quick.verified_cfd_score, None);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("GESAMT-VERDICT: NOT_VERIFIED")),
+            "NOT_VERIFIED verdict banner must render: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("3D-CFD-Score: N/A")),
+            "NOT_VERIFIED OpenFOAM GUI must explicitly show '3D-CFD-Score: N/A': {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("1D-Screening-Index")),
+            "Layer 1 bar must clearly label '1D-Screening-Index': {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("GESAMT-VERDICT: PASS")),
+            "NOT_VERIFIED OpenFOAM GUI must NEVER show green PASS verdict: {texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.contains("Score: 100/100") || t.contains("Score 100/100")),
+            "NOT_VERIFIED OpenFOAM GUI must NEVER paint misleading 'Score 100/100': {texts:?}"
+        );
     }
 }

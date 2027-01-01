@@ -540,11 +540,11 @@ fn c19c9_bug5_local_calendar_date_and_dn110_a3_a4_hole_table_layout() {
 #[test]
 fn c19c9_ssot_version_metadata_bump() {
     assert_eq!(version::CARGO_VERSION, "19.4.0");
-    assert_eq!(version::CYCLE_TAG, "19C9");
-    assert_eq!(version::CANDIDATE_VERSION, "v19.25.14-Kandidat");
-    assert_eq!(version::display_version_short(), "19.4.0 (19C9)");
+    assert_eq!(version::CYCLE_TAG, "19C10");
+    assert_eq!(version::CANDIDATE_VERSION, "v19.25.15-Kandidat");
+    assert_eq!(version::display_version_short(), "19.4.0 (19C10)");
     assert_eq!(
         version::display_version_long(),
-        "19.4.0 (Zyklus 19C9 / v19.25.14-Kandidat)"
+        "19.4.0 (Zyklus 19C10 / v19.25.15-Kandidat)"
     );
 }

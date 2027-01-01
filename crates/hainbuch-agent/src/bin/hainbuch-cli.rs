@@ -10,12 +10,12 @@
 //!   hainbuch-cli topology <file.hcad|.hcproj> [--faces|--edges] [--planar] [--cylindrical]
 //!   hainbuch-cli render <file.hcad|.hcproj> <out.png> [--preset quad|iso|front|top|right|section_z|section_x] [--width 960] [--height 720] [--annotate-ids] [--no-ssaa]
 //!   hainbuch-cli export <file.hcad|.hcproj|.hcasm|.step|.iges|.stl|.brep> <out.step|.iges|.stl|.3mf|.brep|.obj|.gltf> [--format FMT] [--ap242] [--material MAT] [--deflection MM]
-//!   hainbuch-cli assembly <file.hcasm> [--set-material COMP_ID=MAT]... [--export-step OUT.step] [--export-stl OUT.stl] [--export-bom-csv OUT.csv] [--export-bom-json OUT.json] [--export-mass-report OUT.json] [--export-urdf OUT.urdf] [--save OUT.hcasm] [--lightweight] [--run-nbody-contact] [--contact-mode bonded|frictionless|frictional] [--friction-mu 0.2] [--grid-res 5] [--fixed-body 0] [--loaded-body 1] [--fx 0 --fy -10000 --fz 0] [--pretension 0]
+//!   hainbuch-cli assembly <file.hcasm> [--set-material COMP_ID=MAT]... [--export-step OUT.step] [--export-stl OUT.stl] [--export-bom-csv OUT.csv] [--export-bom-json OUT.json] [--export-mass-report OUT.json] [--export-urdf OUT.urdf] [--save OUT.hcasm] [--lightweight] [--report-only] [--run-nbody-contact] [--contact-mode bonded|frictionless|frictional] [--friction-mu 0.2] [--grid-res 5] [--fixed-body 0] [--loaded-body 1] [--fx 0 --fy -10000 --fz 0] [--pretension 0]
 //!   hainbuch-cli solver-info [--json] [--refresh-probe]
 //!   hainbuch-cli dfm <file.hcad|.hcproj> [--stock-allow 2.0] [--min-wall 1.5] [--min-fillet 0.5] [--report-only]
 //!   hainbuch-cli verify <file.hcad|.hcproj|.step|.iges|.stl|.brep> [--material MAT] [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--vol-tol-pct 1.0] [--min-mass-kg KG] [--max-mass-kg KG] [--balancing-rpm RPM] [--balancing-grade G2_5] [--evidence-graph] [--validation-policy concept_design|industrial_release|safety_critical_production|digital_twin_release] [--coupled-scenario FILE_OR_JSON] [--hmac-key-id ID] [--hmac-secret-env VAR] [--no-watertight-mesh] [--max-mesh-vol-err-pct PCT] [--no-gdt]
-//!   hainbuch-cli tolerance-scan [file.hcad|file.hcproj|file.hcasm] [--mode scan|defeature_preview|export_calculix|run_calculix|full|clamping_curve|monte_carlo_3d] [--rpm 6000] [--draw-force 40000] [--target-runout 10] [--samples 128] [--seed 0] [--calculix-out out.inp] [--run-ccx] [--single-body] [--timeout 120] [--grid-res 8] [--no-defeature] [--json]
-//!   hainbuch-cli openfoam <file.hcad|.hcproj|.step> [--fluid emulsion|oil|air] [--pressure 40] [--rpm 6000] [--gap-um 5] [--seal-len 18] [--bore-count N] [--bore-dia MM] [--bore-len MM] [--bore-roughness-um 3.2] [--confirm-passage-face ID]... [--expected-brep-sha256 SHA256] [--confirmed-by NAME] [--export-dir <dir>] [--run-solver] [--timeout 300] [--no-defeature] [--json]
+//!   hainbuch-cli tolerance-scan <file.hcad|file.hcproj|file.hcasm> [--mode scan|defeature_preview|export_calculix|run_calculix|full|clamping_curve|monte_carlo_3d] [--rpm 6000] [--draw-force 40000] [--target-runout 10] [--samples 128] [--seed 0] [--calculix-out out.inp] [--run-ccx] [--single-body] [--timeout 120] [--grid-res 8] [--no-defeature] [--json]
+//!   hainbuch-cli openfoam <file.hcad|.hcproj|.step> [--fluid emulsion|oil|air] [--pressure 40] [--rpm 6000] [--gap-um 5] [--seal-len 18] [--bore-count N] [--bore-dia MM] [--bore-len MM] [--bore-roughness-um 3.2] [--confirm-passage-face ID]... [--expected-brep-sha256 SHA256] [--confirmed-by NAME] [--export-dir <dir>] [--run-solver] [--screening-only] [--report-only] [--timeout 300] [--no-defeature] [--json]
 //!   hainbuch-cli optimize <file.hcad|.hcproj> <auto-balance|add-kss|apply-tolerances|tune|snapshot|workholding-multifidelity> [--rpm 6000] [--axis Y] [--target-grade G2_5] [--out <out.hcad>] [--count 6] [--dia 5] [--bcd 95] [--depth 25] [--seed 0] [--confirm-spec SPEC_ID] [--material <mat>] [--param K=V] [--dry-run] [--json]
 //!   hainbuch-cli featureworks <file.hcad|.hcproj|.step|.iges|.brep|.stl>
 //!   hainbuch-cli cam <file.hcad|.hcproj> [--controller fanuc|siemens_840d|heidenhain] [--out <file.nc|.mpf|.h>] [--stock-allow 2.0] [--stepdown 6.0] [--adaptive-trochoidal]
@@ -599,8 +599,8 @@ const SPEC_VERIFY: CommandSpec = CommandSpec {
 
 const SPEC_TOLERANCE_SCAN: CommandSpec = CommandSpec {
     name: "tolerance-scan",
-    usage: "hainbuch-cli tolerance-scan [file.hcad|file.hcproj|file.hcasm] [--mode scan|defeature_preview|export_calculix|run_calculix|full|clamping_curve|monte_carlo_3d] [--rpm 6000] [--draw-force 40000] [--target-runout 10] [--samples 128] [--seed 0] [--calculix-out out.inp] [--run-ccx] [--refresh-probe] [--single-body] [--timeout 120] [--grid-res 8] [--no-defeature] [--json]",
-    min_positionals: 0,
+    usage: "hainbuch-cli tolerance-scan <file.hcad|file.hcproj|file.hcasm> [--mode scan|defeature_preview|export_calculix|run_calculix|full|clamping_curve|monte_carlo_3d] [--rpm 6000] [--draw-force 40000] [--target-runout 10] [--samples 128] [--seed 0] [--calculix-out out.inp] [--run-ccx] [--refresh-probe] [--single-body] [--timeout 120] [--grid-res 8] [--no-defeature] [--json]",
+    min_positionals: 1,
     max_positionals: 1,
     flags: &[
         FlagSpec::val("--mode"),
@@ -622,7 +622,7 @@ const SPEC_TOLERANCE_SCAN: CommandSpec = CommandSpec {
 
 const SPEC_OPENFOAM: CommandSpec = CommandSpec {
     name: "openfoam",
-    usage: "hainbuch-cli openfoam <file.hcad|.hcproj|.step> [--fluid emulsion|oil|air] [--pressure 40] [--rpm 6000] [--gap-um 5] [--seal-len 18] [--bore-count N] [--bore-dia MM] [--bore-len MM] [--bore-roughness-um 3.2] [--confirm-passage-face ID]... [--expected-brep-sha256 SHA256] [--confirmed-by NAME] [--export-dir <dir>] [--run-solver] [--timeout 300] [--no-defeature] [--json]",
+    usage: "hainbuch-cli openfoam <file.hcad|.hcproj|.step> [--fluid emulsion|oil|air] [--pressure 40] [--rpm 6000] [--gap-um 5] [--seal-len 18] [--bore-count N] [--bore-dia MM] [--bore-len MM] [--bore-roughness-um 3.2] [--confirm-passage-face ID]... [--expected-brep-sha256 SHA256] [--confirmed-by NAME] [--export-dir <dir>] [--run-solver] [--screening-only] [--report-only] [--timeout 300] [--no-defeature] [--json]",
     min_positionals: 1,
     max_positionals: 1,
     flags: &[
@@ -641,6 +641,8 @@ const SPEC_OPENFOAM: CommandSpec = CommandSpec {
         FlagSpec::num("--timeout"),
         FlagSpec::val("--export-dir"),
         FlagSpec::bool("--run-solver"),
+        FlagSpec::bool("--screening-only"),
+        FlagSpec::bool("--report-only"),
         FlagSpec::bool("--no-defeature"),
         FlagSpec::bool("--json"),
     ],
@@ -759,7 +761,7 @@ const SPEC_DRAWING: CommandSpec = CommandSpec {
 
 const SPEC_ASSEMBLY: CommandSpec = CommandSpec {
     name: "assembly",
-    usage: "hainbuch-cli assembly <file.hcasm> [--set-material COMP_ID=MAT]... [--export-step OUT.step] [--export-stl OUT.stl] [--export-bom-csv OUT.csv] [--export-bom-json OUT.json] [--export-mass-report OUT.json] [--export-urdf OUT.urdf] [--save OUT.hcasm] [--lightweight] [--run-nbody-contact] [--contact-mode bonded|frictionless|frictional] [--friction-mu 0.2] [--grid-res 5] [--fixed-body 0] [--loaded-body 1] [--fx 0] [--fy -10000] [--fz 0] [--pretension 0]",
+    usage: "hainbuch-cli assembly <file.hcasm> [--set-material COMP_ID=MAT]... [--export-step OUT.step] [--export-stl OUT.stl] [--export-bom-csv OUT.csv] [--export-bom-json OUT.json] [--export-mass-report OUT.json] [--export-urdf OUT.urdf] [--save OUT.hcasm] [--lightweight] [--report-only] [--run-nbody-contact] [--contact-mode bonded|frictionless|frictional] [--friction-mu 0.2] [--grid-res 5] [--fixed-body 0] [--loaded-body 1] [--fx 0] [--fy -10000] [--fz 0] [--pretension 0]",
     min_positionals: 1,
     max_positionals: 1,
     flags: &[
@@ -772,6 +774,7 @@ const SPEC_ASSEMBLY: CommandSpec = CommandSpec {
         FlagSpec::val("--export-urdf"),
         FlagSpec::val("--save"),
         FlagSpec::bool("--lightweight"),
+        FlagSpec::bool("--report-only"),
         FlagSpec::bool("--run-nbody-contact"),
         FlagSpec::val("--contact-mode"),
         FlagSpec::num("--friction-mu"),
@@ -1113,6 +1116,17 @@ fn evaluate_solver_tool_exit_code(res: &ToolResult) -> ExitCode {
     if res.payload.get("passed").and_then(Value::as_bool) == Some(false) {
         return ExitCode::FAILURE;
     }
+    if res
+        .payload
+        .get("target_runout_met")
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        return ExitCode::FAILURE;
+    }
+    if res.payload.get("geometry_valid").and_then(Value::as_bool) == Some(false) {
+        return ExitCode::FAILURE;
+    }
     if res.payload.get("deck_valid").and_then(Value::as_bool) == Some(false) {
         return ExitCode::FAILURE;
     }
@@ -1167,6 +1181,86 @@ fn evaluate_solver_tool_exit_code(res: &ToolResult) -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+fn finalize_cli_openfoam_result(
+    mut res: ToolResult,
+    screening_only: bool,
+) -> (ToolResult, ExitCode) {
+    if res.is_error {
+        if let Some(obj) = res.payload.as_object_mut() {
+            obj.insert("ok".into(), json!(false));
+            obj.insert("transport_ok".into(), json!(false));
+            obj.insert("verified".into(), json!(false));
+            obj.insert("screening_only".into(), json!(screening_only));
+        }
+        return (res, ExitCode::FAILURE);
+    }
+    let solver_base_ok = evaluate_solver_tool_exit_code(&res) == ExitCode::SUCCESS;
+    let verdict = res
+        .payload
+        .get("overall_verdict")
+        .and_then(Value::as_str)
+        .and_then(OverallEngineeringVerdict::from_wire_str);
+    let solver_outcome = res
+        .payload
+        .get("solver_outcome")
+        .and_then(Value::as_str)
+        .unwrap_or("NOT_RUN");
+    let is_verified_pass = solver_base_ok
+        && matches!(verdict, Some(OverallEngineeringVerdict::Pass))
+        && solver_outcome == "COMPLETED";
+    let is_screening_opt_in_ok = screening_only
+        && solver_base_ok
+        && matches!(verdict, Some(OverallEngineeringVerdict::NotVerified))
+        && solver_outcome == "NOT_RUN";
+
+    let (ok_val, exit_code) = if is_verified_pass || is_screening_opt_in_ok {
+        (true, ExitCode::SUCCESS)
+    } else {
+        (false, ExitCode::FAILURE)
+    };
+
+    if let Some(obj) = res.payload.as_object_mut() {
+        obj.insert("transport_ok".into(), json!(true));
+        obj.insert("verified".into(), json!(is_verified_pass));
+        obj.insert("screening_only".into(), json!(screening_only));
+        obj.insert("ok".into(), json!(ok_val));
+    }
+    (res, exit_code)
+}
+
+fn finalize_cli_assembly_result(mut res: ToolResult, report_only: bool) -> (ToolResult, ExitCode) {
+    if evaluate_standard_exit_code(&res) != ExitCode::SUCCESS {
+        return (res, ExitCode::FAILURE);
+    }
+    let collision_count = res
+        .payload
+        .get("collision_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if collision_count > 0 {
+        if let Some(obj) = res.payload.as_object_mut() {
+            obj.insert("transport_ok".into(), json!(true));
+            obj.insert("passed".into(), json!(false));
+            obj.insert(
+                "overall_verdict".into(),
+                json!(OverallEngineeringVerdict::Fail),
+            );
+            obj.insert("report_only".into(), json!(report_only));
+            if !report_only {
+                obj.insert("ok".into(), json!(false));
+            }
+        }
+        let code = if report_only {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+        (res, code)
+    } else {
+        (res, ExitCode::SUCCESS)
+    }
 }
 
 fn evaluate_verify_exit_code(res: &ToolResult) -> ExitCode {
@@ -1663,23 +1757,48 @@ fn format_mesher_human(mesher_used: &str) -> String {
 }
 
 fn human_verdict_prefix(payload: &Value, is_error: bool, exit_code: ExitCode) -> &'static str {
-    let ov = payload
-        .get("overall_verdict")
-        .and_then(Value::as_str)
-        .and_then(OverallEngineeringVerdict::from_wire_str);
     if is_error {
         return "GEHT NICHT (FAIL)";
     }
-    if exit_code == ExitCode::SUCCESS {
-        if matches!(ov, Some(OverallEngineeringVerdict::NotVerified)) {
-            "NICHT VERIFIZIERT"
+    if let Some(ov_str) = payload.get("overall_verdict").and_then(Value::as_str) {
+        if let Some(ov) = OverallEngineeringVerdict::from_wire_str(ov_str) {
+            match ov {
+                OverallEngineeringVerdict::Fail | OverallEngineeringVerdict::ReleaseBlocked => {
+                    return "GEHT NICHT (FAIL)";
+                }
+                OverallEngineeringVerdict::NotVerified => {
+                    return "NICHT VERIFIZIERT";
+                }
+                OverallEngineeringVerdict::Pass => {}
+            }
         } else {
-            "GEHT (PASS)"
+            let up = ov_str.trim().to_ascii_uppercase();
+            if matches!(
+                up.as_str(),
+                "FAIL" | "RELEASE_BLOCKED" | "BLOCKED" | "REJECTED"
+            ) {
+                return "GEHT NICHT (FAIL)";
+            }
+            if matches!(up.as_str(), "NOT_VERIFIED" | "UNVERIFIED") {
+                return "NICHT VERIFIZIERT";
+            }
         }
-    } else if matches!(ov, Some(OverallEngineeringVerdict::NotVerified)) {
-        "NICHT VERIFIZIERT"
-    } else {
+    }
+    if payload.get("blocking_failed").and_then(Value::as_bool) == Some(true)
+        || payload.get("passed").and_then(Value::as_bool) == Some(false)
+        || payload.get("target_runout_met").and_then(Value::as_bool) == Some(false)
+        || payload
+            .get("collision_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            > 0
+    {
+        return "GEHT NICHT (FAIL)";
+    }
+    if exit_code != ExitCode::SUCCESS {
         "GEHT NICHT (FAIL)"
+    } else {
+        "GEHT (PASS)"
     }
 }
 
@@ -2215,12 +2334,55 @@ fn print_human_summary(cmd: &str, res: &ToolResult, exit_code: ExitCode) {
                 .get("all_materials_verified")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let collision_count = p
+                .get("collision_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let min_clear = p
+                .get("min_clearance_mm")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite());
             println!("{verdict} — {cmd_label}: {}", sanitize_human_text(name, 72));
             println!(
                 "Umfang     : {comps} Komponenten | Masse: {} | Werkstoffe verifiziert: {}",
                 format_mass_human(p),
                 if all_mat { "ja" } else { "nein" }
             );
+            if let Some(mc) = min_clear {
+                println!("Kollisionen: {collision_count} | Min. Spalt: {mc:.3} mm");
+            } else {
+                println!("Kollisionen: {collision_count}");
+            }
+            if collision_count > 0 {
+                if let Some(cols) = p.get("collisions").and_then(Value::as_array) {
+                    let pairs: Vec<String> = cols
+                        .iter()
+                        .take(4)
+                        .map(|c| {
+                            let a = c
+                                .get("comp_a_name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("KompA");
+                            let b = c
+                                .get("comp_b_name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("KompB");
+                            let vol = c
+                                .get("interference_volume_mm3")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(0.0);
+                            format!(
+                                "{} <-> {} ({vol:.1} mm3)",
+                                sanitize_human_text(a, 28),
+                                sanitize_human_text(b, 28)
+                            )
+                        })
+                        .collect();
+                    if !pairs.is_empty() {
+                        println!("Paare      : {}", pairs.join(", "));
+                    }
+                }
+            }
             println!("Hinweis: --json zeigt alle technischen Rohdaten.");
         }
         "heal" | "direct-edit" => {
@@ -2902,7 +3064,18 @@ fn run_batch_command(script_path: &str, args: &[String], ws_root: Option<PathBuf
 }
 
 fn run_tolerance_scan_parsed(parsed: &ParsedArgs, ws_root: Option<PathBuf>) -> ToolResult {
-    let file_arg = parsed.positionals.first().map(String::as_str);
+    let Some(path) = parsed.positionals.first().map(String::as_str) else {
+        return ToolResult::err(
+            format!(
+                "Missing required input file for 'tolerance-scan'. Usage: {}",
+                SPEC_TOLERANCE_SCAN.usage
+            ),
+            json!({
+                "command": "tolerance-scan",
+                "usage": SPEC_TOLERANCE_SCAN.usage,
+            }),
+        );
+    };
 
     let rpm = match parsed.f64_non_negative("--rpm") {
         Ok(v) => v,
@@ -2957,20 +3130,12 @@ fn run_tolerance_scan_parsed(parsed: &ParsedArgs, ws_root: Option<PathBuf>) -> T
         (None, false) => "scan",
     };
 
-    let mut sess = if let Some(path) = file_arg {
-        match open_session(path, ws_root) {
-            Ok(s) => s,
-            Err(e) => return e,
-        }
-    } else {
-        let mut s = AgentSession::new_sample_flange();
-        if let Some(root) = ws_root {
-            s.set_workspace_root(Some(root));
-        }
-        s
+    let mut sess = match open_session(path, ws_root) {
+        Ok(s) => s,
+        Err(e) => return e,
     };
 
-    let is_hcasm = file_arg.is_some_and(|p| p.to_ascii_lowercase().ends_with(".hcasm"));
+    let is_hcasm = path.to_ascii_lowercase().ends_with(".hcasm");
     let mut scan_args = json!({
         "mode": mode,
         "auto_defeature": !parsed.has("--no-defeature"),
@@ -3276,9 +3441,23 @@ fn print_openfoam_human(payload: &Value, verdict_badge: &str) {
         .get("windage_power_loss_w")
         .and_then(|v| v.as_f64())
         .unwrap_or(0.0);
-    let score = quick
-        .get("chip_evacuation_score")
+    let verified_cfd_score = root
+        .get("verified_cfd_score")
+        .or_else(|| report.get("verified_cfd_score"))
+        .or_else(|| quick.get("verified_cfd_score"))
+        .or_else(|| {
+            root.get("solve_result")
+                .and_then(|s| s.get("verified_cfd_score"))
+        })
         .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite());
+    let screening_idx = root
+        .get("screening_index_0_100")
+        .or_else(|| report.get("screening_index_0_100"))
+        .or_else(|| quick.get("screening_index_0_100"))
+        .or_else(|| quick.get("chip_evacuation_score"))
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
         .unwrap_or(0.0);
 
     println!(
@@ -3335,9 +3514,26 @@ fn print_openfoam_human(payload: &Value, verdict_badge: &str) {
         println!("Layer 3 (Case) : export_allowed={exp_ok} | launch_allowed={launch_ok} | geometry_bound={geom_ok}");
     }
     println!(
-        "KSS / Spalt    : {} @ {p_bar:.1} bar, {rpm:.0} rpm | v_jet={v_jet:.1} m/s, Q={flow:.1} l/min, Re={re:.0} | Leck={leak:.1} ml/min | Wind={wind_w:.0} W | Score={score:.0}/100",
+        "KSS / Spalt    : {} @ {p_bar:.1} bar, {rpm:.0} rpm | v_jet={v_jet:.1} m/s, Q={flow:.1} l/min, Re={re:.0} | Leck={leak:.1} ml/min | Wind={wind_w:.0} W",
         sanitize_human_text(fluid, 24)
     );
+    if overall_verdict.eq_ignore_ascii_case("PASS") {
+        if let Some(vs) = verified_cfd_score {
+            println!("3D-CFD-Score   : {vs:.0}/100 (verifiziert)");
+        } else {
+            println!("3D-CFD-Score   : N/A | 1D-Screening-Index: {screening_idx:.0}/100 (nur Vorabschaetzung)");
+        }
+    } else {
+        let solver_note = match solver_outcome {
+            "FAILED" => "Solver fehlgeschlagen",
+            "SOLVER_NOT_INSTALLED" => "Solver nicht installiert",
+            "BLOCKED_BEFORE_EXPORT" => "Export gesperrt",
+            _ => "Solver nicht gelaufen",
+        };
+        println!(
+            "3D-CFD-Score   : N/A ({solver_note}) | 1D-Screening-Index: {screening_idx:.0}/100 (nur Vorabschaetzung)"
+        );
+    }
     if let Some(case_dir) = report
         .get("case_dir")
         .or_else(|| root.get("case_dir"))
@@ -3547,11 +3743,23 @@ fn run_optimize_parsed(parsed: &ParsedArgs, ws_root: Option<PathBuf>) -> ToolRes
         Err(e) => return e,
     };
 
-    if let Some(out_p) = out_path {
-        if let Err(e) = sess.resolve_sandboxed_output_path(out_p) {
-            return ToolResult::err(e, json!({ "out": out_p }));
+    let resolved_input_path = sess.resolve_sandboxed_path(file).ok();
+    let canon_input_path = resolved_input_path
+        .as_deref()
+        .and_then(|p| std::fs::canonicalize(p).ok());
+    let input_sha256 = resolved_input_path
+        .as_deref()
+        .and_then(|p| std::fs::read(p).ok())
+        .map(|bytes| hainbuch_core::drawing::sha256_hex(&bytes));
+
+    let resolved_out_path = if let Some(out_p) = out_path {
+        match sess.resolve_sandboxed_output_path(out_p) {
+            Ok(p) => Some(p),
+            Err(e) => return ToolResult::err(e, json!({ "out": out_p })),
         }
-    }
+    } else {
+        None
+    };
 
     if action == "tune_parameters" && !param_map.is_empty() {
         let valid_params: Vec<String> =
@@ -3658,30 +3866,140 @@ fn run_optimize_parsed(parsed: &ParsedArgs, ws_root: Option<PathBuf>) -> ToolRes
         return res;
     }
 
+    let committed = res
+        .payload
+        .get("committed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let res_ok = res
+        .payload
+        .get("ok")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let already_balanced = res
+        .payload
+        .get("already_balanced")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let balance_verified_ok = if action == "auto_balance" {
+        res.payload.get("target_achieved").and_then(Value::as_bool) == Some(true)
+            && res.payload.get("verify_clean").and_then(Value::as_bool) == Some(true)
+    } else {
+        true
+    };
+
+    let mut persisted_to_disk = false;
+    let mut saved_to: Option<String> = None;
+    let mut saved_bytes: Option<u64> = None;
+    let mut input_modified_in_place = false;
+    let mut content_changed_vs_input: Option<bool> = None;
+    let mut output_not_written_reason: Option<String> = None;
+    let mut no_op_nothing_saved = false;
+
     if let Some(out_p) = out_path {
-        let committed = res
-            .payload
-            .get("committed")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let res_ok = res
-            .payload
-            .get("ok")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let balance_verified_ok = if action == "auto_balance" {
-            res.payload.get("target_achieved").and_then(Value::as_bool) == Some(true)
-                && res.payload.get("verify_clean").and_then(Value::as_bool) == Some(true)
-        } else {
-            true
-        };
-        if !dry_run && committed && res_ok && balance_verified_ok {
-            let save_res = sess.call_tool("cad_save", &json!({ "path": out_p }));
-            if save_res.is_error {
-                return save_res;
+        if !dry_run {
+            if committed && res_ok && balance_verified_ok {
+                let save_res = sess.call_tool("cad_save", &json!({ "path": out_p }));
+                if save_res.is_error {
+                    return save_res;
+                }
+                let verify_path = resolved_out_path
+                    .as_deref()
+                    .unwrap_or_else(|| Path::new(out_p));
+                match std::fs::read(verify_path) {
+                    Ok(written_bytes) if !written_bytes.is_empty() => {
+                        let written_sha = hainbuch_core::drawing::sha256_hex(&written_bytes);
+                        persisted_to_disk = true;
+                        saved_to = Some(out_p.to_string());
+                        saved_bytes = Some(written_bytes.len() as u64);
+                        input_modified_in_place = canon_input_path.is_some()
+                            && std::fs::canonicalize(verify_path).ok() == canon_input_path;
+                        content_changed_vs_input =
+                            input_sha256.as_ref().map(|in_h| in_h != &written_sha);
+                    }
+                    Ok(_) => {
+                        return ToolResult::err(
+                            format!("Ausgabedatei '{out_p}' ist nach dem Speichern leer (0 Bytes)"),
+                            json!({
+                                "action": action,
+                                "out": out_p,
+                                "persisted_to_disk": false,
+                                "saved_to": Value::Null,
+                                "saved_bytes": Value::Null,
+                                "input_modified_in_place": false,
+                                "content_changed_vs_input": Value::Null,
+                            }),
+                        );
+                    }
+                    Err(e) => {
+                        return ToolResult::err(
+                            format!(
+                                "Ausgabedatei '{out_p}' konnte nach dem Speichern nicht verifiziert werden: {e}"
+                            ),
+                            json!({
+                                "action": action,
+                                "out": out_p,
+                                "persisted_to_disk": false,
+                                "saved_to": Value::Null,
+                                "saved_bytes": Value::Null,
+                                "input_modified_in_place": false,
+                                "content_changed_vs_input": Value::Null,
+                            }),
+                        );
+                    }
+                }
+            } else {
+                let reason = if action == "apply_tolerances" && confirmed_specs.is_empty() {
+                    format!(
+                        "Ausgabedatei '{out_p}' wurde NICHT erstellt: Aenderung erfordert '--confirm-spec <SPEC_ID>' (oder '--dry-run' fuer reine Vorschau)"
+                    )
+                } else if action == "workholding_multifidelity" && !commit_best {
+                    format!(
+                        "Ausgabedatei '{out_p}' wurde NICHT erstellt: Uebernahme erfordert '--commit-best' (oder '--dry-run' fuer reine Vorschau)"
+                    )
+                } else if action == "auto_balance" && already_balanced {
+                    no_op_nothing_saved = true;
+                    format!(
+                        "Keine Aenderung erforderlich (Bauteil ist bereits ausgewuchtet) — Ausgabedatei '{out_p}' wurde NICHT erzeugt"
+                    )
+                } else if action == "snapshot" {
+                    format!(
+                        "Ausgabedatei '{out_p}' wurde NICHT erstellt: Aktion 'snapshot' ist rein lesend"
+                    )
+                } else {
+                    format!(
+                        "Ausgabedatei '{out_p}' wurde NICHT erstellt: Optimierung wurde nicht uebernommen (committed=false)"
+                    )
+                };
+                output_not_written_reason = Some(reason);
             }
-            if let Some(obj) = res.payload.as_object_mut() {
-                obj.insert("saved_to".into(), json!(out_p));
+        }
+    }
+
+    if let Some(obj) = res.payload.as_object_mut() {
+        obj.insert("persisted_to_disk".into(), json!(persisted_to_disk));
+        obj.insert("saved_to".into(), json!(saved_to));
+        obj.insert("saved_bytes".into(), json!(saved_bytes));
+        obj.insert(
+            "input_modified_in_place".into(),
+            json!(input_modified_in_place),
+        );
+        obj.insert(
+            "content_changed_vs_input".into(),
+            json!(content_changed_vs_input),
+        );
+        if no_op_nothing_saved {
+            obj.insert("no_op_nothing_saved".into(), json!(true));
+        }
+        if let Some(ref reason) = output_not_written_reason {
+            obj.insert("ok".into(), json!(false));
+            obj.insert("output_not_written_reason".into(), json!(reason));
+            let has_reasons = obj
+                .get("failure_reasons")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            if !has_reasons {
+                obj.insert("failure_reasons".into(), json!([reason]));
             }
         }
     }
@@ -3728,6 +4046,12 @@ fn print_optimize_human(payload: &Value, verdict_badge: &str) {
             .unwrap_or(0);
         println!("{verdict_badge} — Optimierung (Snapshot)");
         println!("Kennwerte  : Masse {mass:.3} kg | Wuchtguete G={g:.3} mm/s ({grade}) | KSS {kss:.1} l/min | PMI GD&T={gdt}");
+        if let Some(reason) = payload
+            .get("output_not_written_reason")
+            .and_then(|v| v.as_str())
+        {
+            println!("Ursache    : {}", sanitize_human_text(reason, 150));
+        }
         println!("Hinweis: --json zeigt alle technischen Rohdaten.");
         return;
     }
@@ -3752,6 +4076,17 @@ fn print_optimize_human(payload: &Value, verdict_badge: &str) {
         .get("committed")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let already_balanced = payload
+        .get("already_balanced")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let persisted = payload
+        .get("persisted_to_disk")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let out_reason = payload
+        .get("output_not_written_reason")
+        .and_then(|v| v.as_str());
     println!(
         "{verdict_badge} — Optimierung: {} (angewendet={applied}, uebernommen={committed}, vorschau={dry_run})",
         sanitize_human_text(name, 48)
@@ -3775,16 +4110,44 @@ fn print_optimize_human(payload: &Value, verdict_badge: &str) {
             .unwrap_or(0.0);
         println!("Aenderung  : Masse {m0:.3} -> {m1:.3} kg | Wucht G={g0:.3} -> {g1:.3} mm/s");
     }
-    if let Some(reason) = payload
-        .get("failure_reasons")
-        .and_then(|v| v.as_array())
-        .and_then(|a| a.first())
-        .and_then(|v| v.as_str())
-    {
-        println!("Ursache    : {}", sanitize_human_text(reason, 140));
+    if let Some(reason) = out_reason.or_else(|| {
+        payload
+            .get("failure_reasons")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_str())
+    }) {
+        println!("Ursache    : {}", sanitize_human_text(reason, 150));
     }
-    if let Some(saved) = payload.get("saved_to").and_then(|v| v.as_str()) {
-        println!("Gespeichert: {}", sanitize_human_text(saved, 100));
+    if persisted {
+        if let Some(saved) = payload.get("saved_to").and_then(|v| v.as_str()) {
+            let bytes = payload
+                .get("saved_bytes")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let change_txt = match payload
+                .get("content_changed_vs_input")
+                .and_then(|v| v.as_bool())
+            {
+                Some(true) => "Datei geaendert",
+                Some(false) => "Inhalt unveraendert",
+                None => "geschrieben",
+            };
+            println!(
+                "Gespeichert: {} ({bytes} Bytes, {change_txt})",
+                sanitize_human_text(saved, 90)
+            );
+        }
+    } else if out_reason.is_some() {
+        println!("Datei      : NICHT erstellt (0 Bytes auf Datentraeger geschrieben)");
+    } else if dry_run {
+        println!("Datei      : Vorschau (--dry-run) — NICHT auf Datentraeger gespeichert");
+    } else if committed {
+        println!("Datei      : NICHT auf Datentraeger gespeichert (nur im Arbeitsspeicher — '--out <datei.hcad>' angeben)");
+    } else if already_balanced {
+        println!("Datei      : Keine Aenderung erforderlich (bereits ausgewuchtet) — NICHT auf Datentraeger gespeichert");
+    } else {
+        println!("Datei      : NICHT auf Datentraeger gespeichert (keine Aenderung uebernommen)");
     }
     println!("Hinweis: --json zeigt alle technischen Rohdaten.");
 }
@@ -3797,17 +4160,42 @@ fn print_tolerance_scan_human(payload: &Value, verdict_badge: &str) {
     let scan_obj = payload.get("scan_report").unwrap_or(payload);
     let name = scan_obj
         .get("assembly_name")
+        .or_else(|| payload.get("part_name"))
         .and_then(|v| v.as_str())
         .unwrap_or("Bauteil");
     let n_samples = scan_obj
         .get("sample_count")
+        .or_else(|| payload.get("sample_count"))
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
     println!(
         "{verdict_badge} — Toleranz-Scan ({}, Modus={mode}, {n_samples} Stichproben)",
         sanitize_human_text(name, 48)
     );
-    if scan_obj.get("items").and_then(|v| v.as_array()).is_some() {
+    if mode == "monte_carlo_3d" {
+        let p9973 = payload
+            .get("p9973_tir_um")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let target_um = payload
+            .get("target_max_runout_um")
+            .or_else(|| payload.get("target_max_tir_um"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let met = payload
+            .get("target_runout_met")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let cpk = payload.get("cpk").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let min_cpk = payload
+            .get("min_required_cpk")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.33);
+        let miss = if !met { " -> ZIEL VERFEHLT" } else { "" };
+        println!(
+            "Monte-Carlo: Rundlauf P99.73: {p9973:.2} um (Ziel: <= {target_um:.2} um){miss} | Cpk: {cpk:.2} (min {min_cpk:.2})"
+        );
+    } else if scan_obj.get("items").and_then(|v| v.as_array()).is_some() {
         let f_rad_kn = scan_obj
             .get("effective_radial_clamping_force_n")
             .and_then(|v| v.as_f64())
@@ -3817,6 +4205,15 @@ fn print_tolerance_scan_human(payload: &Value, verdict_badge: &str) {
             .get("elastic_p99_runout_um")
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0);
+        let target_um = scan_obj
+            .get("target_max_runout_um")
+            .or_else(|| payload.get("target_max_runout_um"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let target_met = scan_obj
+            .get("target_runout_met")
+            .or_else(|| payload.get("target_runout_met"))
+            .and_then(|v| v.as_bool());
         let bolt_sf = scan_obj
             .get("bolt_lift_off_safety_factor")
             .and_then(|v| v.as_f64())
@@ -3825,9 +4222,34 @@ fn print_tolerance_scan_human(payload: &Value, verdict_badge: &str) {
             .get("total_safe_cost_saving_pct")
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0);
-        println!(
-            "Spannkraft : {f_rad_kn:.1} kN radial | Rundlauf P99: {elastic_p99:.2} um | Schraub-SF: {bolt_sf:.2} | Sparpotenzial: {savings:.0}%"
-        );
+        if target_met == Some(false) && target_um > 0.0 {
+            println!(
+                "Spannkraft : {f_rad_kn:.1} kN radial | Rundlauf P99: {elastic_p99:.2} um (Ziel: <= {target_um:.2} um) -> ZIEL VERFEHLT | Schraub-SF: {bolt_sf:.2}"
+            );
+        } else if target_um > 0.0 {
+            println!(
+                "Spannkraft : {f_rad_kn:.1} kN radial | Rundlauf P99: {elastic_p99:.2} um (Ziel: <= {target_um:.2} um) | Schraub-SF: {bolt_sf:.2} | Sparpotenzial: {savings:.0}%"
+            );
+        } else {
+            println!(
+                "Spannkraft : {f_rad_kn:.1} kN radial | Rundlauf P99: {elastic_p99:.2} um | Schraub-SF: {bolt_sf:.2} | Sparpotenzial: {savings:.0}%"
+            );
+        }
+    }
+    if let Some(reason) = scan_obj
+        .get("verdict_reason")
+        .or_else(|| payload.get("verdict_reason"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        let target_missed = scan_obj
+            .get("target_runout_met")
+            .or_else(|| payload.get("target_runout_met"))
+            .and_then(|v| v.as_bool())
+            == Some(false);
+        if verdict_badge != "GEHT (PASS)" || target_missed {
+            println!("Ursache    : {}", sanitize_human_text(reason, 160));
+        }
     }
     let ccx_obj = payload
         .get("export_report")
@@ -4499,12 +4921,12 @@ fn print_usage() {
            topology <file.hcad|.hcproj> [--faces|--edges] [--planar] [--cylindrical] [--circular] [--limit N]\n  \
            render <file.hcad|.hcproj> <out.png> [--preset quad|iso|front|top|right|section_z|section_x] [--width 960] [--height 720] [--annotate-ids] [--no-ssaa]\n  \
            export <file.hcad|.hcproj|.hcasm|.step|.iges|.stl|.brep> <out.step|.iges|.stl|.3mf|.brep|.obj|.gltf> [--format FMT] [--ap242] [--material MAT] [--deflection MM]\n  \
-           assembly <file.hcasm> [--set-material COMP_ID=MAT]... [--export-step OUT.step] [--export-stl OUT.stl] [--export-bom-csv OUT.csv] [--export-bom-json OUT.json] [--export-mass-report OUT.json] [--export-urdf OUT.urdf] [--save OUT.hcasm] [--lightweight] [--run-nbody-contact] [--contact-mode bonded|frictionless|frictional] [--friction-mu 0.2] [--grid-res 5] [--fixed-body 0] [--loaded-body 1] [--fx 0] [--fy -10000] [--fz 0] [--pretension 0]\n  \
+           assembly <file.hcasm> [--set-material COMP_ID=MAT]... [--export-step OUT.step] [--export-stl OUT.stl] [--export-bom-csv OUT.csv] [--export-bom-json OUT.json] [--export-mass-report OUT.json] [--export-urdf OUT.urdf] [--save OUT.hcasm] [--lightweight] [--report-only] [--run-nbody-contact] [--contact-mode bonded|frictionless|frictional] [--friction-mu 0.2] [--grid-res 5] [--fixed-body 0] [--loaded-body 1] [--fx 0] [--fy -10000] [--fz 0] [--pretension 0]\n  \
            solver-info [--human|--json] [--refresh-probe]\n  \
            dfm <file.hcad|.hcproj> [--stock-allow 2.0] [--min-wall 1.5] [--min-fillet 0.5] [--report-only]\n  \
            verify <file.hcad|.hcproj|.step|.iges|.stl|.brep> [--material MAT] [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--vol-tol-pct 1.0] [--min-mass-kg KG] [--max-mass-kg KG] [--balancing-rpm RPM] [--balancing-grade G2_5] [--evidence-graph] [--validation-policy concept_design|industrial_release|safety_critical_production|digital_twin_release] [--coupled-scenario FILE_OR_JSON] [--hmac-key-id ID] [--hmac-secret-env VAR] [--no-watertight-mesh] [--max-mesh-vol-err-pct PCT] [--no-gdt]\n  \
-           tolerance-scan [file.hcad|file.hcproj|file.hcasm] [--mode scan|defeature_preview|export_calculix|run_calculix|full|clamping_curve|monte_carlo_3d] [--rpm 6000] [--draw-force 40000] [--target-runout 10] [--samples 128] [--seed 0] [--calculix-out out.inp] [--run-ccx] [--single-body] [--timeout 120] [--grid-res 8] [--no-defeature] [--json]\n  \
-           openfoam <file.hcad|.hcproj|.step> [--fluid emulsion|oil|air] [--pressure 40] [--rpm 6000] [--gap-um 5] [--seal-len 18] [--bore-count N] [--bore-dia MM] [--bore-len MM] [--bore-roughness-um 3.2] [--confirm-passage-face ID]... [--expected-brep-sha256 SHA256] [--confirmed-by NAME] [--export-dir <dir>] [--run-solver] [--timeout 300] [--no-defeature] [--json]\n  \
+           tolerance-scan <file.hcad|file.hcproj|file.hcasm> [--mode scan|defeature_preview|export_calculix|run_calculix|full|clamping_curve|monte_carlo_3d] [--rpm 6000] [--draw-force 40000] [--target-runout 10] [--samples 128] [--seed 0] [--calculix-out out.inp] [--run-ccx] [--single-body] [--timeout 120] [--grid-res 8] [--no-defeature] [--json]\n  \
+           openfoam <file.hcad|.hcproj|.step> [--fluid emulsion|oil|air] [--pressure 40] [--rpm 6000] [--gap-um 5] [--seal-len 18] [--bore-count N] [--bore-dia MM] [--bore-len MM] [--bore-roughness-um 3.2] [--confirm-passage-face ID]... [--expected-brep-sha256 SHA256] [--confirmed-by NAME] [--export-dir <dir>] [--run-solver] [--screening-only] [--report-only] [--timeout 300] [--no-defeature] [--json]\n  \
            optimize <file.hcad|.hcproj> <auto-balance|add-kss|apply-tolerances|tune|snapshot|workholding-multifidelity> [--rpm 6000] [--axis Y] [--target-grade G2_5] [--out <out.hcad>] [--count 6] [--dia 5] [--bcd 95] [--depth 25] [--seed 0] [--confirm-spec SPEC_ID] [--material <mat>] [--param K=V] [--from-top] [--commit-best] [--dry-run] [--json]\n  \
            featureworks <file.hcad|.hcproj|.step|.iges|.brep|.stl>\n  \
            cam <file.hcad|.hcproj> [--controller fanuc|siemens_840d|heidenhain] [--out <file.nc|.mpf|.h>] [--stock-allow 2.0] [--stepdown 6.0] [--adaptive-trochoidal]\n  \
@@ -5381,7 +5803,11 @@ fn main() -> ExitCode {
                 Ok(None) => return ExitCode::SUCCESS,
                 Err(code) => return code,
             };
-            print_result_with_mode("assembly", &run_assembly_parsed(&parsed, ws_root), out_mode)
+            let (finalized, code) = finalize_cli_assembly_result(
+                run_assembly_parsed(&parsed, ws_root),
+                parsed.has("--report-only"),
+            );
+            emit_command_result("assembly", &finalized, code, out_mode)
         }
         "solver-info" => {
             let parsed = match parse_or_help(&SPEC_SOLVER_INFO, sub_tokens, out_mode) {
@@ -5855,14 +6281,15 @@ fn main() -> ExitCode {
                 Ok(None) => return ExitCode::SUCCESS,
                 Err(code) => return code,
             };
-            let res = run_openfoam_parsed(&parsed, ws_root);
-            let code = evaluate_solver_tool_exit_code(&res);
-            let mode = if res.is_error {
+            let screening_only = parsed.has("--screening-only") || parsed.has("--report-only");
+            let (finalized, code) =
+                finalize_cli_openfoam_result(run_openfoam_parsed(&parsed, ws_root), screening_only);
+            let mode = if finalized.is_error {
                 out_mode
             } else {
                 legacy_human_mode
             };
-            emit_command_result("openfoam", &res, code, mode)
+            emit_command_result("openfoam", &finalized, code, mode)
         }
         "optimize" => {
             let parsed = match parse_or_help(&SPEC_OPTIMIZE, sub_tokens, out_mode) {
@@ -6028,10 +6455,22 @@ mod tests {
         let ws = base.join("ws");
         std::fs::create_dir_all(&ws).unwrap();
 
-        // 1. Default scan + CalculiX export inside workspace
+        let flange = hainbuch_core::PartDocument::sample_hainbuch_flange();
+        flange.save_to_file(&ws.join("flange.hcad")).unwrap();
+
+        // 0. Calling tolerance-scan WITHOUT a file MUST fail closed (never fabricate sample flange!)
+        let missing_file = run_tolerance_scan_command(&svec(&["tolerance-scan"]), Some(ws.clone()));
+        assert!(
+            missing_file.is_error,
+            "tolerance-scan without input file must fail closed: {}",
+            missing_file.payload
+        );
+
+        // 1. Default scan + CalculiX export inside workspace with explicit file
         let ok_res = run_tolerance_scan_command(
             &svec(&[
                 "tolerance-scan",
+                "flange.hcad",
                 "--rpm",
                 "6000",
                 "--draw-force",
@@ -6061,6 +6500,7 @@ mod tests {
         let bad_out = run_tolerance_scan_command(
             &svec(&[
                 "tolerance-scan",
+                "flange.hcad",
                 "--calculix-out",
                 "../escaped_deck.inp",
                 "--json",
@@ -6117,6 +6557,7 @@ mod tests {
             let ccx_res = run_tolerance_scan_command(
                 &svec(&[
                     "tolerance-scan",
+                    "flange.hcad",
                     "--run-ccx",
                     "--grid-res",
                     "4",
@@ -6285,10 +6726,14 @@ mod tests {
                 .unwrap_or(0.0)
                 > 10.0
         );
-        assert_eq!(
-            evaluate_solver_tool_exit_code(&cfd_kss_an),
-            ExitCode::SUCCESS
-        );
+        assert!(cfd_kss_an.payload["verified_cfd_score"].is_null());
+        let (cfd_default_res, cfd_default_code) =
+            finalize_cli_openfoam_result(cfd_kss_an.clone(), false);
+        assert_eq!(cfd_default_code, ExitCode::FAILURE);
+        assert_eq!(cfd_default_res.payload["ok"], false);
+        let (cfd_screen_res, cfd_screen_code) = finalize_cli_openfoam_result(cfd_kss_an, true);
+        assert_eq!(cfd_screen_code, ExitCode::SUCCESS);
+        assert_eq!(cfd_screen_res.payload["overall_verdict"], "NOT_VERIFIED");
 
         let cfd_exp = run_openfoam_command(
             &svec(&[
@@ -6345,11 +6790,14 @@ mod tests {
         );
         assert!(
             !opt_tol.is_error,
-            "CLI optimize apply-tolerances read-only preview failed: {}",
+            "CLI optimize apply-tolerances unconfirmed --out should return structured payload: {}",
             opt_tol.payload
         );
+        assert_eq!(opt_tol.payload["ok"], false);
         assert_eq!(opt_tol.payload["applied"], false);
         assert_eq!(opt_tol.payload["committed"], false);
+        assert_eq!(opt_tol.payload["persisted_to_disk"], false);
+        assert!(opt_tol.payload["saved_to"].is_null());
         assert_eq!(opt_tol.payload["read_only_preview"], true);
         assert!(opt_tol.payload["plan_fingerprint_sha256"]
             .as_str()

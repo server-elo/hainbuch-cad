@@ -286,8 +286,8 @@ fn cli_help_long_and_short_exit_zero_instantly_without_gui() {
     let declared = load_live_declared_candidate_from_repo_docs();
     assert_eq!(declared.latest_github_release, "v19.2.1");
     assert_eq!(declared.cargo_version, env!("CARGO_PKG_VERSION"));
-    assert_eq!(declared.cycle_tag, "19C9");
-    assert_eq!(declared.candidate_version, "v19.25.14-Kandidat");
+    assert_eq!(declared.cycle_tag, "19C10");
+    assert_eq!(declared.candidate_version, "v19.25.15-Kandidat");
     assert_ne!(
         declared.latest_github_release,
         format!("v{}", declared.cargo_version)
@@ -314,8 +314,10 @@ fn cli_help_long_and_short_exit_zero_instantly_without_gui() {
             && !actual_header.contains("19C7")
             && !actual_header.contains("v19.25.12-Kandidat")
             && !actual_header.contains("19C8")
-            && !actual_header.contains("v19.25.13-Kandidat"),
-        "CLI --help must not emit stale 19C3/19C6/19C7/19C8 metadata: {actual_header}"
+            && !actual_header.contains("v19.25.13-Kandidat")
+            && !actual_header.contains("19C9")
+            && !actual_header.contains("v19.25.14-Kandidat"),
+        "CLI --help must not emit stale 19C3/19C6/19C7/19C8/19C9 metadata: {actual_header}"
     );
     assert!(out_long.contains(".hcad"));
     assert!(out_long.contains(".hcproj"));
@@ -338,8 +340,8 @@ fn cli_version_long_and_short_exit_zero_matching_declared_docs() {
     let declared = load_live_declared_candidate_from_repo_docs();
     assert_eq!(declared.latest_github_release, "v19.2.1");
     assert_eq!(declared.cargo_version, env!("CARGO_PKG_VERSION"));
-    assert_eq!(declared.cycle_tag, "19C9");
-    assert_eq!(declared.candidate_version, "v19.25.14-Kandidat");
+    assert_eq!(declared.cycle_tag, "19C10");
+    assert_eq!(declared.candidate_version, "v19.25.15-Kandidat");
 
     let (code_long, out_long, err_long, dur_long) = run_cli(&["--version"]);
     assert_eq!(code_long, 0, "stderr: {err_long}");
@@ -372,8 +374,10 @@ fn cli_version_long_and_short_exit_zero_matching_declared_docs() {
             && !out_long.contains("19C7")
             && !out_long.contains("v19.25.12-Kandidat")
             && !out_long.contains("19C8")
-            && !out_long.contains("v19.25.13-Kandidat"),
-        "Real compiled binary --version must not emit stale 19C3/19C6/19C7/19C8 metadata: {out_long}"
+            && !out_long.contains("v19.25.13-Kandidat")
+            && !out_long.contains("19C9")
+            && !out_long.contains("v19.25.14-Kandidat"),
+        "Real compiled binary --version must not emit stale 19C3/19C6/19C7/19C8/19C9 metadata: {out_long}"
     );
 
     // Source-level SSOT guard: startup.rs must re-export from hainbuch_core::version with ZERO duplicate literals!
@@ -394,6 +398,7 @@ fn cli_version_long_and_short_exit_zero_matching_declared_docs() {
         "\"19C7\"",
         "\"19C8\"",
         "\"19C9\"",
+        "\"19C10\"",
         "\"v19.25.",
     ] {
         assert!(
@@ -420,6 +425,7 @@ fn stale_19c3_version_output_is_explicitly_rejected_against_declared_docs() {
         ("19C6", "v19.25.11-Kandidat"),
         ("19C7", "v19.25.12-Kandidat"),
         ("19C8", "v19.25.13-Kandidat"),
+        ("19C9", "v19.25.14-Kandidat"),
     ] {
         let stale_ver = format!("Hainbuch CAD 19.4.0 (Zyklus {stale_cycle} / {stale_candidate})\n");
         let stale_help = format!(

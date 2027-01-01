@@ -13,6 +13,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 const MAX_ASSEMBLY_SOLID_CACHE_ENTRIES: usize = 128;
+const MAX_ASSEMBLY_COLLISION_CACHE_ENTRIES: usize = 2048;
 const MAX_ASSEMBLY_STEP_MATERIAL_CACHE_ENTRIES: usize = 256;
 const MAX_MESH_DEFLECTIONS_PER_ENTRY: usize = 4;
 const MAX_ASSEMBLY_CAD_FILE_BYTES: u64 = 256 * 1024 * 1024;
@@ -638,6 +639,7 @@ struct CachedLocalPart {
 struct AssemblySolidCache {
     entries: HashMap<SolidCacheKey, CachedLocalPart>,
     step_materials: HashMap<StepMaterialCacheKey, (StepFileMaterialInfo, u64)>,
+    collision_reports: HashMap<String, (CollisionReport, u64)>,
     tick: u64,
     hits: u64,
     misses: u64,
@@ -648,6 +650,7 @@ impl AssemblySolidCache {
         Self {
             entries: HashMap::new(),
             step_materials: HashMap::new(),
+            collision_reports: HashMap::new(),
             tick: 0,
             hits: 0,
             misses: 0,
@@ -692,6 +695,23 @@ impl AssemblySolidCache {
         }
         self.step_materials.insert(key, (info, tick));
     }
+
+    fn insert_collision_lru(&mut self, key: String, rep: CollisionReport) {
+        let tick = self.next_tick();
+        if !self.collision_reports.contains_key(&key)
+            && self.collision_reports.len() >= MAX_ASSEMBLY_COLLISION_CACHE_ENTRIES
+        {
+            if let Some(oldest_key) = self
+                .collision_reports
+                .iter()
+                .min_by_key(|(_, (_, lu))| *lu)
+                .map(|(k, _)| k.clone())
+            {
+                self.collision_reports.remove(&oldest_key);
+            }
+        }
+        self.collision_reports.insert(key, (rep, tick));
+    }
 }
 
 fn assembly_solid_cache() -> &'static Mutex<AssemblySolidCache> {
@@ -704,6 +724,49 @@ pub fn assembly_solid_cache_stats() -> (usize, u64, u64) {
     match assembly_solid_cache().lock() {
         Ok(guard) => (guard.entries.len(), guard.hits, guard.misses),
         Err(_) => (0, 0, 0),
+    }
+}
+
+/// Clears all in-memory cached assembly solids, STEP materials, and pairwise collision reports
+/// (preserving monotonic hit/miss counters) so subsequent builds exercise persistent disk caches
+/// or full cold rebuilds.
+pub fn clear_assembly_solid_cache() {
+    if let Ok(mut guard) = assembly_solid_cache().lock() {
+        guard.entries.clear();
+        guard.step_materials.clear();
+        guard.collision_reports.clear();
+    }
+}
+
+fn lookup_cached_collision_in_mem(pair_key: &str) -> Option<CollisionReport> {
+    let mut guard = assembly_solid_cache().lock().ok()?;
+    let tick = guard.next_tick();
+    let entry = guard.collision_reports.get_mut(pair_key)?;
+    entry.1 = tick;
+    Some(entry.0)
+}
+
+fn store_cached_collision_in_mem(pair_key: String, report: CollisionReport) {
+    if let Ok(mut guard) = assembly_solid_cache().lock() {
+        guard.insert_collision_lru(pair_key, report);
+    }
+}
+
+fn solid_cache_key_disk_fingerprints(key: &SolidCacheKey) -> (String, String, String) {
+    match key {
+        SolidCacheKey::EmbeddedPart { sha256 } => (
+            format!("emb_brep_v1:{sha256}"),
+            format!("emb_sha256:{sha256}"),
+            format!("emb:{sha256}"),
+        ),
+        SolidCacheKey::StepFile { file_sha256, .. } => {
+            let key_hash = crate::drawing::sha256_hex(format!("LDR_STEP_V2|{key:?}").as_bytes());
+            (
+                format!("step_brep_v1:{key_hash}"),
+                format!("step_content_v2:{key_hash}"),
+                format!("step:{file_sha256}"),
+            )
+        }
     }
 }
 
@@ -5763,7 +5826,28 @@ impl AssemblyDocument {
     }
 
     pub fn solve_and_build(&self, linear_deflection: f64) -> AssemblyBuildOutput {
+        self.solve_and_build_with_disk_cache(linear_deflection, None)
+    }
+
+    /// Full B-Rep assembly rebuild with exact OCCT collision & clearance checks backed by the
+    /// content-addressed persistent SHA-256 B-Rep disk cache (`crate::disk_cache`).
+    ///
+    /// Pass `Some(dir)` to isolate persistent B-Rep, companion mesh, and pairwise collision
+    /// caches inside a dedicated directory (or `None` to use `default_brep_cache_dir()`).
+    pub fn solve_and_build_with_disk_cache(
+        &self,
+        linear_deflection: f64,
+        brep_cache_dir: Option<&Path>,
+    ) -> AssemblyBuildOutput {
         let t0 = Instant::now();
+        let disk_cache_enabled = !crate::disk_cache::is_disk_cache_disabled();
+        let brep_dir = brep_cache_dir
+            .map(PathBuf::from)
+            .unwrap_or_else(crate::disk_cache::default_brep_cache_dir);
+        let mesh_dir = match brep_cache_dir {
+            Some(custom) => custom.join("mesh_cache"),
+            None => crate::disk_cache::default_disk_cache_dir(),
+        };
         let mut diagnostics = Vec::new();
 
         // 0a. Top-Down In-Context Assembly Reference propagation (topological order + cycle detection)
@@ -5831,6 +5915,7 @@ impl AssemblyDocument {
             solid: BrepSolid,
             display_solid: Option<BrepSolid>,
             geometry_key: u64,
+            collision_geom_sha256: Option<String>,
             local_mesh: Option<std::sync::Arc<RenderMesh>>,
             leaf_instances: Vec<AssemblyLeafRenderData>,
             world_mesh_override: Option<RenderMesh>,
@@ -5879,33 +5964,81 @@ impl AssemblyDocument {
                             (Some(solid), Some(mp), mesh, None)
                         } else {
                             record_cache_miss();
-                            let out = part.rebuild(linear_deflection);
-                            let raw_diags: Vec<String> =
-                                out.diagnostics.iter().map(|d| d.message.clone()).collect();
-                            for d in &raw_diags {
-                                diagnostics.push(format!("{}: {}", comp.display_name, d));
-                            }
-                            if let Some(ref solid) = out.solid {
+                            let (brep_fp, mesh_fp, _) = solid_cache_key_disk_fingerprints(key);
+                            let disk_hit = if disk_cache_enabled {
+                                crate::disk_cache::load_cached_brep_entry(&brep_dir, &brep_fp)
+                            } else {
+                                None
+                            };
+                            if let Some(hit) = disk_hit {
+                                let companion_mesh = crate::disk_cache::load_cached_mesh_entry(
+                                    &mesh_dir,
+                                    &mesh_fp,
+                                    linear_deflection,
+                                )
+                                .map(|m| m.mesh);
+                                for d in &hit.diagnostics {
+                                    diagnostics.push(format!("{}: {}", comp.display_name, d));
+                                }
                                 insert_cached_part(
                                     key.clone(),
-                                    solid,
-                                    out.mass_props,
-                                    Some((deflection_bits, out.mesh.clone())),
-                                    raw_diags,
+                                    &hit.solid,
+                                    hit.mass_props,
+                                    companion_mesh
+                                        .as_ref()
+                                        .map(|m| (deflection_bits, m.clone())),
+                                    hit.diagnostics,
                                     None,
                                 );
+                                (Some(hit.solid), Some(hit.mass_props), companion_mesh, None)
                             } else {
-                                let msg = format!(
-                                            "{} (ID {}): eingebettetes Bauteil erzeugte keinen gueltigen Volumenkoerper",
-                                            comp.display_name, comp.id
+                                let out = part.rebuild(linear_deflection);
+                                let raw_diags: Vec<String> =
+                                    out.diagnostics.iter().map(|d| d.message.clone()).collect();
+                                for d in &raw_diags {
+                                    diagnostics.push(format!("{}: {}", comp.display_name, d));
+                                }
+                                if let Some(ref solid) = out.solid {
+                                    insert_cached_part(
+                                        key.clone(),
+                                        solid,
+                                        out.mass_props,
+                                        Some((deflection_bits, out.mesh.clone())),
+                                        raw_diags.clone(),
+                                        None,
+                                    );
+                                    if disk_cache_enabled && !out.has_errors() {
+                                        let _ = crate::disk_cache::store_cached_brep_entry(
+                                            &brep_dir,
+                                            &brep_fp,
+                                            solid,
+                                            out.mass_props,
+                                            raw_diags.clone(),
                                         );
-                                diagnostics.push(msg.clone());
-                                missing_components.push(msg);
+                                        if !out.mesh.positions.is_empty() {
+                                            let _ = crate::disk_cache::store_cached_mesh_entry_with_diagnostics(
+                                                &mesh_dir,
+                                                &mesh_fp,
+                                                linear_deflection,
+                                                out.mass_props,
+                                                &out.mesh,
+                                                raw_diags,
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    let msg = format!(
+                                                "{} (ID {}): eingebettetes Bauteil erzeugte keinen gueltigen Volumenkoerper",
+                                                comp.display_name, comp.id
+                                            );
+                                    diagnostics.push(msg.clone());
+                                    missing_components.push(msg);
+                                }
+                                let solid = out.solid.as_ref().and_then(|s| s.deep_copy().ok());
+                                let mp = out.mass_props;
+                                let mesh = out.mesh.clone();
+                                (solid, Some(mp), Some(mesh), Some(out))
                             }
-                            let solid = out.solid.as_ref().and_then(|s| s.deep_copy().ok());
-                            let mp = out.mass_props;
-                            let mesh = out.mesh.clone();
-                            (solid, Some(mp), Some(mesh), Some(out))
                         }
                     } else {
                         let out = part.rebuild(linear_deflection);
@@ -5986,65 +6119,134 @@ impl AssemblyDocument {
                         if key_opt.is_some() {
                             record_cache_miss();
                         }
-                        match import_cad_snapshot_and_resolve_material(path) {
-                            Ok((s, mp, actual_key, step_info)) => {
+                        let disk_step_hit = if disk_cache_enabled {
+                            key_opt.as_ref().and_then(|key| {
+                                let (brep_fp, mesh_fp, _) = solid_cache_key_disk_fingerprints(key);
+                                let hit =
+                                    crate::disk_cache::load_cached_brep_entry(&brep_dir, &brep_fp)?;
+                                let step_info = resolve_or_cache_step_material_for_ldr_hit(
+                                    path,
+                                    key,
+                                    hit.mass_props.volume_mm3,
+                                    hit.mass_props.num_faces,
+                                )?;
+                                let companion_mesh = crate::disk_cache::load_cached_mesh_entry(
+                                    &mesh_dir,
+                                    &mesh_fp,
+                                    linear_deflection,
+                                )
+                                .map(|m| m.mesh);
                                 insert_cached_part(
-                                    actual_key.clone(),
-                                    &s,
-                                    mp,
-                                    None,
+                                    key.clone(),
+                                    &hit.solid,
+                                    hit.mass_props,
+                                    companion_mesh
+                                        .as_ref()
+                                        .map(|m| (deflection_bits, m.clone())),
                                     Vec::new(),
                                     Some(step_info.clone()),
                                 );
-                                let resolved = resolve_step_component_material(
-                                    &comp.display_name,
-                                    path,
-                                    comp.material,
-                                    comp.material_override_source_sha256.as_deref(),
-                                    &step_info,
-                                );
-                                if let Some(ref warn) = resolved.warning {
-                                    material_warnings.push(warn.clone());
-                                    diagnostics.push(warn.clone());
-                                    unverified_material_components
-                                        .push(format!("{} ({base_leaf_id})", comp.display_name));
-                                }
-                                if let Some(ref note) = resolved.extra_diagnostic {
-                                    diagnostics.push(note.clone());
-                                }
-                                (Some(s), Some(mp), None, resolved, None, Some(actual_key))
+                                Some((hit.solid, hit.mass_props, companion_mesh, step_info))
+                            })
+                        } else {
+                            None
+                        };
+
+                        if let Some((solid, mp, mesh, step_info)) = disk_step_hit {
+                            let resolved = resolve_step_component_material(
+                                &comp.display_name,
+                                path,
+                                comp.material,
+                                comp.material_override_source_sha256.as_deref(),
+                                &step_info,
+                            );
+                            if let Some(ref warn) = resolved.warning {
+                                material_warnings.push(warn.clone());
+                                diagnostics.push(warn.clone());
+                                unverified_material_components
+                                    .push(format!("{} ({base_leaf_id})", comp.display_name));
                             }
-                            Err(e) => {
-                                let msg = format!(
-                                    "{}: STEP-Import fehlgeschlagen ('{}': {e})",
-                                    comp.display_name,
-                                    path.display()
-                                );
-                                diagnostics.push(msg.clone());
-                                missing_components.push(msg);
-                                let warn = format!(
-                                        "{}: kein verifizierter Werkstoff — externe CAD-Datei '{}' nicht lesbar ({e})",
+                            if let Some(ref note) = resolved.extra_diagnostic {
+                                diagnostics.push(note.clone());
+                            }
+                            (Some(solid), Some(mp), mesh, resolved, None, key_opt)
+                        } else {
+                            match import_cad_snapshot_and_resolve_material(path) {
+                                Ok((s, mp, actual_key, step_info)) => {
+                                    insert_cached_part(
+                                        actual_key.clone(),
+                                        &s,
+                                        mp,
+                                        None,
+                                        Vec::new(),
+                                        Some(step_info.clone()),
+                                    );
+                                    if disk_cache_enabled {
+                                        let (brep_fp, _, _) =
+                                            solid_cache_key_disk_fingerprints(&actual_key);
+                                        let _ = crate::disk_cache::store_cached_brep_entry(
+                                            &brep_dir,
+                                            &brep_fp,
+                                            &s,
+                                            mp,
+                                            Vec::new(),
+                                        );
+                                    }
+                                    let resolved = resolve_step_component_material(
+                                        &comp.display_name,
+                                        path,
+                                        comp.material,
+                                        comp.material_override_source_sha256.as_deref(),
+                                        &step_info,
+                                    );
+                                    if let Some(ref warn) = resolved.warning {
+                                        material_warnings.push(warn.clone());
+                                        diagnostics.push(warn.clone());
+                                        unverified_material_components.push(format!(
+                                            "{} ({base_leaf_id})",
+                                            comp.display_name
+                                        ));
+                                    }
+                                    if let Some(ref note) = resolved.extra_diagnostic {
+                                        diagnostics.push(note.clone());
+                                    }
+                                    (Some(s), Some(mp), None, resolved, None, Some(actual_key))
+                                }
+                                Err(e) => {
+                                    let msg = format!(
+                                        "{}: STEP-Import fehlgeschlagen ('{}': {e})",
                                         comp.display_name,
                                         path.display()
                                     );
-                                material_warnings.push(warn.clone());
-                                diagnostics.push(warn);
-                                unverified_material_components
-                                    .push(format!("{} ({base_leaf_id})", comp.display_name));
-                                let fail_mat = ResolvedLeafMaterial {
-                                    material_status:
-                                        crate::document::MaterialAssignmentStatus::UnassignedUnknown,
-                                    verified_material: None,
-                                    material_name: UNVERIFIED_MATERIAL_DISPLAY_LABEL.to_string(),
-                                    density_g_cm3: None,
-                                    provenance_detail: format!("External CAD file unreadable: {e}"),
-                                    source_sha256: None,
-                                    sidecar_sha256: None,
-                                    source_drift_detected: comp.material.is_some(),
-                                    warning: None,
-                                    extra_diagnostic: None,
-                                };
-                                (None, None, None, fail_mat, None, None)
+                                    diagnostics.push(msg.clone());
+                                    missing_components.push(msg);
+                                    let warn = format!(
+                                            "{}: kein verifizierter Werkstoff — externe CAD-Datei '{}' nicht lesbar ({e})",
+                                            comp.display_name,
+                                            path.display()
+                                        );
+                                    material_warnings.push(warn.clone());
+                                    diagnostics.push(warn);
+                                    unverified_material_components
+                                        .push(format!("{} ({base_leaf_id})", comp.display_name));
+                                    let fail_mat = ResolvedLeafMaterial {
+                                        material_status:
+                                            crate::document::MaterialAssignmentStatus::UnassignedUnknown,
+                                        verified_material: None,
+                                        material_name: UNVERIFIED_MATERIAL_DISPLAY_LABEL
+                                            .to_string(),
+                                        density_g_cm3: None,
+                                        provenance_detail: format!(
+                                            "External CAD file unreadable: {e}"
+                                        ),
+                                        source_sha256: None,
+                                        sidecar_sha256: None,
+                                        source_drift_detected: comp.material.is_some(),
+                                        warning: None,
+                                        extra_diagnostic: None,
+                                    };
+                                    (None, None, None, fail_mat, None, None)
+                                }
                             }
                         }
                     }
@@ -6053,9 +6255,10 @@ impl AssemblyDocument {
                     let sub_out = if sub.exploded_factor.abs() > 1e-4 {
                         let mut sub_unexploded = (**sub).clone();
                         sub_unexploded.exploded_factor = 0.0;
-                        sub_unexploded.solve_and_build(linear_deflection)
+                        sub_unexploded
+                            .solve_and_build_with_disk_cache(linear_deflection, brep_cache_dir)
                     } else {
-                        sub.solve_and_build(linear_deflection)
+                        sub.solve_and_build_with_disk_cache(linear_deflection, brep_cache_dir)
                     };
                     let sub_any_drifted = sub_out.has_any_material_source_drift();
                     for d in sub_out.diagnostics {
@@ -6230,12 +6433,27 @@ impl AssemblyDocument {
                 Some(key) => hash_solid_cache_key(key),
                 None => (comp.id as u64) | (1u64 << 63),
             };
+            let collision_geom_sha256 = cache_key
+                .as_ref()
+                .map(|key| solid_cache_key_disk_fingerprints(key).2);
             let local_mesh_arc = match local_mesh_opt {
                 Some(m) => Some(std::sync::Arc::new(m)),
                 None => {
                     let m = local_solid.tessellate(linear_deflection, 0.25);
                     if let Some(ref key) = cache_key {
                         store_cached_mesh(key, deflection_bits, m.clone());
+                        if disk_cache_enabled && !m.positions.is_empty() {
+                            if let Some(lmp) = local_mp_opt {
+                                let (_, mesh_fp, _) = solid_cache_key_disk_fingerprints(key);
+                                let _ = crate::disk_cache::store_cached_mesh_entry(
+                                    &mesh_dir,
+                                    &mesh_fp,
+                                    linear_deflection,
+                                    lmp,
+                                    &m,
+                                );
+                            }
+                        }
                     }
                     Some(std::sync::Arc::new(m))
                 }
@@ -6409,6 +6627,7 @@ impl AssemblyDocument {
                 solid: assembled,
                 display_solid,
                 geometry_key,
+                collision_geom_sha256,
                 local_mesh: local_mesh_arc,
                 leaf_instances,
                 world_mesh_override: None,
@@ -6601,6 +6820,7 @@ impl AssemblyDocument {
                                     solid,
                                     display_solid,
                                     geometry_key: src.geometry_key,
+                                    collision_geom_sha256: None,
                                     local_mesh: src.local_mesh.clone(),
                                     leaf_instances: inst_leaves,
                                     world_mesh_override: inst_world_override,
@@ -6731,6 +6951,7 @@ impl AssemblyDocument {
                                 solid,
                                 display_solid,
                                 geometry_key: src.geometry_key,
+                                collision_geom_sha256: None,
                                 local_mesh: src.local_mesh.clone(),
                                 leaf_instances: inst_leaves,
                                 world_mesh_override: inst_world_override,
@@ -6842,6 +7063,7 @@ impl AssemblyDocument {
                             solid,
                             display_solid,
                             geometry_key: (id as u64) ^ 0x9E37_79B9_7F4A_7C15,
+                            collision_geom_sha256: None,
                             local_mesh: None,
                             leaf_instances: inst_leaves,
                             world_mesh_override: inst_world_override,
@@ -6946,6 +7168,7 @@ impl AssemblyDocument {
                                 b.world_mesh_override = None;
                                 b.leaf_instances.clear();
                                 b.geometry_key = (b.id as u64) ^ 0x517C_C1B7_2722_0A95;
+                                b.collision_geom_sha256 = None;
                             }
                             Err(e) => {
                                 diagnostics.push(format!(
@@ -7034,10 +7257,48 @@ impl AssemblyDocument {
         let mut interfering_ids: HashMap<ComponentId, bool> = HashMap::new();
         let mut best_min_clearance: Option<f64> = None;
 
+        let exact_pair_collision = |a: &BuiltComp, b: &BuiltComp| -> CollisionReport {
+            let pair_key = a
+                .collision_geom_sha256
+                .as_deref()
+                .zip(b.collision_geom_sha256.as_deref())
+                .and_then(|(sa, sb)| {
+                    crate::disk_cache::compute_collision_pair_cache_key(
+                        sa,
+                        a.assembled_translation,
+                        a.rotation,
+                        sb,
+                        b.assembled_translation,
+                        b.rotation,
+                    )
+                });
+            if let Some(ref key) = pair_key {
+                if let Some(hit) = lookup_cached_collision_in_mem(key) {
+                    return hit;
+                }
+                if disk_cache_enabled {
+                    if let Some(hit) =
+                        crate::disk_cache::load_cached_collision_report(&brep_dir, key)
+                    {
+                        store_cached_collision_in_mem(key.clone(), hit);
+                        return hit;
+                    }
+                }
+            }
+            let rep = a.solid.check_collision(&b.solid);
+            if let Some(key) = pair_key {
+                store_cached_collision_in_mem(key.clone(), rep);
+                if disk_cache_enabled {
+                    let _ = crate::disk_cache::store_cached_collision_report(&brep_dir, &key, &rep);
+                }
+            }
+            rep
+        };
+
         for cand in pair_candidates {
             let rep = if cand.aabb_dist <= INTERFERENCE_AABB_EPS_MM {
                 // Overlapping or touching AABBs: full exact OCCT narrowphase check.
-                built[cand.i].solid.check_collision(&built[cand.j].solid)
+                exact_pair_collision(&built[cand.i], &built[cand.j])
             } else if should_prune_exact_distance(cand.aabb_dist, best_min_clearance) {
                 // Distant disjoint AABBs cannot interfere and cannot beat `best_min_clearance`:
                 // skip OCCT `BRepExtrema_DistShapeShape` using exact AABB lower bound.
@@ -7052,7 +7313,7 @@ impl AssemblyDocument {
                 // Disjoint AABBs within exact clearance radius (<= 50 mm) or capable of
                 // improving `best_min_clearance`: compute exact OCCT surface distance while
                 // guaranteeing `interferes = false` (disjoint AABBs cannot overlap).
-                let mut exact = built[cand.i].solid.check_collision(&built[cand.j].solid);
+                let mut exact = exact_pair_collision(&built[cand.i], &built[cand.j]);
                 exact.interferes = false;
                 exact.interference_volume_mm3 = 0.0;
                 exact.min_distance_mm = exact.min_distance_mm.max(cand.aabb_dist);

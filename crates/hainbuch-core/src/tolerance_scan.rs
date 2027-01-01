@@ -1713,6 +1713,17 @@ pub const TOLERANCE_TARGET_PART_MISMATCH_CODE: &str = "TOLERANCE_TARGET_PART_MIS
 /// cannot be verified against live geometry.
 pub const TOLERANCE_TARGET_NO_LIVE_MODEL_CODE: &str = "TOLERANCE_TARGET_NO_LIVE_MODEL";
 
+/// Diagnostic code emitted when a tolerance scan or 3D Monte-Carlo run is rejected fail-closed
+/// because the part or assembly has no valid positive-volume finite 3D solid geometry.
+pub const TOLERANCE_GEOMETRY_INVALID_CODE: &str = "TOLERANCE_GEOMETRY_INVALID";
+
+/// Default production capability floor (`Cpk >= 1.33`) for part-bound 3D Monte-Carlo evaluations.
+pub const DEFAULT_MIN_REQUIRED_CPK_PRODUCTION: f64 = 1.33;
+
+fn default_true_for_legacy_scan_report() -> bool {
+    true
+}
+
 /// Stable, unambiguous CAD target binding for a manufacturing tolerance specification.
 /// Replaces fragile display-name substring heuristics across parts, assemblies, and optimizer runs.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -2455,6 +2466,60 @@ pub struct ToleranceScanReport {
     /// populated whenever a live CAD model context is evaluated.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub target_binding_reports: Vec<ToleranceTargetBindingReport>,
+    /// Target maximum P99 workpiece TIR runout (µm) evaluated against `elastic_p99_runout_um`.
+    #[serde(default)]
+    pub target_max_runout_um: f64,
+    /// `true` ONLY when geometry is valid, `elastic_p99_runout_um` and `target_max_runout_um` are
+    /// finite, `target_max_runout_um > 0.0`, and `elastic_p99_runout_um <= target_max_runout_um`.
+    #[serde(default)]
+    pub target_runout_met: bool,
+    /// `true` ONLY when geometry is valid, `target_runout_met` is `true`, all computed metrics are
+    /// finite, and no blocking failure (such as bolted-joint lift-off chip/coolant ingress risk)
+    /// occurred.
+    #[serde(default)]
+    pub passed: bool,
+    /// Authoritative top-level engineering verdict (`PASS` | `FAIL` | `NOT_VERIFIED`).
+    /// - `Fail`: invalid/empty geometry, invalid/non-finite target, `p99 > target_max_runout_um`,
+    ///   or blocking bolted-joint lift-off (`chip_coolant_ingress_risk`).
+    /// - `NotVerified`: target met in exploratory screening using fallback chuck template defaults
+    ///   (`using_exploratory_template_defaults == true`), never certified production release.
+    /// - `Pass`: valid geometry, part/assembly tolerance specs, target met, zero blocking failures.
+    #[serde(default)]
+    pub overall_verdict: crate::verify::OverallEngineeringVerdict,
+    /// Explicit German engineering explanation of `overall_verdict` (e.g.
+    /// `"Rundlauf P99 (39.70 µm) überschreitet Zielwert (10.00 µm)"`).
+    #[serde(default)]
+    pub verdict_reason: String,
+    /// `true` iff input part/assembly geometry passed finite positive-volume validation (`false`
+    /// for empty 0-feature / zero-volume / non-finite-bbox documents).
+    #[serde(default = "default_true_for_legacy_scan_report")]
+    pub geometry_valid: bool,
+    /// Explicit rejection reason when `geometry_valid == false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geometry_rejection_reason: Option<String>,
+}
+
+/// Part- or assembly-bound 3D statistical tolerance Monte-Carlo report with fail-closed geometry
+/// validation, explicit P99.73 runout and Cpk target verdicts, and authoritative
+/// [`crate::verify::OverallEngineeringVerdict`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MonteCarlo3dPartReport {
+    #[serde(flatten)]
+    pub report: crate::metrology::MonteCarlo3DReport,
+    pub part_name: String,
+    pub geometry_valid: bool,
+    #[serde(default)]
+    pub target_max_runout_um: f64,
+    #[serde(default)]
+    pub target_runout_met: bool,
+    #[serde(default)]
+    pub min_required_cpk: f64,
+    #[serde(default)]
+    pub cpk_target_met: bool,
+    #[serde(default)]
+    pub overall_verdict: crate::verify::OverallEngineeringVerdict,
+    #[serde(default)]
+    pub verdict_reason: String,
 }
 
 /// Returns the 6 industrial clamping-chuck exploratory template tolerance parameters audited by the
@@ -5046,9 +5111,338 @@ pub fn run_release_grade_bound_tolerance_scan(
     ))
 }
 
+/// Validates that a rebuilt [`PartDocument`] contains a real, finite, positive-volume 3D solid
+/// (`solid.is_some()`, `volume_mm3 > 1e-6`, finite non-degenerate bounding box) before executing
+/// any tolerance scan, 3D Monte-Carlo simulation, or clamping analysis.
+///
+/// Fails closed with `Err(CoreError::InvalidDocument(...))` so empty 0-feature or zero-volume
+/// documents NEVER fabricate synthetic `Cpk` or clamping-force PASS reports.
+pub fn validate_part_geometry_for_tolerance_scan(
+    part: &PartDocument,
+    build: &crate::eval::RebuildOutput,
+) -> Result<(), CoreError> {
+    if build.solid.is_none() {
+        return Err(CoreError::InvalidDocument(format!(
+            "{TOLERANCE_GEOMETRY_INVALID_CODE}: Bauteil '{}' enthält keinen gültigen 3D-Volumenkörper (solid=None, {} Features) — Toleranz-Scan abgelehnt.",
+            part.name,
+            part.features.len()
+        )));
+    }
+    let mp = &build.mass_props;
+    if !mp.volume_mm3.is_finite() || mp.volume_mm3 <= 1e-6 {
+        return Err(CoreError::InvalidDocument(format!(
+            "{TOLERANCE_GEOMETRY_INVALID_CODE}: Bauteil '{}' hat ungültiges Volumen ({:.6} mm³ <= 1e-6 mm³) — Toleranz-Scan abgelehnt.",
+            part.name, mp.volume_mm3
+        )));
+    }
+    for k in 0..3 {
+        let lo = mp.bbox_min[k];
+        let hi = mp.bbox_max[k];
+        if !lo.is_finite() || !hi.is_finite() || (hi - lo) <= 1e-6 {
+            return Err(CoreError::InvalidDocument(format!(
+                "{TOLERANCE_GEOMETRY_INVALID_CODE}: Bauteil '{}' hat nicht-endliche oder degenerierte Bounding-Box (Achse {k}: [{lo}, {hi}]) — Toleranz-Scan abgelehnt.",
+                part.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn assembly_has_non_empty_active_component(asm: &AssemblyDocument) -> bool {
+    asm.components.iter().any(|comp| {
+        if comp.suppressed {
+            return false;
+        }
+        match &comp.source {
+            ComponentSource::EmbeddedPart(part) => part.features.iter().any(|f| !f.suppressed),
+            ComponentSource::SubAssembly(sub) => assembly_has_non_empty_active_component(sub),
+            ComponentSource::StepFile { path } => !path.to_string_lossy().trim().is_empty(),
+        }
+    })
+}
+
+/// Validates that an [`AssemblyDocument`] (and optional [`AssemblyBuildOutput`]) contains at least
+/// one active component with real, finite, positive-volume 3D solid geometry.
+pub fn validate_assembly_geometry_for_tolerance_scan(
+    asm: &AssemblyDocument,
+    build: Option<&AssemblyBuildOutput>,
+) -> Result<(), CoreError> {
+    let active_count = asm.components.iter().filter(|c| !c.suppressed).count();
+    if active_count == 0 {
+        return Err(CoreError::InvalidDocument(format!(
+            "{TOLERANCE_GEOMETRY_INVALID_CODE}: Baugruppe '{}' enthält keine aktiven Komponenten — Toleranz-Scan abgelehnt.",
+            asm.name
+        )));
+    }
+    if let Some(out) = build {
+        if out.components.is_empty() {
+            return Err(CoreError::InvalidDocument(format!(
+                "{TOLERANCE_GEOMETRY_INVALID_CODE}: Baugruppe '{}' erzeugt keine gebauten 3D-Komponenten — Toleranz-Scan abgelehnt.",
+                asm.name
+            )));
+        }
+        let total_vol: f64 = out
+            .components
+            .iter()
+            .filter(|c| c.volume_mm3.is_finite() && c.volume_mm3 > 0.0)
+            .map(|c| c.volume_mm3)
+            .sum();
+        if !total_vol.is_finite() || total_vol <= 1e-6 {
+            return Err(CoreError::InvalidDocument(format!(
+                "{TOLERANCE_GEOMETRY_INVALID_CODE}: Baugruppe '{}' hat Gesamtvolumen {:.6} mm³ <= 1e-6 mm³ — Toleranz-Scan abgelehnt.",
+                asm.name, total_vol
+            )));
+        }
+    } else if !assembly_has_non_empty_active_component(asm) {
+        return Err(CoreError::InvalidDocument(format!(
+            "{TOLERANCE_GEOMETRY_INVALID_CODE}: Alle aktiven Komponenten in Baugruppe '{}' sind leer (0 Features) — Toleranz-Scan abgelehnt.",
+            asm.name
+        )));
+    }
+    Ok(())
+}
+
+fn make_rejected_geometry_scan_report(
+    name: &str,
+    load_case: &ScanLoadCase,
+    halton_seed: u64,
+    scan_identity: Option<ToleranceScanIdentity>,
+    reason: String,
+) -> ToleranceScanReport {
+    let target_max_runout_um = if load_case.target_max_runout_um.is_finite() {
+        load_case.target_max_runout_um
+    } else {
+        0.0
+    };
+    ToleranceScanReport {
+        assembly_name: name.to_string(),
+        sample_count: 0,
+        effective_radial_clamping_force_n: 0.0,
+        centrifugal_loss_n: 0.0,
+        rigid_worst_case_runout_um: 0.0,
+        elastic_mean_runout_um: 0.0,
+        elastic_p99_runout_um: 0.0,
+        elastic_averaging_gain_pct: 0.0,
+        cone_contact_bearing_pct: 0.0,
+        cone_edge_loading_risk: true,
+        cone_wear_work_mj_per_cycle: 0.0,
+        bolt_lift_off_safety_factor: 0.0,
+        max_joint_gap_opening_um: 0.0,
+        chip_coolant_ingress_risk: false,
+        overconstraint_detected: false,
+        overconstraint_relief_um: 0.0,
+        total_safe_cost_saving_pct: 0.0,
+        items: Vec::new(),
+        release_grade_fastener_verified: false,
+        fastener_spec_diagnostics: vec![reason.clone()],
+        load_contract: LoadContractAudit::default(),
+        halton_seed,
+        scan_identity,
+        all_tolerances_bound: false,
+        release_grade_tolerance_verified: false,
+        tolerance_binding_diagnostics: vec![reason.clone()],
+        using_exploratory_template_defaults: false,
+        pmi_bound_spec_count: 0,
+        exploratory_template_warning: None,
+        target_binding_reports: Vec::new(),
+        target_max_runout_um,
+        target_runout_met: false,
+        passed: false,
+        overall_verdict: crate::verify::OverallEngineeringVerdict::Fail,
+        verdict_reason: reason.clone(),
+        geometry_valid: false,
+        geometry_rejection_reason: Some(reason),
+    }
+}
+
+/// Default 3D Monte-Carlo configuration for part/assembly tolerance checks using production
+/// capability floor `min_required_cpk = 1.33`.
+pub fn default_part_monte_carlo_config() -> crate::metrology::MonteCarlo3DConfig {
+    crate::metrology::MonteCarlo3DConfig {
+        min_required_cpk: DEFAULT_MIN_REQUIRED_CPK_PRODUCTION,
+        ..crate::metrology::MonteCarlo3DConfig::default()
+    }
+}
+
+fn finalize_monte_carlo_part_report(
+    part_name: String,
+    cfg: &crate::metrology::MonteCarlo3DConfig,
+) -> MonteCarlo3dPartReport {
+    let mut report = crate::metrology::run_3d_tolerance_monte_carlo(cfg);
+    let target_valid = cfg.target_max_tir_um.is_finite() && cfg.target_max_tir_um > 0.0;
+    let target_max_runout_um = if cfg.target_max_tir_um.is_finite() {
+        cfg.target_max_tir_um
+    } else {
+        0.0
+    };
+    let min_required_cpk = if cfg.min_required_cpk.is_finite() && cfg.min_required_cpk > 0.0 {
+        cfg.min_required_cpk
+    } else {
+        DEFAULT_MIN_REQUIRED_CPK_PRODUCTION
+    };
+    let target_runout_met = target_valid
+        && report.sample_count > 0
+        && report.p9973_tir_um.is_finite()
+        && report.p9973_tir_um <= cfg.target_max_tir_um;
+    let effective_cpk = if report.cpk.is_finite() && report.cpk_quantile.is_finite() {
+        report.cpk.min(report.cpk_quantile)
+    } else {
+        f64::NAN
+    };
+    let cpk_target_met =
+        report.sample_count > 0 && effective_cpk.is_finite() && effective_cpk >= min_required_cpk;
+
+    let (overall_verdict, verdict_reason) = if report.status
+        == crate::metrology::MetrologyStatus::NotVerified
+        || report.sample_count == 0
+    {
+        report.passed = false;
+        (
+            crate::verify::OverallEngineeringVerdict::NotVerified,
+            report.summary_de.clone(),
+        )
+    } else if !target_runout_met {
+        report.passed = false;
+        report.status = crate::metrology::MetrologyStatus::Fail;
+        (
+            crate::verify::OverallEngineeringVerdict::Fail,
+            format!(
+                "3D-Monte-Carlo Rundlauf P99.73 ({:.2} µm) überschreitet Zielwert ({:.2} µm)",
+                report.p9973_tir_um, target_max_runout_um
+            ),
+        )
+    } else if !cpk_target_met {
+        report.passed = false;
+        report.status = crate::metrology::MetrologyStatus::Fail;
+        (
+            crate::verify::OverallEngineeringVerdict::Fail,
+            format!(
+                "3D-Monte-Carlo Prozessfähigkeit Cpk ({:.2}, Quantil {:.2}) unterschreitet Mindestwert ({:.2})",
+                report.cpk, report.cpk_quantile, min_required_cpk
+            ),
+        )
+    } else {
+        report.passed = true;
+        report.status = crate::metrology::MetrologyStatus::Pass;
+        (
+            crate::verify::OverallEngineeringVerdict::Pass,
+            format!(
+                "3D-Monte-Carlo bestanden: P99.73 ({:.2} µm) <= Zielwert ({:.2} µm) und Cpk ({:.2}) >= {:.2}",
+                report.p9973_tir_um, target_max_runout_um, effective_cpk, min_required_cpk
+            ),
+        )
+    };
+
+    MonteCarlo3dPartReport {
+        report,
+        part_name,
+        geometry_valid: true,
+        target_max_runout_um,
+        target_runout_met,
+        min_required_cpk,
+        cpk_target_met,
+        overall_verdict,
+        verdict_reason,
+    }
+}
+
+/// Runs a 3D statistical tolerance Monte-Carlo simulation bound to a live [`PartDocument`] and its
+/// [`crate::eval::RebuildOutput`], failing closed (`Err`) whenever geometry is empty, zero-volume,
+/// or has a non-finite/degenerate bounding box.
+pub fn run_3d_monte_carlo_for_part_checked(
+    part: &PartDocument,
+    build: &crate::eval::RebuildOutput,
+    cfg: &crate::metrology::MonteCarlo3DConfig,
+) -> Result<MonteCarlo3dPartReport, CoreError> {
+    validate_part_geometry_for_tolerance_scan(part, build)?;
+    Ok(finalize_monte_carlo_part_report(part.name.clone(), cfg))
+}
+
+/// Runs a 3D statistical tolerance Monte-Carlo simulation bound to an [`AssemblyDocument`] and
+/// optional [`AssemblyBuildOutput`], failing closed (`Err`) on empty/zero-volume assemblies.
+pub fn run_3d_monte_carlo_for_assembly_checked(
+    asm: &AssemblyDocument,
+    build: Option<&AssemblyBuildOutput>,
+    cfg: &crate::metrology::MonteCarlo3DConfig,
+) -> Result<MonteCarlo3dPartReport, CoreError> {
+    validate_assembly_geometry_for_tolerance_scan(asm, build)?;
+    Ok(finalize_monte_carlo_part_report(asm.name.clone(), cfg))
+}
+
+/// Strict fail-closed entry point for [`run_tolerance_scan_with_context`]: returns `Err` whenever
+/// the part has empty, zero-volume, or non-finite geometry instead of fabricating synthetic values.
+pub fn run_tolerance_scan_with_context_checked(
+    part: &PartDocument,
+    build: &crate::eval::RebuildOutput,
+    load_case: &ScanLoadCase,
+    specs: &[ToleranceParameterSpec],
+    sample_count: usize,
+    halton_seed: u64,
+) -> Result<ToleranceScanReport, CoreError> {
+    validate_part_geometry_for_tolerance_scan(part, build)?;
+    Ok(run_tolerance_scan_with_context(
+        part,
+        build,
+        load_case,
+        specs,
+        sample_count,
+        halton_seed,
+    ))
+}
+
+/// Strict fail-closed entry point for [`run_part_tolerance_scan`]: rebuilds `part`, validates
+/// finite positive-volume geometry, and returns `Err` on empty/zero-volume parts.
+pub fn run_part_tolerance_scan_checked(
+    part: &PartDocument,
+    solid: Option<&BrepSolid>,
+    load_case: &ScanLoadCase,
+    specs: &[ToleranceParameterSpec],
+    sample_count: usize,
+    halton_seed: u64,
+) -> Result<ToleranceScanReport, CoreError> {
+    let live_build = part.rebuild(0.3);
+    validate_part_geometry_for_tolerance_scan(part, &live_build)?;
+    let solid_for_id = solid.or(live_build.solid.as_ref());
+    Ok(run_tolerance_scan_with_context_and_solid(
+        part,
+        &live_build,
+        solid_for_id,
+        load_case,
+        specs,
+        sample_count,
+        halton_seed,
+    ))
+}
+
+/// Strict fail-closed entry point for [`run_assembly_tolerance_scan_bound`]: validates active
+/// assembly geometry and returns `Err` on empty/zero-volume assemblies.
+pub fn run_assembly_tolerance_scan_bound_checked(
+    asm: &AssemblyDocument,
+    build: Option<&AssemblyBuildOutput>,
+    load_case: &ScanLoadCase,
+    specs: &[ToleranceParameterSpec],
+    sample_count: usize,
+    halton_seed: u64,
+) -> Result<ToleranceScanReport, CoreError> {
+    validate_assembly_geometry_for_tolerance_scan(asm, build)?;
+    Ok(run_assembly_tolerance_scan_bound(
+        asm,
+        build,
+        load_case,
+        specs,
+        sample_count,
+        halton_seed,
+    ))
+}
+
 /// Runs a tolerance scan bound directly to a [`PartDocument`] AND its live rebuilt
 /// [`crate::eval::RebuildOutput`], verifying every claimed face/TNP/feature/PMI binding target
 /// against the live B-Rep solid before classifying specs or marking `all_tolerances_bound`.
+///
+/// Fails closed (returns a rejected `geometry_valid = false`, `passed = false`,
+/// `overall_verdict = Fail`, zeroed-metrics report — NEVER fabricating synthetic clamping force or
+/// runout) when the part has empty/zero-volume/non-finite geometry. Prefer
+/// [`run_tolerance_scan_with_context_checked`] when an explicit `Result` is desired.
 pub fn run_tolerance_scan_with_context(
     part: &PartDocument,
     build: &crate::eval::RebuildOutput,
@@ -5091,6 +5485,15 @@ fn run_tolerance_scan_with_context_and_solid(
         sample_count,
         halton_seed,
     );
+    if let Err(geom_err) = validate_part_geometry_for_tolerance_scan(part, build) {
+        return make_rejected_geometry_scan_report(
+            &part.name,
+            load_case,
+            halton_seed,
+            Some(id),
+            geom_err.to_string(),
+        );
+    }
     if specs.is_empty() {
         return run_assembly_tolerance_scan_with_options(
             &part.name,
@@ -5126,6 +5529,14 @@ fn run_tolerance_scan_with_context_and_solid(
     if !report.tolerance_binding_diagnostics.is_empty() {
         report.release_grade_tolerance_verified = false;
     }
+    if !report.release_grade_tolerance_verified
+        && report.overall_verdict == crate::verify::OverallEngineeringVerdict::Pass
+    {
+        report.verdict_reason = format!(
+            "Rundlauf P99 ({:.2} µm) <= Zielwert ({:.2} µm) (Hinweis: explorative Lastannahme/ungebundene PMI — keine Produktionsfreigabe)",
+            report.elastic_p99_runout_um, report.target_max_runout_um
+        );
+    }
     report.target_binding_reports = binding_reports;
     report
 }
@@ -5142,6 +5553,9 @@ pub fn run_release_grade_bound_tolerance_scan_with_context(
     halton_seed: u64,
 ) -> Result<ToleranceScanReport, Vec<String>> {
     let mut errs = Vec::new();
+    if let Err(geom_err) = validate_part_geometry_for_tolerance_scan(part, build) {
+        errs.push(geom_err.to_string());
+    }
     if let Err(lc_errs) = validate_tolerance_scan_release_readiness(load_case) {
         errs.extend(lc_errs);
     }
@@ -5210,6 +5624,15 @@ pub fn run_assembly_tolerance_scan_bound(
         sample_count,
         halton_seed,
     );
+    if let Err(geom_err) = validate_assembly_geometry_for_tolerance_scan(asm, build) {
+        return make_rejected_geometry_scan_report(
+            &asm.name,
+            load_case,
+            halton_seed,
+            Some(id),
+            geom_err.to_string(),
+        );
+    }
     if specs.is_empty() {
         return run_assembly_tolerance_scan_with_options(
             &asm.name,
@@ -5237,6 +5660,12 @@ pub fn run_assembly_tolerance_scan_bound(
             if !report.tolerance_binding_diagnostics.contains(&d) {
                 report.tolerance_binding_diagnostics.push(d);
             }
+        }
+        if report.overall_verdict == crate::verify::OverallEngineeringVerdict::Pass {
+            report.verdict_reason = format!(
+                "Rundlauf P99 ({:.2} µm) <= Zielwert ({:.2} µm) (Hinweis: explorative Lastannahme/ungebundene PMI — keine Produktionsfreigabe)",
+                report.elastic_p99_runout_um, report.target_max_runout_um
+            );
         }
     }
     report.target_binding_reports = binding_reports;
@@ -5572,6 +6001,78 @@ pub fn run_assembly_tolerance_scan_with_options(
         None
     };
 
+    let target_valid =
+        load_case.target_max_runout_um.is_finite() && load_case.target_max_runout_um > 0.0;
+    let target_max_runout_um = if load_case.target_max_runout_um.is_finite() {
+        load_case.target_max_runout_um
+    } else {
+        0.0
+    };
+    let metrics_finite = base_sim.p99_runout_um.is_finite()
+        && base_sim.mean_runout_um.is_finite()
+        && effective_radial_clamping_force_n.is_finite()
+        && bolt_lift_off_safety_factor.is_finite()
+        && max_joint_gap_opening_um.is_finite();
+    let target_runout_met =
+        target_valid && metrics_finite && base_sim.p99_runout_um <= load_case.target_max_runout_um;
+    let passed = target_runout_met && metrics_finite && !chip_coolant_ingress_risk;
+    let (overall_verdict, verdict_reason) = if !target_valid {
+        (
+            crate::verify::OverallEngineeringVerdict::Fail,
+            format!(
+                "Ungültiger Ziel-Rundlauf (target_max_runout_um={} µm muss endlich und > 0 µm sein)",
+                load_case.target_max_runout_um
+            ),
+        )
+    } else if !metrics_finite {
+        (
+            crate::verify::OverallEngineeringVerdict::Fail,
+            "Nicht-endliches Simulationsergebnis (NaN/Inf) — Toleranz-Scan fehlgeschlagen"
+                .to_string(),
+        )
+    } else if !target_runout_met {
+        (
+            crate::verify::OverallEngineeringVerdict::Fail,
+            format!(
+                "Rundlauf P99 ({:.2} µm) überschreitet Zielwert ({:.2} µm)",
+                base_sim.p99_runout_um, target_max_runout_um
+            ),
+        )
+    } else if chip_coolant_ingress_risk {
+        (
+            crate::verify::OverallEngineeringVerdict::Fail,
+            format!(
+                "Flansch-Klaffen ({:.2} µm) überschreitet zulässigen Spalt ({:.2} µm) — Späne-/KSS-Eintrittsrisiko",
+                max_joint_gap_opening_um,
+                load_case.max_allowed_gap_um.max(0.0)
+            ),
+        )
+    } else if using_exploratory_template_defaults {
+        (
+            crate::verify::OverallEngineeringVerdict::NotVerified,
+            format!(
+                "Exploratives Screening: Rundlauf P99 ({:.2} µm) <= Zielwert ({:.2} µm), jedoch Standard-Vorlagen aktiv — keine Freigabeverifikation (NOT_VERIFIED)",
+                base_sim.p99_runout_um, target_max_runout_um
+            ),
+        )
+    } else if release_grade_tolerance_verified {
+        (
+            crate::verify::OverallEngineeringVerdict::Pass,
+            format!(
+                "Freigabe-Toleranz-Scan bestanden: Rundlauf P99 ({:.2} µm) <= Zielwert ({:.2} µm)",
+                base_sim.p99_runout_um, target_max_runout_um
+            ),
+        )
+    } else {
+        (
+            crate::verify::OverallEngineeringVerdict::Pass,
+            format!(
+                "Rundlauf P99 ({:.2} µm) <= Zielwert ({:.2} µm) (Hinweis: explorative Lastannahme/ungebundene PMI — keine Produktionsfreigabe)",
+                base_sim.p99_runout_um, target_max_runout_um
+            ),
+        )
+    };
+
     ToleranceScanReport {
         assembly_name: assembly_name.to_string(),
         sample_count: n_samples,
@@ -5603,6 +6104,13 @@ pub fn run_assembly_tolerance_scan_with_options(
         pmi_bound_spec_count,
         exploratory_template_warning,
         target_binding_reports: Vec::new(),
+        target_max_runout_um,
+        target_runout_met,
+        passed,
+        overall_verdict,
+        verdict_reason,
+        geometry_valid: true,
+        geometry_rejection_reason: None,
     }
 }
 
