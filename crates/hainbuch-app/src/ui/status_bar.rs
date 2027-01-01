@@ -9,10 +9,22 @@ use crate::commands::PendingFeatureCmd;
 use crate::document::{AutosaveStatus, DocumentController};
 use crate::ui::i18n::localize_error_message_de;
 use crate::ui::theme::active_theme_tokens;
-use crate::ui::{tr, PanelVisibility, UnitSystem, ViewportTool};
+use crate::ui::{tr, CenterMode, PanelVisibility, UnitSystem, ViewportTool};
 use crate::viewport::{MeshBvh, PlaneTarget, SelectionEngine};
 use egui::{Frame, Margin, Pos2, Rect, RichText, Stroke};
 use hainbuch_core::threads::{DetectedThread, ThreadDetectionSource};
+
+/// Summary of the currently solved assembly displayed in the bottom status bar
+/// whenever `CenterMode::Assembly` is active (replacing single-part mass).
+#[derive(Debug, Clone)]
+pub struct StatusBarAssemblySummary {
+    pub component_count: usize,
+    pub total_volume_mm3: f64,
+    pub verified_total_mass_grams: Option<f64>,
+    pub all_materials_verified: bool,
+    pub any_material_drift: bool,
+    pub build_ms: f64,
+}
 
 /// Semantic severity level for the bottom status bar toast message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -229,6 +241,7 @@ pub fn draw_status_bar(
     );
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub fn draw_status_bar_with_level(
     ctx: &egui::Context,
@@ -247,6 +260,49 @@ pub fn draw_status_bar_with_level(
     gpu_backend_name: &str,
     mcp_sync_count: u64,
     status_level: StatusToastLevel,
+) {
+    draw_status_bar_with_assembly(
+        ctx,
+        ctrl,
+        panels,
+        pending_cmd,
+        awaiting_sketch_plane,
+        worker_busy_label,
+        tool,
+        selection,
+        selected_plane,
+        selected_plane_label,
+        cursor_world_pos,
+        bvh,
+        status_toast,
+        gpu_backend_name,
+        mcp_sync_count,
+        status_level,
+        CenterMode::Viewport3D,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_status_bar_with_assembly(
+    ctx: &egui::Context,
+    ctrl: &DocumentController,
+    panels: &mut PanelVisibility,
+    pending_cmd: Option<&PendingFeatureCmd>,
+    awaiting_sketch_plane: bool,
+    worker_busy_label: Option<&str>,
+    tool: ViewportTool,
+    selection: &SelectionEngine,
+    selected_plane: Option<PlaneTarget>,
+    selected_plane_label: Option<&str>,
+    cursor_world_pos: Option<[f64; 3]>,
+    bvh: &MeshBvh,
+    status_toast: &str,
+    gpu_backend_name: &str,
+    mcp_sync_count: u64,
+    status_level: StatusToastLevel,
+    center_mode: CenterMode,
+    assembly_summary: Option<&StatusBarAssemblySummary>,
 ) {
     let tk = active_theme_tokens();
     let status_frame = Frame::NONE
@@ -489,7 +545,71 @@ pub fn draw_status_bar_with_level(
             // left of the fixed telemetry strip so `Label::truncate()` never overflows rightward.
             let fixed_right_left_x = fixed_right_inner.inner.max(right_bounds.left());
             let (mass_text, mass_hover, mass_color, mass_strong) =
-                if let Some(drift) = ctrl.linked_source_drift_info() {
+                if center_mode == CenterMode::Assembly {
+                    if let Some(asm) = assembly_summary {
+                        let vol_str = panels
+                            .unit_system
+                            .format_volume_mm3(asm.total_volume_mm3);
+                        if asm.any_material_drift {
+                            let base = "Baugruppe DRIFT: Masse UNBEKANNT / N/A".to_string();
+                            let txt = if compact_narrow {
+                                base.clone()
+                            } else {
+                                format!("{base} | {vol_str} | {:.1} ms", asm.build_ms)
+                            };
+                            let tip = format!(
+                                "Baugruppe ({} Komp.): Mindestens eine verknüpfte Quelle hat Material-/Datei-DRIFT (NOT_VERIFIED) — Gesamtmasse UNBEKANNT / N/A",
+                                asm.component_count
+                            );
+                            (txt, tip, tk.accent_primary, true)
+                        } else if !asm.all_materials_verified
+                            || asm.verified_total_mass_grams.is_none()
+                        {
+                            let base = format!(
+                                "Baugruppe ({} Komp.): Masse UNBEKANNT / N/A",
+                                asm.component_count
+                            );
+                            let txt = if compact_narrow {
+                                base.clone()
+                            } else {
+                                format!("{base} | {vol_str} | {:.1} ms", asm.build_ms)
+                            };
+                            let tip = format!(
+                                "Baugruppe ({} Komp.): Nicht alle Komponenten besitzen ein verifiziertes Material — Gesamtmasse nicht verifiziert",
+                                asm.component_count
+                            );
+                            (txt, tip, tk.accent_primary, true)
+                        } else if let Some(mass_g) = asm.verified_total_mass_grams {
+                            let mass_str = panels.unit_system.format_mass_grams(mass_g);
+                            let full_txt = format!(
+                                "Baugruppe ({} Komp.): {mass_str} | {vol_str} | {:.1} ms",
+                                asm.component_count, asm.build_ms
+                            );
+                            let txt = if compact_narrow {
+                                format!(
+                                    "Baugruppe ({} Komp.): {mass_str} | {vol_str}",
+                                    asm.component_count
+                                )
+                            } else {
+                                full_txt.clone()
+                            };
+                            (txt, full_txt, tk.text_primary, false)
+                        } else {
+                            let msg = format!(
+                                "Baugruppe ({} Komp.): Masse UNBEKANNT / N/A",
+                                asm.component_count
+                            );
+                            (msg.clone(), msg, tk.accent_primary, true)
+                        }
+                    } else {
+                        (
+                            "Baugruppe: noch nicht geloest".to_string(),
+                            "Baugruppe noch nicht gelöst — Gesamtmasse erst nach Baugruppen-Lösung verfügbar".to_string(),
+                            tk.text_muted,
+                            false,
+                        )
+                    }
+                } else if let Some(drift) = ctrl.linked_source_drift_info() {
                     let old_sha = drift
                         .recorded_source_sha256
                         .as_deref()
@@ -650,6 +770,9 @@ pub fn draw_status_bar_with_level(
                         );
                     } else {
                         let mode = match tool {
+                            ViewportTool::Select if center_mode == CenterMode::Assembly => {
+                                tr(lang, "Baugruppen-Modus", "Assembly Mode")
+                            }
                             ViewportTool::Select => tr(lang, "Teile-Modus", "Part Mode"),
                             ViewportTool::Measure => tr(
                                 lang,
@@ -1160,6 +1283,206 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn c19c9_bug3_status_bar_shows_assembly_mass_in_assembly_mode_not_part_mass() {
+        use crate::ui::theme::{
+            apply_hainbuch_theme_mode, wcag_contrast_ratio, ThemeMode, ThemeTokens,
+        };
+        use egui::{Color32, Vec2};
+        use hainbuch_core::PartDocument;
+
+        fn collect_texts(out: &egui::FullOutput) -> Vec<(String, Rect, Color32)> {
+            fn walk(shape: &egui::Shape, acc: &mut Vec<(String, Rect, Color32)>) {
+                match shape {
+                    egui::Shape::Text(ts) => {
+                        let rect = ts.galley.rect.translate(ts.pos.to_vec2());
+                        let col = ts
+                            .galley
+                            .job
+                            .sections
+                            .first()
+                            .map(|s| s.format.color)
+                            .filter(|c| *c != Color32::PLACEHOLDER)
+                            .unwrap_or(ts.fallback_color);
+                        acc.push((ts.galley.text().to_string(), rect, col));
+                    }
+                    egui::Shape::Vec(list) => {
+                        for s in list {
+                            walk(s, acc);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut acc = Vec::new();
+            for clipped in &out.shapes {
+                walk(&clipped.shape, &mut acc);
+            }
+            acc
+        }
+
+        let ctrl = DocumentController::new(PartDocument::sample_hainbuch_flange());
+        assert!(
+            ctrl.doc.has_verified_material() && ctrl.mass_grams > 1000.0,
+            "Sample flange should have verified single-part mass (~1.635 kg), got {}",
+            ctrl.mass_grams
+        );
+        let part_mass_str = UnitSystem::Mm.format_mass_grams(ctrl.mass_grams);
+        let sel = SelectionEngine::default();
+        let empty_bvh = MeshBvh::default();
+
+        let render_case = |mode: ThemeMode,
+                           w: f32,
+                           cm: CenterMode,
+                           asm: Option<&StatusBarAssemblySummary>|
+         -> Vec<(String, Rect, Color32)> {
+            let ctx = egui::Context::default();
+            apply_hainbuch_theme_mode(&ctx, mode);
+            let mut panels = PanelVisibility::default();
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, 720.0))),
+                ..Default::default()
+            };
+            let mut out = Default::default();
+            for _ in 0..2 {
+                out = ctx.run(raw.clone(), |ctx| {
+                    draw_status_bar_with_assembly(
+                        ctx,
+                        &ctrl,
+                        &mut panels,
+                        None,
+                        false,
+                        None,
+                        ViewportTool::Select,
+                        &sel,
+                        None,
+                        None,
+                        None,
+                        &empty_bvh,
+                        "Baugruppe aktiv",
+                        "Metal",
+                        0,
+                        StatusToastLevel::Info,
+                        cm,
+                        asm,
+                    );
+                });
+            }
+            collect_texts(&out)
+        };
+
+        let verified_asm = StatusBarAssemblySummary {
+            component_count: 2,
+            total_volume_mm3: 416_800.0,
+            verified_total_mass_grams: Some(3270.0),
+            all_materials_verified: true,
+            any_material_drift: false,
+            build_ms: 14.2,
+        };
+        let unverified_asm = StatusBarAssemblySummary {
+            component_count: 2,
+            total_volume_mm3: 416_800.0,
+            verified_total_mass_grams: None,
+            all_materials_verified: false,
+            any_material_drift: false,
+            build_ms: 14.2,
+        };
+        let drift_asm = StatusBarAssemblySummary {
+            component_count: 2,
+            total_volume_mm3: 416_800.0,
+            verified_total_mass_grams: Some(3270.0),
+            all_materials_verified: true,
+            any_material_drift: true,
+            build_ms: 14.2,
+        };
+
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let tk = ThemeTokens::for_mode(mode);
+
+            // 1. Assembly mode with verified assembly mass -> shows 3.270 kg, NEVER single-part 1.635 kg
+            for w in [1024.0_f32, 1280.0] {
+                let texts = render_case(mode, w, CenterMode::Assembly, Some(&verified_asm));
+                assert!(
+                    texts.iter().any(
+                        |(t, _, _)| t.contains("Baugruppe (2 Komp.)") && t.contains("3.270 kg")
+                    ),
+                    "Expected assembly mass '3.270 kg' at {w}px ({mode:?}), got: {texts:?}"
+                );
+                assert!(
+                    !texts.iter().any(|(t, _, _)| t.contains(&part_mass_str)),
+                    "Single-part mass '{part_mass_str}' leaked into Assembly status bar at {w}px ({mode:?}): {texts:?}"
+                );
+                for (t, _, col) in &texts {
+                    let cr = wcag_contrast_ratio(*col, tk.status_bg);
+                    assert!(
+                        cr >= 4.5,
+                        "Assembly status bar text '{t}' contrast {cr:.2} < 4.5 in {mode:?}"
+                    );
+                }
+            }
+
+            // 2. Assembly mode with unverified material -> red UNBEKANNT / N/A, never single-part mass
+            let texts_unv = render_case(mode, 1280.0, CenterMode::Assembly, Some(&unverified_asm));
+            let unv_item = texts_unv
+                .iter()
+                .find(|(t, _, _)| t.contains("Baugruppe (2 Komp.): Masse UNBEKANNT / N/A"))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "Expected unverified assembly mass warning in {mode:?}, got: {texts_unv:?}"
+                    )
+                });
+            assert_eq!(unv_item.2, tk.accent_primary);
+            assert!(
+                !texts_unv.iter().any(|(t, _, _)| t.contains(&part_mass_str)),
+                "Single-part mass leaked when assembly material is unverified"
+            );
+
+            // 3. Assembly mode with material drift -> red Baugruppe DRIFT, never single-part mass
+            let texts_drift = render_case(mode, 1280.0, CenterMode::Assembly, Some(&drift_asm));
+            let drift_item = texts_drift
+                .iter()
+                .find(|(t, _, _)| t.contains("Baugruppe DRIFT: Masse UNBEKANNT / N/A"))
+                .unwrap_or_else(|| {
+                    panic!("Expected assembly DRIFT warning in {mode:?}, got: {texts_drift:?}")
+                });
+            assert_eq!(drift_item.2, tk.accent_primary);
+            assert!(
+                !texts_drift
+                    .iter()
+                    .any(|(t, _, _)| t.contains(&part_mass_str)),
+                "Single-part mass leaked when assembly has drift"
+            );
+
+            // 4. Assembly mode before first solve (None) -> "Baugruppe: noch nicht geloest", never single-part mass
+            let texts_none = render_case(mode, 1280.0, CenterMode::Assembly, None);
+            assert!(
+                texts_none
+                    .iter()
+                    .any(|(t, _, _)| t.contains("Baugruppe: noch nicht geloest")),
+                "Expected 'Baugruppe: noch nicht geloest' in {mode:?}, got: {texts_none:?}"
+            );
+            assert!(
+                !texts_none
+                    .iter()
+                    .any(|(t, _, _)| t.contains(&part_mass_str)),
+                "Single-part mass leaked when assembly is not yet solved"
+            );
+
+            // 5. Part mode (Viewport3D) still displays single-part mass normally
+            let texts_part = render_case(mode, 1280.0, CenterMode::Viewport3D, Some(&verified_asm));
+            assert!(
+                texts_part
+                    .iter()
+                    .any(|(t, _, _)| t.contains(&part_mass_str)),
+                "Part mode must still show single-part mass '{part_mass_str}', got: {texts_part:?}"
+            );
+            assert!(
+                !texts_part.iter().any(|(t, _, _)| t.contains("Baugruppe (")),
+                "Assembly mass should not appear in Viewport3D part mode"
+            );
         }
     }
 }

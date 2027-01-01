@@ -5,9 +5,9 @@
 //! - Interactive 3D projected viewport of solved assembly components + Explosion lines + Collision highlight + BOM
 
 use crate::ui::i18n::{active_unit_system, t};
-use crate::ui::theme::{
-    CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_SURFACE_WHITE,
-};
+use crate::ui::theme::active_theme_tokens;
+#[cfg(test)]
+use crate::ui::theme::{CAD_AMBER, CAD_GREEN, HAINBUCH_RED};
 use crate::viewport::bvh::AssemblyBvhVersionStamp;
 use crate::viewport::{
     build_culled_lod_assembly_batches_with_visibility, AssemblyBvh, AssemblyBvhBuildKind,
@@ -1839,10 +1839,11 @@ pub fn ui_assembly(
     let mut ui_action = AssemblyUiAction::None;
     let mut need_solve = !state.has_solved_output();
     let mut user_mutated = false;
+    let tk = active_theme_tokens();
 
     ui.heading(
         RichText::new("Interaktive Baugruppe (6-DOF SE(3) Solver & 3D-Ansicht)")
-            .color(HAINBUCH_RED),
+            .color(tk.accent_primary),
     );
 
     // Top Assembly Action Bar
@@ -2168,14 +2169,14 @@ pub fn ui_assembly(
     if let Some(err_msg) = state.last_export_error.clone() {
         let mut dismiss = false;
         Frame::NONE
-            .fill(Color32::from_rgb(254, 240, 240))
-            .stroke(Stroke::new(1.2_f32, HAINBUCH_RED))
+            .fill(tk.error_bg)
+            .stroke(Stroke::new(1.2_f32, tk.accent_primary))
             .corner_radius(CornerRadius::same(4))
             .inner_margin(Margin::symmetric(8, 4))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(
-                        HAINBUCH_RED,
+                        tk.accent_primary,
                         RichText::new(format!("Export-Fehler: {}", sanitize_ui_text(&err_msg)))
                             .small()
                             .strong(),
@@ -2296,7 +2297,7 @@ pub fn ui_assembly(
                 }
             } else {
                 ui.colored_label(
-                    HAINBUCH_RED,
+                    tk.accent_primary,
                     RichText::new(format!(
                         "{}: UNBEKANNT / N/A",
                         t("Gesamtmasse", "Total Mass")
@@ -2318,31 +2319,35 @@ pub fn ui_assembly(
                 ));
             } else {
                 ui.colored_label(
-                    HAINBUCH_RED,
+                    tk.accent_primary,
                     RichText::new(format!("{}: UNBEKANNT / N/A", t("Schwerpunkt", "CG"))).strong(),
                 );
             }
             ui.separator();
             if all_mat_verified {
-                ui.colored_label(CAD_GREEN, "Werkstoffe: VERIFIZIERT");
+                ui.colored_label(tk.accent_success, "Werkstoffe: VERIFIZIERT");
             } else if any_drift {
                 ui.colored_label(
-                    HAINBUCH_RED,
+                    tk.accent_primary,
                     RichText::new("Werkstoffe: DRIFT / UNBEKANNT / N/A").strong(),
                 );
             } else {
                 ui.colored_label(
-                    HAINBUCH_RED,
+                    tk.accent_primary,
                     RichText::new("Werkstoffe: UNBEKANNT / N/A (nicht verifiziert)").strong(),
                 );
             }
             if state.lightweight_ldr_mode {
                 ui.separator();
                 if all_mat_verified {
-                    ui.colored_label(CAD_GREEN, "LDR-Material: VERIFIZIERT");
+                    ui.colored_label(tk.accent_success, "LDR-Material: VERIFIZIERT");
                 } else {
                     ui.colored_label(
-                        if any_drift { HAINBUCH_RED } else { CAD_AMBER },
+                        if any_drift {
+                            tk.accent_primary
+                        } else {
+                            tk.accent_warning
+                        },
                         RichText::new("LDR-Material: UNBEKANNT / N/A").strong(),
                     );
                 }
@@ -2357,31 +2362,34 @@ pub fn ui_assembly(
             ui.separator();
             let (st_txt, st_col) = match out.solve_status {
                 AssemblySolveStatus::FullyConstrained => {
-                    ("Voll bestimmt (0 DOF)".to_string(), CAD_GREEN)
+                    ("Voll bestimmt (0 DOF)".to_string(), tk.accent_success)
                 }
                 AssemblySolveStatus::UnderConstrained => (
                     format!("Unterbestimmt ({} DOF)", out.total_remaining_dof),
-                    CAD_AMBER,
+                    tk.accent_warning,
                 ),
                 AssemblySolveStatus::OverConstrained => (
                     format!("Ueberbestimmt ({} DOF)", out.total_remaining_dof),
-                    CAD_AMBER,
+                    tk.accent_warning,
                 ),
                 AssemblySolveStatus::Inconsistent => {
-                    ("INKONSISTENT / KONFLIKT!".to_string(), HAINBUCH_RED)
+                    ("INKONSISTENT / KONFLIKT!".to_string(), tk.accent_primary)
                 }
             };
             ui.colored_label(st_col, st_txt);
             ui.separator();
             if hits == 0 {
-                ui.colored_label(CAD_GREEN, "0 Kollisionen (OK)");
+                ui.colored_label(tk.accent_success, "0 Kollisionen (OK)");
             } else {
-                ui.colored_label(HAINBUCH_RED, format!("[!] {hits} Kollision(en) erkannt!"));
+                ui.colored_label(
+                    tk.accent_primary,
+                    format!("[!] {hits} Kollision(en) erkannt!"),
+                );
             }
             if !out.missing_components.is_empty() {
                 ui.separator();
                 ui.colored_label(
-                    HAINBUCH_RED,
+                    tk.accent_primary,
                     format!(
                         "[!] {} fehlende Komponente(n)",
                         out.missing_components.len()
@@ -2392,7 +2400,11 @@ pub fn ui_assembly(
             if !out.material_warnings.is_empty() {
                 ui.separator();
                 ui.colored_label(
-                    if any_drift { HAINBUCH_RED } else { CAD_AMBER },
+                    if any_drift {
+                        tk.accent_primary
+                    } else {
+                        tk.accent_warning
+                    },
                     format!(
                         "[!] {} Material-Hinweis(e)",
                         out.material_warnings.len()
@@ -2409,7 +2421,7 @@ pub fn ui_assembly(
                     AssemblyBvhBuildKind::FullRebuild => "Full",
                 };
                 ui.colored_label(
-                    CAD_BLUE,
+                    tk.accent_info,
                     format!(
                         "GPU-Instancing: {}/{} sichtbar ({} culled, {} LOD) -> {} Draw-Calls ({} gespart) | BVH: {} BLAS / {} Leaves ({bvh_mode}, {:.2} ms)",
                         state.instancing_stats.visible_instances,
@@ -2462,9 +2474,9 @@ pub fn ui_assembly(
                 ui.separator();
                 ui.colored_label(
                     if ok_links == out.in_context_resolved.len() {
-                        CAD_GREEN
+                        tk.accent_success
                     } else {
-                        HAINBUCH_RED
+                        tk.accent_primary
                     },
                     format!(
                         "In-Context: {}/{} aktiv",
@@ -2475,11 +2487,15 @@ pub fn ui_assembly(
             }
         });
         if !all_mat_verified {
-            let banner_col = if any_drift { HAINBUCH_RED } else { CAD_AMBER };
-            let banner_bg = if any_drift {
-                Color32::from_rgb(254, 240, 240)
+            let banner_col = if any_drift {
+                tk.accent_primary
             } else {
-                Color32::from_rgb(255, 248, 232)
+                tk.accent_warning
+            };
+            let banner_bg = if any_drift {
+                tk.error_bg
+            } else {
+                tk.warning_bg
             };
             Frame::NONE
                 .fill(banner_bg)
@@ -2492,7 +2508,7 @@ pub fn ui_assembly(
                     } else {
                         "NOT_VERIFIED: Unbestaetigte Werkstoffe — Masse & Schwerpunkt: UNBEKANNT / N/A (BOM-/URDF-/Masse-Exporte & Kontakt-FEM gesperrt; Geometrie-Exporte STEP/STL & Entwurfszeichnung verfuegbar)"
                     };
-                    ui.colored_label(HAINBUCH_RED, RichText::new(hdr).small().strong());
+                    ui.colored_label(tk.accent_primary, RichText::new(hdr).small().strong());
                     if !out.unverified_material_components.is_empty() {
                         ui.label(
                             RichText::new(format!(
@@ -2500,7 +2516,7 @@ pub fn ui_assembly(
                                 sanitize_ui_text(&out.unverified_material_components.join(" | "))
                             ))
                             .small()
-                            .color(CAD_NAVY),
+                            .color(tk.text_primary),
                         );
                     } else if !out.material_warnings.is_empty() {
                         ui.label(
@@ -2509,7 +2525,7 @@ pub fn ui_assembly(
                                 sanitize_ui_text(&out.material_warnings.join(" | "))
                             ))
                             .small()
-                            .color(CAD_NAVY),
+                            .color(tk.text_primary),
                         );
                     }
                 });
@@ -2624,11 +2640,22 @@ pub fn ui_assembly(
     ui.separator();
 
     // Interactive Component Position / Fix Editor + Mate Creator
+    // Responsive layout: side-by-side themed cards >= 860 px, cleanly stacked < 860 px
+    // so long component names, material badges, Mate tables, and BOM grids NEVER overlap.
     let mut comp_changed = false;
+    const TWO_COL_MIN_WIDTH: f32 = 860.0;
+    let use_two_cols = ui.available_width() >= TWO_COL_MIN_WIDTH;
 
-    ui.columns(2, |cols| {
-        // Left Column: Components + Interactive Move/Rotate/Fix
-        cols[0].strong("Komponenten (Anklicken zum Verschieben/Fixieren)");
+    let render_left_pane = |ui: &mut egui::Ui,
+                            state: &mut AssemblyWorkspaceState,
+                            comp_changed: &mut bool,
+                            user_mutated: &mut bool,
+                            status_toast: &mut String| {
+        let tk = active_theme_tokens();
+        ui.set_width(ui.available_width());
+        ui.set_max_width(ui.available_width());
+        ui.strong("Komponenten (Anklicken zum Verschieben/Fixieren)");
+        ui.add_space(4.0);
         let mut vis_toggle: Option<(u32, bool)> = None;
         let mut sup_toggle: Option<(u32, bool)> = None;
         let mut reparent_into: Option<(u32, u32)> = None;
@@ -2671,86 +2698,104 @@ pub fn ui_assembly(
             let mut is_visible = !state.hidden_components.contains(&c.id);
             let mut is_suppressed = c.suppressed;
             let meta_opt = solved_comp_meta.iter().find(|m| m.id == c.id);
-            cols[0].horizontal(|ui| {
-                let (sw_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                ui.painter().rect_filled(sw_rect, 2.0, swatch);
-                if ui
-                    .selectable_label(
-                        sel,
-                        format!(
-                            "#{} {} {}",
-                            c.id,
-                            c.name,
-                            if c.fixed { "[FIX]" } else { "[FREI]" }
-                        ),
-                    )
-                    .clicked()
-                {
-                    state.selected_comp = Some(c.id);
-                }
-                if let Some(meta) = meta_opt {
-                    if meta.source_drift_detected {
-                        ui.colored_label(
-                            HAINBUCH_RED,
-                            RichText::new("[DRIFT: UNBEKANNT / N/A]").small().strong(),
-                        );
-                    } else if !meta.material_status.is_verified() {
-                        ui.colored_label(
-                            HAINBUCH_RED,
-                            RichText::new("[UNBEKANNT / N/A]").small().strong(),
-                        );
-                    } else if let Some(mat) = meta.verified_material {
-                        ui.colored_label(
-                            CAD_GREEN,
-                            RichText::new(format!("[{}]", mat.name())).small(),
-                        );
-                    }
-                }
-                if ui.checkbox(&mut is_visible, "Sichtbar").changed() {
-                    vis_toggle = Some((c.id, is_visible));
-                }
-                if ui.checkbox(&mut is_suppressed, "Unterdr.").changed() {
-                    sup_toggle = Some((c.id, is_suppressed));
-                }
-                if ui.checkbox(&mut c.fixed, "Fixiert").changed() {
-                    comp_changed = true;
-                }
-                if let ComponentSource::SubAssembly(ref sub_doc) = c.source {
-                    if ui
-                        .checkbox(&mut c.flexible, "Flexible")
-                        .on_hover_text(
-                            "Unterbaugruppe flexibel loesen (interne Freiheitsgrade aktivieren)",
+            let row_title = format!(
+                "#{} {} {}",
+                c.id,
+                c.name,
+                if c.fixed { "[FIX]" } else { "[FREI]" }
+            );
+            Frame::NONE
+                .fill(if sel { tk.active_bg } else { tk.faint_bg })
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if sel { tk.accent_primary } else { tk.border },
+                ))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::symmetric(6, 4))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let (sw_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                        ui.painter().rect_filled(sw_rect, 2.0, swatch);
+                        let lbl_btn = egui::Button::new(
+                            RichText::new(&row_title).color(if sel {
+                                tk.accent_primary
+                            } else {
+                                tk.text_primary
+                            }),
                         )
-                        .changed()
-                    {
-                        comp_changed = true;
-                    }
-                    if let Some(last_child) = sub_doc.components.last() {
+                        .selected(sel)
+                        .truncate();
+                        if ui.add(lbl_btn).on_hover_text(&row_title).clicked() {
+                            state.selected_comp = Some(c.id);
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some(meta) = meta_opt {
+                            if meta.source_drift_detected {
+                                ui.colored_label(
+                                    tk.accent_primary,
+                                    RichText::new("[DRIFT: UNBEKANNT / N/A]").small().strong(),
+                                );
+                            } else if !meta.material_status.is_verified() {
+                                ui.colored_label(
+                                    tk.accent_primary,
+                                    RichText::new("[UNBEKANNT / N/A]").small().strong(),
+                                );
+                            } else if let Some(mat) = meta.verified_material {
+                                ui.colored_label(
+                                    tk.accent_success,
+                                    RichText::new(format!("[{}]", mat.name())).small(),
+                                );
+                            }
+                        }
+                        if ui.checkbox(&mut is_visible, "Sichtbar").changed() {
+                            vis_toggle = Some((c.id, is_visible));
+                        }
+                        if ui.checkbox(&mut is_suppressed, "Unterdr.").changed() {
+                            sup_toggle = Some((c.id, is_suppressed));
+                        }
+                        if ui.checkbox(&mut c.fixed, "Fixiert").changed() {
+                            *comp_changed = true;
+                        }
+                        if let ComponentSource::SubAssembly(ref sub_doc) = c.source {
+                            if ui
+                                .checkbox(&mut c.flexible, "Flexible")
+                                .on_hover_text(
+                                    "Unterbaugruppe flexibel loesen (interne Freiheitsgrade aktivieren)",
+                                )
+                                .changed()
+                            {
+                                *comp_changed = true;
+                            }
+                            if let Some(last_child) = sub_doc.components.last() {
+                                if ui
+                                    .small_button("↑")
+                                    .on_hover_text("Letztes Kind aus Unterbaugruppe herausloesen")
+                                    .clicked()
+                                {
+                                    reparent_out = Some((c.id, last_child.id));
+                                }
+                            }
+                        } else if let Some(target_sub) = first_sub_id {
+                            if ui
+                                .small_button("→Sub")
+                                .on_hover_text("In Unterbaugruppe verschieben (Reparent)")
+                                .clicked()
+                            {
+                                reparent_into = Some((c.id, target_sub));
+                            }
+                        }
                         if ui
-                            .small_button("↑")
-                            .on_hover_text("Letztes Kind aus Unterbaugruppe herausloesen")
+                            .small_button("×")
+                            .on_hover_text("Komponente entfernen")
                             .clicked()
                         {
-                            reparent_out = Some((c.id, last_child.id));
+                            remove_comp_id = Some(c.id);
                         }
-                    }
-                } else if let Some(target_sub) = first_sub_id {
-                    if ui
-                        .small_button("→Sub")
-                        .on_hover_text("In Unterbaugruppe verschieben (Reparent)")
-                        .clicked()
-                    {
-                        reparent_into = Some((c.id, target_sub));
-                    }
-                }
-                if ui
-                    .small_button("×")
-                    .on_hover_text("Komponente entfernen")
-                    .clicked()
-                {
-                    remove_comp_id = Some(c.id);
-                }
-            });
+                    });
+                });
+            ui.add_space(3.0);
         }
         if let Some((cid, vis)) = vis_toggle {
             if state.is_component_hidden(cid) == vis {
@@ -2803,7 +2848,7 @@ pub fn ui_assembly(
                 state.picked_face_a = None;
             }
             state.clear_contact_fem_state();
-            comp_changed = true;
+            *comp_changed = true;
         }
 
         let mut pose_update: Option<(u32, [f64; 3], [f64; 3])> = None;
@@ -2815,18 +2860,19 @@ pub fn ui_assembly(
                 .component_material_source_bindings
                 .contains_key(&sel_id);
             let sel_meta = solved_comp_meta.iter().find(|m| m.id == sel_id);
-            if let Some(comp) = state
-                .assembly
-                .components
-                .iter()
-                .find(|c| c.id == sel_id)
-            {
+            if let Some(comp) = state.assembly.components.iter().find(|c| c.id == sel_id) {
                 let mut tr = comp.translation_mm;
                 let mut rot = comp.rotation_deg;
                 let mut pose_dirty = false;
-                cols[0].separator();
-                cols[0].strong(format!("Position / Drehung: #{} {}", comp.id, comp.name));
-                cols[0].horizontal(|ui| {
+                ui.separator();
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("Position / Drehung: #{} {}", comp.id, comp.name))
+                            .strong(),
+                    )
+                    .wrap(),
+                );
+                ui.horizontal_wrapped(|ui| {
                     ui.label("Pos:");
                     pose_dirty |= crate::ui::i18n::drag_length_mm_prefixed(
                         ui,
@@ -2853,28 +2899,16 @@ pub fn ui_assembly(
                     )
                     .changed();
                 });
-                cols[0].horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("Rot (°):");
                     pose_dirty |= ui
-                        .add(
-                            egui::DragValue::new(&mut rot[0])
-                                .prefix("Rx ")
-                                .speed(2.0),
-                        )
+                        .add(egui::DragValue::new(&mut rot[0]).prefix("Rx ").speed(2.0))
                         .changed();
                     pose_dirty |= ui
-                        .add(
-                            egui::DragValue::new(&mut rot[1])
-                                .prefix("Ry ")
-                                .speed(2.0),
-                        )
+                        .add(egui::DragValue::new(&mut rot[1]).prefix("Ry ").speed(2.0))
                         .changed();
                     pose_dirty |= ui
-                        .add(
-                            egui::DragValue::new(&mut rot[2])
-                                .prefix("Rz ")
-                                .speed(2.0),
-                        )
+                        .add(egui::DragValue::new(&mut rot[2]).prefix("Rz ").speed(2.0))
                         .changed();
                 });
                 if pose_dirty {
@@ -2883,8 +2917,8 @@ pub fn ui_assembly(
 
                 // Per-component authoritative material provenance & explicit manual override UI
                 let unit = active_unit_system();
-                cols[0].add_space(4.0);
-                cols[0].strong("Werkstoff & Provenienz (Komponente):");
+                ui.add_space(4.0);
+                ui.strong("Werkstoff & Provenienz (Komponente):");
                 if let Some(meta) = sel_meta {
                     let verified_ok = meta.material_status.is_verified()
                         && !meta.source_drift_detected
@@ -2903,8 +2937,12 @@ pub fn ui_assembly(
                     } else {
                         "UNBEKANNT / N/A".to_string()
                     };
-                    cols[0].colored_label(
-                        if verified_ok { CAD_GREEN } else { HAINBUCH_RED },
+                    ui.colored_label(
+                        if verified_ok {
+                            tk.accent_success
+                        } else {
+                            tk.accent_primary
+                        },
                         RichText::new(format!(
                             "Leaf: {} | Status: {} | Werkstoff: {} | Masse: {}{}",
                             if meta.leaf_id.is_empty() {
@@ -2935,10 +2973,12 @@ pub fn ui_assembly(
                                 .map(|m| format!("Quelle: {}", m.name()))
                         })
                         .unwrap_or_else(|| "Werkstoff waehlen (UNBEKANNT)...".to_string());
-                    cols[0].horizontal_wrapped(|ui| {
+                    let cb_w = (ui.available_width() - 120.0).clamp(140.0, 240.0);
+                    ui.horizontal_wrapped(|ui| {
                         ui.label("Expliziter Werkstoff:");
                         egui::ComboBox::from_id_salt(("asm_comp_mat_override_cb", sel_id))
                             .selected_text(selected_lbl)
+                            .width(cb_w)
                             .show_ui(ui, |ui| {
                                 for mat in MaterialKind::ALL {
                                     let checked = current_override == Some(mat);
@@ -3006,14 +3046,14 @@ pub fn ui_assembly(
         }
 
         // Komponenten-Muster (Linear / Kreis / Spiegeln)
-        cols[0].add_space(6.0);
-        cols[0].separator();
-        cols[0].strong("Komponenten-Muster (Linear / Kreis / Spiegeln)");
+        ui.add_space(6.0);
+        ui.separator();
+        ui.strong("Komponenten-Muster (Linear / Kreis / Spiegeln)");
         let pat_source_id = state
             .selected_comp
             .filter(|id| state.assembly.components.iter().any(|c| c.id == *id))
             .or_else(|| state.assembly.components.first().map(|c| c.id));
-        cols[0].horizontal_wrapped(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
                     pat_source_id.is_some(),
@@ -3033,7 +3073,7 @@ pub fn ui_assembly(
                         60.0,
                         1,
                     );
-                    comp_changed = true;
+                    *comp_changed = true;
                     *status_toast = format!("Lineares Komponentenmuster #{pid} hinzugefuegt");
                 }
             }
@@ -3051,7 +3091,7 @@ pub fn ui_assembly(
                         4,
                         360.0,
                     );
-                    comp_changed = true;
+                    *comp_changed = true;
                     *status_toast = format!("Kreis-Komponentenmuster #{pid} hinzugefuegt");
                 }
             }
@@ -3067,16 +3107,16 @@ pub fn ui_assembly(
                         [0.0, 0.0, 0.0],
                         [1.0, 0.0, 0.0],
                     );
-                    comp_changed = true;
+                    *comp_changed = true;
                     *status_toast = format!("Spiegelmuster #{pid} hinzugefuegt");
                 }
             }
         });
         if state.assembly.patterns.is_empty() {
-            cols[0].label(
+            ui.label(
                 RichText::new("(Keine Komponenten-Muster aktiv)")
                     .small()
-                    .color(CAD_MUTED),
+                    .color(tk.text_muted),
             );
         } else {
             let mut remove_pattern_id: Option<u32> = None;
@@ -3104,8 +3144,8 @@ pub fn ui_assembly(
                         format!("#{id} {name} (Spiegelebene)")
                     }
                 };
-                cols[0].horizontal(|ui| {
-                    ui.label(RichText::new(desc).small().color(CAD_NAVY));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(desc).small().color(tk.text_primary));
                     if ui
                         .small_button("×")
                         .on_hover_text("Komponenten-Muster entfernen")
@@ -3117,19 +3157,103 @@ pub fn ui_assembly(
             }
             if let Some(pid) = remove_pattern_id {
                 state.assembly.patterns.retain(|p| p.id() != pid);
-                comp_changed = true;
+                *comp_changed = true;
             }
         }
 
-        // Right Column: Interactive Mate Creator + Active Mates + BOM
-        cols[1].strong("Neue Verknuepfung (Mate) hinzufuegen");
+        if *comp_changed {
+            state.doc_generation = state.doc_generation.saturating_add(1);
+            let solved = solve_assembly_with_mode(state);
+            state.apply_solved_output(solved);
+            state.rebuild_gpu_mesh();
+            *user_mutated = true;
+            *comp_changed = false;
+        }
+
+        // Per-component DOF & leaf material provenance table
+        if let Some(out) = state.assembly_out_arc() {
+            let unit = active_unit_system();
+            ui.add_space(8.0);
+            ui.separator();
+            ui.strong("Freiheitsgrade (Jacobian-Rang) & Blatt-Status");
+            for c in &out.components {
+                let st = match out.dof_status.get(&c.id) {
+                    Some(ComponentDofStatus::Fixed) => "Fixiert (0 DOF)".to_string(),
+                    Some(ComponentDofStatus::FullyConstrained) => {
+                        "Voll bestimmt (0 DOF)".to_string()
+                    }
+                    Some(ComponentDofStatus::UnderConstrained(d)) => {
+                        format!("Unterbestimmt ({d} DOF)")
+                    }
+                    Some(ComponentDofStatus::Unverified) => {
+                        "Beweglich (lokale DOF nicht verifiziert)".to_string()
+                    }
+                    None => "-".to_string(),
+                };
+                let comp_mass_ok = c.material_status.is_verified()
+                    && !c.source_drift_detected
+                    && c.verified_mass_grams.is_some();
+                let mass_txt = if comp_mass_ok {
+                    c.verified_mass_grams
+                        .map(|m| unit.format_mass_grams(m))
+                        .unwrap_or_else(|| "UNBEKANNT / N/A".to_string())
+                } else {
+                    "UNBEKANNT / N/A".to_string()
+                };
+                let leaf_tag = if c.leaf_id.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", c.leaf_id)
+                };
+                let drift_tag = if c.source_drift_detected {
+                    " [DRIFT]"
+                } else {
+                    ""
+                };
+                let line = format!(
+                    "- {}{} - {} ({}{}) - {st}",
+                    c.name,
+                    leaf_tag,
+                    mass_txt,
+                    c.material_status.as_str(),
+                    drift_tag
+                );
+                if comp_mass_ok {
+                    ui.add(egui::Label::new(RichText::new(line).small()).wrap());
+                } else {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(line)
+                                .small()
+                                .strong()
+                                .color(tk.accent_primary),
+                        )
+                        .wrap(),
+                    );
+                }
+            }
+        }
+    };
+
+    let render_right_pane = |ui: &mut egui::Ui,
+                             state: &mut AssemblyWorkspaceState,
+                             comp_changed: &mut bool,
+                             user_mutated: &mut bool,
+                             ui_action: &mut AssemblyUiAction,
+                             status_toast: &mut String| {
+        let tk = active_theme_tokens();
+        ui.set_width(ui.available_width());
+        ui.set_max_width(ui.available_width());
+
+        // Interactive Mate Creator + Active Mates + Motion Study + BOM
+        ui.strong("Neue Verknuepfung (Mate) hinzufuegen");
         let comp_list: Vec<(u32, String)> = state
             .assembly
             .components
             .iter()
             .map(|c| (c.id, format!("#{} {}", c.id, c.name)))
             .collect();
-        cols[1].horizontal_wrapped(|ui| {
+        ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("mate_a_cb")
                 .selected_text(format!("A: #{}", state.mate_comp_a))
                 .width(95.0)
@@ -3148,6 +3272,7 @@ pub fn ui_assembly(
                 });
             egui::ComboBox::from_id_salt("mate_kind_cb")
                 .selected_text(state.mate_choice.label_de())
+                .width(140.0)
                 .show_ui(ui, |ui| {
                     for k in [
                         NewMateChoice::Coincident,
@@ -3164,7 +3289,7 @@ pub fn ui_assembly(
                     }
                 });
         });
-        cols[1].horizontal_wrapped(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Achse:");
             for ax in [MateAxis::X, MateAxis::Y, MateAxis::Z] {
                 ui.selectable_value(&mut state.mate_axis, ax, format!("{ax:?}"));
@@ -3256,75 +3381,87 @@ pub fn ui_assembly(
                     anchor_b: None,
                     suppressed: false,
                 });
-                comp_changed = true;
+                *comp_changed = true;
             }
         });
 
-        cols[1].add_space(6.0);
+        ui.add_space(6.0);
         let mut flip_mate_id: Option<u32> = None;
         let mut remove_mate_id: Option<u32> = None;
         if let Some(out) = state.assembly_out_arc() {
-            cols[1].strong("Aktive Verknuepfungen & Diagnose");
+            ui.strong("Aktive Verknuepfungen & Diagnose");
             let unit = active_unit_system();
-            egui::Grid::new("asm_mates_v3")
-                .striped(true)
-                .show(&mut cols[1], |ui| {
-                    ui.strong("Mate");
-                    ui.strong("Status");
-                    ui.strong("Fehler");
-                    ui.strong("");
-                    ui.strong("");
-                    ui.end_row();
-                    for md in &out.mate_diagnostics {
-                        ui.label(&md.name);
-                        let (ms, mc) = match md.status {
-                            MateStatus::Satisfied => ("OK", CAD_GREEN),
-                            MateStatus::PartiallyRedundant => ("Teil-Redundant", CAD_AMBER),
-                            MateStatus::Redundant => ("Redundant", CAD_AMBER),
-                            MateStatus::Conflicting => ("Konflikt!", HAINBUCH_RED),
-                        };
-                        ui.colored_label(mc, ms);
-                        ui.label(format!(
-                            "{:.3} {}/{:.1}°",
-                            unit.display_from_mm(md.residual_mm),
-                            unit.length_suffix(),
-                            md.angular_residual_deg
-                        ));
-                        let can_flip = state
-                            .assembly
-                            .mates
-                            .iter()
-                            .find(|m| m.id == md.mate_id)
-                            .is_some_and(|m| {
-                                matches!(
-                                    m.kind,
-                                    MateKind::Coincident { .. }
-                                        | MateKind::Parallel { .. }
-                                        | MateKind::Concentric { .. }
-                                        | MateKind::Revolute { .. }
-                                        | MateKind::Slider { .. }
-                                )
-                            });
-                        if can_flip {
-                            if ui
-                                .small_button("Umkehren")
-                                .on_hover_text("Mate-Ausrichtung umkehren (Flip Alignment)")
-                                .clicked()
-                            {
-                                flip_mate_id = Some(md.mate_id);
+            egui::ScrollArea::horizontal()
+                .id_salt("asm_mates_hscroll_v4")
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    egui::Grid::new("asm_mates_v3")
+                        .striped(true)
+                        .spacing([10.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.strong("Mate");
+                            ui.strong("Status");
+                            ui.strong("Fehler");
+                            ui.strong("");
+                            ui.strong("");
+                            ui.end_row();
+                            for md in &out.mate_diagnostics {
+                                ui.scope(|ui| {
+                                    ui.set_max_width(190.0);
+                                    ui.add(egui::Label::new(&md.name).truncate())
+                                        .on_hover_text(&md.name);
+                                });
+                                let (ms, mc) = match md.status {
+                                    MateStatus::Satisfied => ("OK", tk.accent_success),
+                                    MateStatus::PartiallyRedundant => {
+                                        ("Teil-Redundant", tk.accent_warning)
+                                    }
+                                    MateStatus::Redundant => ("Redundant", tk.accent_warning),
+                                    MateStatus::Conflicting => ("Konflikt!", tk.accent_primary),
+                                };
+                                ui.colored_label(mc, ms);
+                                ui.label(format!(
+                                    "{:.3} {}/{:.1}°",
+                                    unit.display_from_mm(md.residual_mm),
+                                    unit.length_suffix(),
+                                    md.angular_residual_deg
+                                ));
+                                let can_flip = state
+                                    .assembly
+                                    .mates
+                                    .iter()
+                                    .find(|m| m.id == md.mate_id)
+                                    .is_some_and(|m| {
+                                        matches!(
+                                            m.kind,
+                                            MateKind::Coincident { .. }
+                                                | MateKind::Parallel { .. }
+                                                | MateKind::Concentric { .. }
+                                                | MateKind::Revolute { .. }
+                                                | MateKind::Slider { .. }
+                                        )
+                                    });
+                                if can_flip {
+                                    if ui
+                                        .small_button("Umkehren")
+                                        .on_hover_text("Mate-Ausrichtung umkehren (Flip Alignment)")
+                                        .clicked()
+                                    {
+                                        flip_mate_id = Some(md.mate_id);
+                                    }
+                                } else {
+                                    ui.label("");
+                                }
+                                if ui
+                                    .small_button("×")
+                                    .on_hover_text("Mate entfernen")
+                                    .clicked()
+                                {
+                                    remove_mate_id = Some(md.mate_id);
+                                }
+                                ui.end_row();
                             }
-                        } else {
-                            ui.label("");
-                        }
-                        if ui
-                            .small_button("×")
-                            .on_hover_text("Mate entfernen")
-                            .clicked()
-                        {
-                            remove_mate_id = Some(md.mate_id);
-                        }
-                        ui.end_row();
-                    }
+                        });
                 });
 
             // Detailed Mate Failure / Redundancy Diagnostics (cause + suggestion)
@@ -3334,21 +3471,22 @@ pub fn ui_assembly(
                 .filter(|d| d.status != MateStatus::Satisfied)
                 .collect();
             if !problem_diags.is_empty() {
-                cols[1].add_space(4.0);
-                egui::Frame::group(cols[1].style())
-                    .fill(Color32::from_rgb(254, 248, 242))
-                    .show(&mut cols[1], |ui| {
+                ui.add_space(4.0);
+                egui::Frame::group(ui.style())
+                    .fill(tk.warning_bg)
+                    .stroke(Stroke::new(1.0_f32, tk.accent_warning))
+                    .show(ui, |ui| {
                         ui.label(
                             RichText::new("Mate-Diagnose (Ursache & Loesungsvorschlag):")
                                 .strong()
                                 .small()
-                                .color(HAINBUCH_RED),
+                                .color(tk.accent_primary),
                         );
                         for d in problem_diags {
                             let col = if d.severity == "error" {
-                                HAINBUCH_RED
+                                tk.accent_primary
                             } else {
-                                CAD_AMBER
+                                tk.accent_warning
                             };
                             let cause = d.cause_de.replace('\u{2194}', "<->");
                             ui.colored_label(col, RichText::new(format!("- {cause}")).small());
@@ -3356,7 +3494,7 @@ pub fn ui_assembly(
                                 ui.label(
                                     RichText::new(format!("  Tipp: {}", d.suggestion_de))
                                         .small()
-                                        .color(CAD_MUTED),
+                                        .color(tk.text_muted),
                                 );
                             }
                         }
@@ -3365,7 +3503,7 @@ pub fn ui_assembly(
         }
         if let Some(target_mate_id) = flip_mate_id {
             if state.assembly.flip_mate_alignment(target_mate_id) {
-                comp_changed = true;
+                *comp_changed = true;
                 *status_toast = format!("Mate #{target_mate_id}: Ausrichtung umgekehrt");
             }
         }
@@ -3373,131 +3511,171 @@ pub fn ui_assembly(
             let before = state.assembly.mates.len();
             state.assembly.mates.retain(|m| m.id != target_mate_id);
             if state.assembly.mates.len() != before {
-                comp_changed = true;
+                *comp_changed = true;
             }
         }
-        if comp_changed {
+        if *comp_changed {
             state.doc_generation = state.doc_generation.saturating_add(1);
             let solved = solve_assembly_with_mode(state);
             state.apply_solved_output(solved);
             state.rebuild_gpu_mesh();
-            user_mutated = true;
-            comp_changed = false;
+            *user_mutated = true;
+            *comp_changed = false;
         }
 
         // Non-blocking Kinematic Motion Study Panel (Frame-0 freshness sync + honest 6-state UI)
-        let motion_act = ui_motion_study_panel(state, &mut cols[1], status_toast);
+        let motion_act = ui_motion_study_panel(state, ui, status_toast);
         if motion_act != AssemblyUiAction::None {
-            ui_action = motion_act;
+            *ui_action = motion_act;
         }
 
         if let Some(out) = state.assembly_out_arc() {
             let unit = active_unit_system();
-            cols[1].add_space(6.0);
-            cols[1].strong("Stueckliste (BOM)");
-            egui::Grid::new("asm_bom_v3")
-                .striped(true)
-                .show(&mut cols[1], |ui| {
-                    ui.strong("Pos");
-                    ui.strong("Art.-Nr.");
-                    ui.strong("Benennung");
-                    ui.strong("Werkstoff");
-                    ui.strong("Status");
-                    ui.strong("Menge");
-                    ui.strong("Masse");
-                    ui.end_row();
-                    for row in &out.bom {
-                        let row_ok = row.is_mass_verified();
-                        ui.label(format!("{}", row.item_no));
-                        ui.label(&row.part_number);
-                        ui.label(&row.name);
-                        if row_ok {
-                            ui.label(&row.material);
-                            ui.colored_label(CAD_GREEN, row.material_status.as_str());
-                        } else {
-                            ui.colored_label(HAINBUCH_RED, &row.material);
-                            ui.colored_label(
-                                HAINBUCH_RED,
-                                if row.source_drift_detected {
-                                    "DRIFT"
+            ui.add_space(6.0);
+            ui.strong("Stueckliste (BOM)");
+            egui::ScrollArea::horizontal()
+                .id_salt("asm_bom_hscroll_v4")
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    egui::Grid::new("asm_bom_v3")
+                        .striped(true)
+                        .spacing([10.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.strong("Pos");
+                            ui.strong("Art.-Nr.");
+                            ui.strong("Benennung");
+                            ui.strong("Werkstoff");
+                            ui.strong("Status");
+                            ui.strong("Menge");
+                            ui.strong("Masse");
+                            ui.end_row();
+                            for row in &out.bom {
+                                let row_ok = row.is_mass_verified();
+                                ui.label(format!("{}", row.item_no));
+                                ui.label(&row.part_number);
+                                ui.scope(|ui| {
+                                    ui.set_max_width(160.0);
+                                    ui.add(egui::Label::new(&row.name).truncate())
+                                        .on_hover_text(&row.name);
+                                });
+                                if row_ok {
+                                    ui.scope(|ui| {
+                                        ui.set_max_width(145.0);
+                                        ui.add(egui::Label::new(&row.material).truncate())
+                                            .on_hover_text(&row.material);
+                                    });
+                                    ui.colored_label(
+                                        tk.accent_success,
+                                        row.material_status.as_str(),
+                                    );
                                 } else {
-                                    row.material_status.as_str()
-                                },
-                            );
-                        }
-                        ui.label(format!("{}x", row.quantity));
-                        if row_ok {
-                            if let Some(m) = row.verified_mass_grams {
-                                ui.label(unit.format_mass_grams(m));
-                            } else {
-                                ui.colored_label(
-                                    HAINBUCH_RED,
-                                    RichText::new("UNBEKANNT / N/A").strong(),
-                                );
+                                    ui.scope(|ui| {
+                                        ui.set_max_width(145.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&row.material)
+                                                    .color(tk.accent_primary),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(&row.material);
+                                    });
+                                    ui.colored_label(
+                                        tk.accent_primary,
+                                        if row.source_drift_detected {
+                                            "DRIFT"
+                                        } else {
+                                            row.material_status.as_str()
+                                        },
+                                    );
+                                }
+                                ui.label(format!("{}x", row.quantity));
+                                if row_ok {
+                                    if let Some(m) = row.verified_mass_grams {
+                                        ui.label(unit.format_mass_grams(m));
+                                    } else {
+                                        ui.colored_label(
+                                            tk.accent_primary,
+                                            RichText::new("UNBEKANNT / N/A").strong(),
+                                        );
+                                    }
+                                } else {
+                                    ui.colored_label(
+                                        tk.accent_primary,
+                                        RichText::new("UNBEKANNT / N/A").strong(),
+                                    );
+                                }
+                                ui.end_row();
                             }
-                        } else {
-                            ui.colored_label(
-                                HAINBUCH_RED,
-                                RichText::new("UNBEKANNT / N/A").strong(),
-                            );
-                        }
-                        ui.end_row();
-                    }
+                        });
                 });
-
-            // Per-component DOF & leaf material provenance table
-            cols[0].add_space(8.0);
-            cols[0].strong("Freiheitsgrade (Jacobian-Rang) & Blatt-Status");
-            for c in &out.components {
-                let st = match out.dof_status.get(&c.id) {
-                    Some(ComponentDofStatus::Fixed) => "Fixiert (0 DOF)".to_string(),
-                    Some(ComponentDofStatus::FullyConstrained) => {
-                        "Voll bestimmt (0 DOF)".to_string()
-                    }
-                    Some(ComponentDofStatus::UnderConstrained(d)) => {
-                        format!("Unterbestimmt ({d} DOF)")
-                    }
-                    Some(ComponentDofStatus::Unverified) => {
-                        "Beweglich (lokale DOF nicht verifiziert)".to_string()
-                    }
-                    None => "-".to_string(),
-                };
-                let comp_mass_ok = c.material_status.is_verified()
-                    && !c.source_drift_detected
-                    && c.verified_mass_grams.is_some();
-                let mass_txt = if comp_mass_ok {
-                    c.verified_mass_grams
-                        .map(|m| unit.format_mass_grams(m))
-                        .unwrap_or_else(|| "UNBEKANNT / N/A".to_string())
-                } else {
-                    "UNBEKANNT / N/A".to_string()
-                };
-                let leaf_tag = if c.leaf_id.is_empty() {
-                    String::new()
-                } else {
-                    format!(" [{}]", c.leaf_id)
-                };
-                let drift_tag = if c.source_drift_detected {
-                    " [DRIFT]"
-                } else {
-                    ""
-                };
-                let line = format!(
-                    "- {}{} - {} ({}{}) - {st}",
-                    c.name,
-                    leaf_tag,
-                    mass_txt,
-                    c.material_status.as_str(),
-                    drift_tag
-                );
-                if comp_mass_ok {
-                    cols[0].label(RichText::new(line).small());
-                } else {
-                    cols[0].colored_label(HAINBUCH_RED, RichText::new(line).small().strong());
-                }
-            }
         }
-    });
+    };
+
+    if use_two_cols {
+        ui.columns(2, |cols| {
+            Frame::NONE
+                .fill(tk.surface_bg)
+                .stroke(Stroke::new(1.0_f32, tk.border))
+                .corner_radius(CornerRadius::same(5))
+                .inner_margin(Margin::same(8))
+                .show(&mut cols[0], |ui| {
+                    render_left_pane(
+                        ui,
+                        state,
+                        &mut comp_changed,
+                        &mut user_mutated,
+                        status_toast,
+                    );
+                });
+            Frame::NONE
+                .fill(tk.surface_bg)
+                .stroke(Stroke::new(1.0_f32, tk.border))
+                .corner_radius(CornerRadius::same(5))
+                .inner_margin(Margin::same(8))
+                .show(&mut cols[1], |ui| {
+                    render_right_pane(
+                        ui,
+                        state,
+                        &mut comp_changed,
+                        &mut user_mutated,
+                        &mut ui_action,
+                        status_toast,
+                    );
+                });
+        });
+    } else {
+        Frame::NONE
+            .fill(tk.surface_bg)
+            .stroke(Stroke::new(1.0_f32, tk.border))
+            .corner_radius(CornerRadius::same(5))
+            .inner_margin(Margin::same(8))
+            .show(ui, |ui| {
+                render_left_pane(
+                    ui,
+                    state,
+                    &mut comp_changed,
+                    &mut user_mutated,
+                    status_toast,
+                );
+            });
+        ui.add_space(8.0);
+        Frame::NONE
+            .fill(tk.surface_bg)
+            .stroke(Stroke::new(1.0_f32, tk.border))
+            .corner_radius(CornerRadius::same(5))
+            .inner_margin(Margin::same(8))
+            .show(ui, |ui| {
+                render_right_pane(
+                    ui,
+                    state,
+                    &mut comp_changed,
+                    &mut user_mutated,
+                    &mut ui_action,
+                    status_toast,
+                );
+            });
+    }
 
     // Top-Down In-Context Links & 2-Body Contact FEM panels
     ui.add_space(6.0);
@@ -3592,7 +3770,7 @@ pub fn ui_assembly(
             });
             let mut rm_link: Option<usize> = None;
             for (li, l) in state.assembly.in_context_links.iter().enumerate() {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let u = active_unit_system();
                     ui.label(
                         RichText::new(format!(
@@ -3607,7 +3785,10 @@ pub fn ui_assembly(
                         ))
                         .small(),
                     );
-                    if ui.small_button(RichText::new("X").color(HAINBUCH_RED)).clicked() {
+                    if ui
+                        .small_button(RichText::new("X").color(tk.accent_primary))
+                        .clicked()
+                    {
                         rm_link = Some(li);
                     }
                 });
@@ -3718,14 +3899,14 @@ pub fn ui_assembly(
                     "Hinweis: Die Baugruppen-Schnellberechnung nutzt einen monotonen Einzelschritt-Kontaktloeser (path_history_supported=false, reversibel bei Entlastung, SPD-Tangente, Kleingleiten). Pfadabhaengige Entlastung, Spalt-Wiederkontakt oder Rueckwaertsgleiten erfordern explizite Lastschritte (run_incremental_nbody_contact_on_snapshot / CalculiX-Lab).",
                 )
                 .small()
-                .color(CAD_MUTED),
+                .color(tk.text_muted),
             );
             if let Some(ref cres) = state.contact_result {
                 match cres {
                     Ok(cr) => {
                         let unit = active_unit_system();
                         ui.colored_label(
-                            CAD_GREEN,
+                            tk.accent_success,
                             format!(
                                 "Kontakt-Ergebnis: {}/{} Paare aktiv ({} Gleit., {} offen, {} It.) | Fn={} | Ft={} | p={} | u_max={:.5} {} | s_vM={}",
                                 cr.active_contact_pairs,
@@ -3750,7 +3931,7 @@ pub fn ui_assembly(
                                     )
                                 ))
                                 .small()
-                                .color(CAD_NAVY),
+                                .color(tk.text_primary),
                             );
                         }
                         if let Some(ref mat_sha) = state.contact_composite_material_sha256 {
@@ -3763,11 +3944,11 @@ pub fn ui_assembly(
                                     "composite_material_sha256={mat_sha} | composite_model_hash={model_hash}"
                                 ))
                                 .small()
-                                .color(CAD_MUTED),
+                                .color(tk.text_muted),
                             );
                         }
                         ui.colored_label(
-                            CAD_AMBER,
+                            tk.accent_warning,
                             RichText::new(INTERNAL_INTEGRITY_SEAL_BOUNDARY_NOTE).small(),
                         );
                         ui.label(
@@ -3777,9 +3958,9 @@ pub fn ui_assembly(
                             ))
                             .small()
                             .color(if cr.path_history_supported {
-                                CAD_BLUE
+                                tk.accent_info
                             } else {
-                                CAD_AMBER
+                                tk.accent_warning
                             }),
                         );
                         ui.label(
@@ -3790,12 +3971,12 @@ pub fn ui_assembly(
                                 cr.path_history_supported,
                             ))
                             .small()
-                            .color(CAD_MUTED),
+                            .color(tk.text_muted),
                         );
                     }
                     Err(e) => {
                         ui.colored_label(
-                            HAINBUCH_RED,
+                            tk.accent_primary,
                             RichText::new(format!("Kontakt-FEM Fehler: {}", sanitize_ui_text(e)))
                                 .strong(),
                         );
@@ -3807,7 +3988,7 @@ pub fn ui_assembly(
                     Ok(nr) => {
                         let unit = active_unit_system();
                         ui.colored_label(
-                            CAD_BLUE,
+                            tk.accent_info,
                             format!(
                                 "N-Koerper Kontakt ({} Koerper, {} Interfaces, {} DOFs): {} Paare aktiv ({} Gleit., {} offen) | Fn={} | Ft={} | u_max={:.5} {} | s_vM={}",
                                 nr.body_count,
@@ -3832,7 +4013,7 @@ pub fn ui_assembly(
                                     )
                                 ))
                                 .small()
-                                .color(CAD_NAVY),
+                                .color(tk.text_primary),
                             );
                         }
                         if let Some(ref mat_sha) = state.nbody_composite_material_sha256 {
@@ -3845,11 +4026,11 @@ pub fn ui_assembly(
                                     "composite_material_sha256={mat_sha} | composite_model_hash={model_hash}"
                                 ))
                                 .small()
-                                .color(CAD_MUTED),
+                                .color(tk.text_muted),
                             );
                         }
                         ui.colored_label(
-                            CAD_AMBER,
+                            tk.accent_warning,
                             RichText::new(INTERNAL_INTEGRITY_SEAL_BOUNDARY_NOTE).small(),
                         );
                         ui.label(
@@ -3859,9 +4040,9 @@ pub fn ui_assembly(
                             ))
                             .small()
                             .color(if nr.path_history_supported {
-                                CAD_BLUE
+                                tk.accent_info
                             } else {
-                                CAD_AMBER
+                                tk.accent_warning
                             }),
                         );
                         ui.label(
@@ -3872,12 +4053,12 @@ pub fn ui_assembly(
                                 nr.path_history_supported,
                             ))
                             .small()
-                            .color(CAD_MUTED),
+                            .color(tk.text_muted),
                         );
                     }
                     Err(e) => {
                         ui.colored_label(
-                            HAINBUCH_RED,
+                            tk.accent_primary,
                             RichText::new(format!(
                                 "N-Koerper Kontakt-FEM Fehler: {}",
                                 sanitize_ui_text(e)
@@ -3902,8 +4083,8 @@ pub fn ui_assembly(
     ui.add_space(6.0);
     ui.separator();
     Frame::NONE
-        .fill(SW_SURFACE_WHITE)
-        .stroke(Stroke::new(1.0_f32, SW_BORDER))
+        .fill(tk.surface_bg)
+        .stroke(Stroke::new(1.0_f32, tk.border))
         .corner_radius(CornerRadius::same(5))
         .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
@@ -3913,13 +4094,13 @@ pub fn ui_assembly(
                         "360-Grad Elastische Toleranzen (Angst-Toleranzen) & Mehrkoerper-CalculiX (.inp / ccx) sind jetzt im eigenen Studio-Lab:",
                     )
                     .small()
-                    .color(CAD_MUTED),
+                    .color(tk.text_muted),
                 );
                 if ui
                     .button(
                         RichText::new("360-Grad Toleranz & CalculiX-Lab oeffnen ->")
                             .strong()
-                            .color(HAINBUCH_RED),
+                            .color(tk.accent_primary),
                     )
                     .on_hover_text(
                         "Uebernimmt die Geometrie der aktiven Baugruppe automatisch ins CalculiX & Toleranz-Lab",
@@ -4011,6 +4192,7 @@ fn ui_motion_study_panel(
 ) -> AssemblyUiAction {
     let mut action = AssemblyUiAction::None;
     let unit = active_unit_system();
+    let tk = active_theme_tokens();
 
     ui.add_space(6.0);
     ui.separator();
@@ -4186,7 +4368,7 @@ fn ui_motion_study_panel(
             egui::Button::new(
                 RichText::new("Bewegungsstudie starten")
                     .strong()
-                    .color(CAD_BLUE),
+                    .color(tk.accent_info),
             ),
         );
         if start_btn.clicked() {
@@ -4197,7 +4379,7 @@ fn ui_motion_study_panel(
         }
         if state.motion_job_running {
             ui.colored_label(
-                CAD_BLUE,
+                tk.accent_info,
                 RichText::new(format!(
                     "Hintergrund-Bewegungsstudie laeuft (Gen #{})...",
                     state.motion_job_generation
@@ -4205,7 +4387,7 @@ fn ui_motion_study_panel(
                 .strong(),
             );
             if ui
-                .button(RichText::new("Abbrechen").strong().color(HAINBUCH_RED))
+                .button(RichText::new("Abbrechen").strong().color(tk.accent_primary))
                 .on_hover_text("Laufende Hintergrund-Bewegungsstudie sofort abbrechen")
                 .clicked()
             {
@@ -4217,20 +4399,20 @@ fn ui_motion_study_panel(
 
     if let Err(ref cfg_err) = live_cfg_res {
         ui.colored_label(
-            HAINBUCH_RED,
+            tk.accent_primary,
             RichText::new(format!("Eingabefehler: {cfg_err}")).small(),
         );
     }
 
     if let Some(ref notice) = state.motion_last_discarded_notice {
         Frame::NONE
-            .fill(Color32::from_rgb(255, 249, 235))
-            .stroke(Stroke::new(1.0_f32, CAD_AMBER))
+            .fill(tk.warning_bg)
+            .stroke(Stroke::new(1.0_f32, tk.accent_warning))
             .corner_radius(CornerRadius::same(4))
             .inner_margin(Margin::symmetric(8, 5))
             .show(ui, |ui| {
                 ui.colored_label(
-                    CAD_AMBER,
+                    tk.accent_warning,
                     RichText::new(format!("Hinweis: {notice}")).small().strong(),
                 );
             });
@@ -4242,7 +4424,7 @@ fn ui_motion_study_panel(
         });
         if !duplicate_in_fresh_failed {
             ui.colored_label(
-                HAINBUCH_RED,
+                tk.accent_primary,
                 RichText::new(format!("Fehler: {err}")).small(),
             );
         }
@@ -4263,19 +4445,19 @@ fn ui_motion_study_panel(
             )
         });
         Frame::NONE
-            .fill(Color32::from_rgb(254, 240, 240))
-            .stroke(Stroke::new(1.5_f32, HAINBUCH_RED))
+            .fill(tk.error_bg)
+            .stroke(Stroke::new(1.5_f32, tk.accent_primary))
             .corner_radius(CornerRadius::same(5))
             .inner_margin(Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 ui.colored_label(
-                    HAINBUCH_RED,
+                    tk.accent_primary,
                     RichText::new("VERALTET / STALE — NEUBERECHNUNG ERFORDERLICH")
                         .strong()
                         .size(13.0),
                 );
                 if let Some(summary) = stale_summary {
-                    ui.label(RichText::new(summary).small().color(CAD_NAVY));
+                    ui.label(RichText::new(summary).small().color(tk.text_primary));
                 }
                 if state.motion_stale_reasons.is_empty() {
                     ui.label(
@@ -4283,14 +4465,14 @@ fn ui_motion_study_panel(
                             "- Baugruppe, Zielkomponente oder Studienparameter wurden geaendert.",
                         )
                         .small()
-                        .color(CAD_NAVY),
+                        .color(tk.text_primary),
                     );
                 } else {
                     for reason in &state.motion_stale_reasons {
                         ui.label(
                             RichText::new(format!("- {reason}"))
                                 .small()
-                                .color(CAD_NAVY),
+                                .color(tk.text_primary),
                         );
                     }
                 }
@@ -4299,7 +4481,7 @@ fn ui_motion_study_panel(
                         "Keine gueltige Kollisionsaussage fuer den aktuellen Stand. Vorschau-Uebernahme ist gesperrt.",
                     )
                     .small()
-                    .color(CAD_AMBER),
+                    .color(tk.accent_warning),
                 );
             });
         ui.add_space(3.0);
@@ -4331,13 +4513,13 @@ fn ui_motion_study_panel(
             match mrep.status {
                 MotionStudyStatus::Colliding => {
                     Frame::NONE
-                        .fill(Color32::from_rgb(254, 240, 240))
-                        .stroke(Stroke::new(1.5_f32, HAINBUCH_RED))
+                        .fill(tk.error_bg)
+                        .stroke(Stroke::new(1.5_f32, tk.accent_primary))
                         .corner_radius(CornerRadius::same(5))
                         .inner_margin(Margin::symmetric(10, 8))
                         .show(ui, |ui| {
                             ui.colored_label(
-                                HAINBUCH_RED,
+                                tk.accent_primary,
                                 RichText::new("KOLLISION ERKANNT").strong().size(13.0),
                             );
                             ui.label(
@@ -4346,11 +4528,11 @@ fn ui_motion_study_panel(
                                     mrep.valid_frame_count, mrep.invalid_frame_count
                                 ))
                                 .small()
-                                .color(CAD_NAVY),
+                                .color(tk.text_primary),
                             );
                             if let Some(ref cd) = mrep.first_collision_detail {
                                 ui.colored_label(
-                                    HAINBUCH_RED,
+                                    tk.accent_primary,
                                     RichText::new(format!(
                                         "Kollisionspaar: #{} {} <-> #{} {}",
                                         cd.comp_a_id, cd.comp_a_name, cd.comp_b_id, cd.comp_b_name
@@ -4376,7 +4558,7 @@ fn ui_motion_study_panel(
                                         "Stichprobe: {sample_txt}{interval_txt}"
                                     ))
                                     .small()
-                                    .color(CAD_NAVY),
+                                    .color(tk.text_primary),
                                 );
                                 ui.label(
                                     RichText::new(format!(
@@ -4385,7 +4567,7 @@ fn ui_motion_study_panel(
                                         format_point_mm_f64(cd.point_b_mm)
                                     ))
                                     .small()
-                                    .color(CAD_NAVY),
+                                    .color(tk.text_primary),
                                 );
                                 ui.label(
                                     RichText::new(format!(
@@ -4398,7 +4580,7 @@ fn ui_motion_study_panel(
                                         )
                                     ))
                                     .small()
-                                    .color(CAD_NAVY),
+                                    .color(tk.text_primary),
                                 );
                             } else {
                                 let first_txt = mrep
@@ -4414,19 +4596,19 @@ fn ui_motion_study_panel(
                                         )
                                     ))
                                     .small()
-                                    .color(CAD_NAVY),
+                                    .color(tk.text_primary),
                                 );
                             }
-                            ui.label(RichText::new(&timing_txt).small().color(CAD_MUTED));
+                            ui.label(RichText::new(&timing_txt).small().color(tk.text_muted));
                             for reason in &mrep.unverified_reasons {
                                 ui.colored_label(
-                                    CAD_AMBER,
+                                    tk.accent_warning,
                                     RichText::new(format!("- Hinweis: {reason}")).small(),
                                 );
                             }
                             for warn in &mrep.warnings {
                                 ui.colored_label(
-                                    CAD_AMBER,
+                                    tk.accent_warning,
                                     RichText::new(format!("- Warnung: {warn}")).small(),
                                 );
                             }
@@ -4434,13 +4616,13 @@ fn ui_motion_study_panel(
                 }
                 MotionStudyStatus::VerifiedRange => {
                     Frame::NONE
-                        .fill(Color32::from_rgb(235, 249, 240))
-                        .stroke(Stroke::new(1.5_f32, CAD_GREEN))
+                        .fill(tk.success_bg)
+                        .stroke(Stroke::new(1.5_f32, tk.accent_success))
                         .corner_radius(CornerRadius::same(5))
                         .inner_margin(Margin::symmetric(10, 8))
                         .show(ui, |ui| {
                             ui.colored_label(
-                                CAD_GREEN,
+                                tk.accent_success,
                                 RichText::new("BEREICH KONSERVATIV GEPRUEFT (KEINE KOLLISION)")
                                     .strong()
                                     .size(13.0),
@@ -4453,7 +4635,7 @@ fn ui_motion_study_panel(
                                     mrep.valid_frame_count
                                 ))
                                 .small()
-                                .color(CAD_NAVY),
+                                .color(tk.text_primary),
                             );
                             ui.label(
                                 RichText::new(format!(
@@ -4461,13 +4643,13 @@ fn ui_motion_study_panel(
                                     format_optional_clearance(mrep.overall_min_clearance_mm, unit)
                                 ))
                                 .small()
-                                .color(CAD_NAVY),
+                                .color(tk.text_primary),
                             );
                             if !mrep.coverage_summary_de.is_empty() {
                                 ui.label(
                                     RichText::new(&mrep.coverage_summary_de)
                                         .small()
-                                        .color(CAD_NAVY),
+                                        .color(tk.text_primary),
                                 );
                             }
                             ui.label(
@@ -4475,19 +4657,19 @@ fn ui_motion_study_panel(
                                     "Hinweis: Geometrisches Kollisions- & Abstands-Screening — KEINE reale Maschinen- oder Betriebsfreigabe.",
                                 )
                                 .small()
-                                .color(CAD_MUTED),
+                                .color(tk.text_muted),
                             );
                         });
                 }
                 MotionStudyStatus::SampledOnly => {
                     Frame::NONE
-                        .fill(Color32::from_rgb(240, 246, 255))
-                        .stroke(Stroke::new(1.5_f32, CAD_AMBER))
+                        .fill(tk.info_bg)
+                        .stroke(Stroke::new(1.5_f32, tk.accent_warning))
                         .corner_radius(CornerRadius::same(5))
                         .inner_margin(Margin::symmetric(10, 8))
                         .show(ui, |ui| {
                             ui.colored_label(
-                                CAD_AMBER,
+                                tk.accent_warning,
                                 RichText::new(
                                     "NUR STICHPROBEN GEPRUEFT (ZWISCHENRAEUME UNGEPRUEFT)",
                                 )
@@ -4501,11 +4683,11 @@ fn ui_motion_study_panel(
                                     format_optional_clearance(mrep.overall_min_clearance_mm, unit)
                                 ))
                                 .small()
-                                .color(CAD_NAVY),
+                                .color(tk.text_primary),
                             );
-                            ui.label(RichText::new(&timing_txt).small().color(CAD_MUTED));
+                            ui.label(RichText::new(&timing_txt).small().color(tk.text_muted));
                             ui.colored_label(
-                                CAD_BLUE,
+                                tk.accent_info,
                                 RichText::new(
                                     "Zwischen den Stichproben liegende Hindernisse wurden NICHT geprueft. Fuer kontinuierliche Bereichspruefung 'Konservative Intervallpruefung' waehlen.",
                                 )
@@ -4513,7 +4695,7 @@ fn ui_motion_study_panel(
                             );
                             for reason in &mrep.unverified_reasons {
                                 ui.colored_label(
-                                    CAD_AMBER,
+                                    tk.accent_warning,
                                     RichText::new(format!("- {reason}")).small(),
                                 );
                             }
@@ -4521,13 +4703,13 @@ fn ui_motion_study_panel(
                 }
                 MotionStudyStatus::IncompleteUnverified => {
                     Frame::NONE
-                        .fill(Color32::from_rgb(254, 245, 235))
-                        .stroke(Stroke::new(1.5_f32, HAINBUCH_RED))
+                        .fill(tk.warning_bg)
+                        .stroke(Stroke::new(1.5_f32, tk.accent_primary))
                         .corner_radius(CornerRadius::same(5))
                         .inner_margin(Margin::symmetric(10, 8))
                         .show(ui, |ui| {
                             ui.colored_label(
-                                HAINBUCH_RED,
+                                tk.accent_primary,
                                 RichText::new("UNVOLLSTAENDIG / NICHT VERIFIZIERT")
                                     .strong()
                                     .size(13.0),
@@ -4542,11 +4724,11 @@ fn ui_motion_study_panel(
                                     mrep.adaptive_eval_count
                                 ))
                                 .small()
-                                .color(CAD_NAVY),
+                                .color(tk.text_primary),
                             );
                             if mrep.unverified_reasons.is_empty() && mrep.warnings.is_empty() {
                                 ui.colored_label(
-                                    CAD_AMBER,
+                                    tk.accent_warning,
                                     RichText::new(
                                         "- Bereich konnte nicht vollstaendig verifiziert werden.",
                                     )
@@ -4555,29 +4737,29 @@ fn ui_motion_study_panel(
                             } else {
                                 for reason in &mrep.unverified_reasons {
                                     ui.colored_label(
-                                        HAINBUCH_RED,
+                                        tk.accent_primary,
                                         RichText::new(format!("- {reason}")).small(),
                                     );
                                 }
                                 for warn in &mrep.warnings {
                                     ui.colored_label(
-                                        CAD_AMBER,
+                                        tk.accent_warning,
                                         RichText::new(format!("- Warnung: {warn}")).small(),
                                     );
                                 }
                             }
-                            ui.label(RichText::new(&timing_txt).small().color(CAD_MUTED));
+                            ui.label(RichText::new(&timing_txt).small().color(tk.text_muted));
                         });
                 }
                 MotionStudyStatus::Cancelled => {
                     Frame::NONE
-                        .fill(Color32::from_rgb(255, 249, 235))
-                        .stroke(Stroke::new(1.5_f32, CAD_AMBER))
+                        .fill(tk.warning_bg)
+                        .stroke(Stroke::new(1.5_f32, tk.accent_warning))
                         .corner_radius(CornerRadius::same(5))
                         .inner_margin(Margin::symmetric(10, 8))
                         .show(ui, |ui| {
                             ui.colored_label(
-                                CAD_AMBER,
+                                tk.accent_warning,
                                 RichText::new("ABGEBROCHEN").strong().size(13.0),
                             );
                             ui.label(
@@ -4586,11 +4768,11 @@ fn ui_motion_study_panel(
                                     mrep.valid_frame_count, mrep.adaptive_eval_count
                                 ))
                                 .small()
-                                .color(CAD_NAVY),
+                                .color(tk.text_primary),
                             );
                             for reason in &mrep.unverified_reasons {
                                 ui.colored_label(
-                                    CAD_AMBER,
+                                    tk.accent_warning,
                                     RichText::new(format!("- {reason}")).small(),
                                 );
                             }
@@ -4598,29 +4780,29 @@ fn ui_motion_study_panel(
                 }
                 MotionStudyStatus::Failed => {
                     Frame::NONE
-                        .fill(Color32::from_rgb(254, 240, 240))
-                        .stroke(Stroke::new(1.5_f32, HAINBUCH_RED))
+                        .fill(tk.error_bg)
+                        .stroke(Stroke::new(1.5_f32, tk.accent_primary))
                         .corner_radius(CornerRadius::same(5))
                         .inner_margin(Margin::symmetric(10, 8))
                         .show(ui, |ui| {
                             ui.colored_label(
-                                HAINBUCH_RED,
+                                tk.accent_primary,
                                 RichText::new("FEHLGESCHLAGEN").strong().size(13.0),
                             );
                             ui.label(
                                 RichText::new(format!("Ziel: {target_txt} | {timing_txt}"))
                                     .small()
-                                    .color(CAD_NAVY),
+                                    .color(tk.text_primary),
                             );
                             for reason in &mrep.unverified_reasons {
                                 ui.colored_label(
-                                    HAINBUCH_RED,
+                                    tk.accent_primary,
                                     RichText::new(format!("- {reason}")).small(),
                                 );
                             }
                             for warn in &mrep.warnings {
                                 ui.colored_label(
-                                    CAD_AMBER,
+                                    tk.accent_warning,
                                     RichText::new(format!("- Warnung: {warn}")).small(),
                                 );
                             }
@@ -4641,8 +4823,8 @@ fn ui_motion_study_panel(
             let mut preview_idx = state.motion_preview_frame_idx.unwrap_or(0).min(max_idx);
 
             Frame::NONE
-                .fill(SW_SURFACE_WHITE)
-                .stroke(Stroke::new(1.0_f32, SW_BORDER))
+                .fill(tk.faint_bg)
+                .stroke(Stroke::new(1.0_f32, tk.border))
                 .corner_radius(CornerRadius::same(4))
                 .inner_margin(Margin::symmetric(8, 6))
                 .show(ui, |ui| {
@@ -4687,7 +4869,7 @@ fn ui_motion_study_panel(
                                     frame_count
                                 ))
                                 .small()
-                                .color(CAD_NAVY),
+                                .color(tk.text_primary),
                             );
                             ui.label(
                                 RichText::new(format!(
@@ -4700,7 +4882,7 @@ fn ui_motion_study_panel(
                                     frame.target_pose_rotation_deg[2]
                                 ))
                                 .small()
-                                .color(CAD_MUTED),
+                                .color(tk.text_muted),
                             );
                             if frame.kinematic_lin_residual_mm.is_some()
                                 || frame.kinematic_ang_residual_deg.is_some()
@@ -4712,12 +4894,12 @@ fn ui_motion_study_panel(
                                         frame.kinematic_ang_residual_deg.unwrap_or(0.0)
                                     ))
                                     .small()
-                                    .color(CAD_MUTED),
+                                    .color(tk.text_muted),
                                 );
                             }
                             if !frame.valid {
                                 ui.colored_label(
-                                    HAINBUCH_RED,
+                                    tk.accent_primary,
                                     RichText::new(format!(
                                         "Frame-Status: UNGUELTIG — {}",
                                         frame
@@ -4736,7 +4918,7 @@ fn ui_motion_study_panel(
                                     .collect::<Vec<_>>()
                                     .join(", ");
                                 ui.colored_label(
-                                    HAINBUCH_RED,
+                                    tk.accent_primary,
                                     RichText::new(format!(
                                         "Frame-Status: KOLLISION ({} Paare, Vol. {}): {pairs}",
                                         frame.collision_count,
@@ -4750,12 +4932,12 @@ fn ui_motion_study_panel(
                                     if mrep.status == MotionStudyStatus::VerifiedRange {
                                         (
                                             "Frame-Status: Kein Durchdringungskontakt (Teil des zertifizierten Bereichs)",
-                                            CAD_GREEN,
+                                            tk.accent_success,
                                         )
                                     } else {
                                         (
                                             "Frame-Status: Einzelstichprobe ohne erkannte Kollision (kein Bereichsnachweis)",
-                                            CAD_NAVY,
+                                            tk.text_primary,
                                         )
                                     };
                                 ui.colored_label(frame_col, RichText::new(frame_lbl).small());
@@ -5233,7 +5415,7 @@ fn draw_assembly_3d_preview(
     painter.rect_stroke(
         rect,
         4.0_f32,
-        Stroke::new(1.0_f32, Color32::from_rgb(205, 212, 224)),
+        Stroke::new(1.0_f32, tk_asm.border),
         egui::StrokeKind::Inside,
     );
 
@@ -5259,7 +5441,7 @@ fn draw_assembly_3d_preview(
                     project_world_f64(orig.translation_mm),
                     project_world_f64(comp.translation_mm),
                 ) {
-                    painter.line_segment([p0, p1], Stroke::new(1.3_f32, CAD_AMBER));
+                    painter.line_segment([p0, p1], Stroke::new(1.3_f32, tk_asm.accent_warning));
                 }
             }
         }
@@ -5267,7 +5449,7 @@ fn draw_assembly_3d_preview(
 
     if let Some(ref pick_a) = state.picked_face_a {
         if let Some(sp) = project_world_f64(pick_a.face_anchor_mm_f64) {
-            painter.circle_filled(sp, 9.0, HAINBUCH_RED);
+            painter.circle_filled(sp, 9.0, tk_asm.selection_fill);
             painter.circle_stroke(sp, 9.0, Stroke::new(1.5_f32, Color32::WHITE));
             painter.text(
                 sp,
@@ -5284,17 +5466,22 @@ fn draw_assembly_3d_preview(
     } else {
         "wgpu 3D Baugruppen-Ansicht (PBR + GPU-Instancing): Klick = Auswaehlen | Ziehen = Orbit | Shift+Ziehen = Pan | Scroll = Zoom"
     };
-    painter.text(
-        rect.left_bottom() + Vec2::new(8.0, -6.0),
-        egui::Align2::LEFT_BOTTOM,
-        hint_text,
+    let hint_col = if state.mate_pick_mode {
+        tk_asm.accent_primary
+    } else {
+        tk_asm.text_primary
+    };
+    let hint_galley = painter.layout(
+        hint_text.to_string(),
         FontId::proportional(10.0),
-        if state.mate_pick_mode {
-            HAINBUCH_RED
-        } else {
-            CAD_NAVY
-        },
+        hint_col,
+        (rect.width() - 16.0).max(160.0),
     );
+    let hint_pos = Pos2::new(
+        rect.left() + 8.0,
+        (rect.bottom() - 6.0 - hint_galley.size().y).max(rect.top() + 4.0),
+    );
+    painter.galley(hint_pos, hint_galley, hint_col);
     clicked_pick
 }
 
@@ -7215,5 +7402,211 @@ mod tests {
             AssemblyUiAction::None,
             "Disabled Apply button for invalid frame must not emit ApplyMotionPreviewPose"
         );
+    }
+
+    #[test]
+    fn c19c9_bug3_assembly_workspace_zero_text_overlap_at_1280_1024_900() {
+        use crate::ui::theme::{
+            apply_hainbuch_theme_mode, set_active_theme_mode, wcag_contrast_ratio, ThemeMode,
+            ThemeTokens, CAD_NAVY,
+        };
+        use hainbuch_core::assembly::{AssemblyDocument, AssemblyMate, MateAxis, MateKind};
+
+        fn collect_visible_clipped_texts(
+            out: &egui::FullOutput,
+        ) -> Vec<(String, Color32, egui::Rect)> {
+            fn walk(
+                shape: &egui::epaint::Shape,
+                clip: egui::Rect,
+                acc: &mut Vec<(String, Color32, egui::Rect)>,
+            ) {
+                match shape {
+                    egui::epaint::Shape::Text(ts) => {
+                        let txt = ts.galley.text().to_string();
+                        if txt.trim().is_empty() {
+                            return;
+                        }
+                        let color = ts
+                            .override_text_color
+                            .or_else(|| {
+                                ts.galley
+                                    .job
+                                    .sections
+                                    .first()
+                                    .map(|s| s.format.color)
+                                    .filter(|c| *c != Color32::PLACEHOLDER)
+                            })
+                            .unwrap_or(ts.fallback_color);
+                        // Use per-row glyph rects (`row.rect`) instead of `galley.rect` because
+                        // `galley.rect.left()` is always 0.0 even when `horizontal_wrapped`
+                        // indents row 0 (`first_row_indent`) or wraps across multiple rows.
+                        for row in &ts.galley.rows {
+                            if row.glyphs.is_empty() {
+                                continue;
+                            }
+                            let row_text: String = row.glyphs.iter().map(|g| g.chr).collect();
+                            if row_text.trim().is_empty() {
+                                continue;
+                            }
+                            let raw_rect = row.rect.translate(ts.pos.to_vec2());
+                            let vis_rect = raw_rect.intersect(clip);
+                            if vis_rect.width() <= 0.5 || vis_rect.height() <= 0.5 {
+                                continue;
+                            }
+                            acc.push((row_text, color, vis_rect));
+                        }
+                    }
+                    egui::epaint::Shape::Vec(v) => {
+                        for s in v {
+                            walk(s, clip, acc);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut acc = Vec::new();
+            for clipped in &out.shapes {
+                walk(&clipped.shape, clipped.clip_rect, &mut acc);
+            }
+            acc
+        }
+
+        // Build a rich multi-component Hainbuch chuck assembly with long realistic names,
+        // mates, BOM rows, selected component, and diagnostics.
+        let mut asm = AssemblyDocument::sample_hainbuch_chuck_assembly();
+        if let Some(c0) = asm.components.get_mut(0) {
+            c0.name = "TOPlus_mini_Spannfutter_Grundkoerper_DN110_Gehaeuse_Rev04".into();
+        }
+        if let Some(c1) = asm.components.get_mut(1) {
+            c1.name = "Spannkopf_Sechskant_D42_Vulkanisiert_Sonderausfuehrung".into();
+        }
+        if asm.components.len() >= 2 {
+            let id_a = asm.components[0].id;
+            let id_b = asm.components[1].id;
+            asm.mates.push(AssemblyMate {
+                id: 901,
+                name: "Konzentrizitaet_Hauptachse_Spannkopf_Grundkoerper_ISO".into(),
+                comp_a: id_a,
+                comp_b: id_b,
+                kind: MateKind::Concentric { axis: MateAxis::Z },
+                anchor_a: None,
+                anchor_b: None,
+                suppressed: false,
+            });
+        }
+
+        let active_part = PartDocument::sample_hainbuch_flange();
+        let mut ws = AssemblyWorkspaceState::default();
+        ws.load_assembly(asm);
+        ws.selected_comp = ws.assembly.components.first().map(|c| c.id);
+        let _ = ws.resolve_and_sync();
+
+        // Test exact target desktop viewports (1280x800, 1024x768, 900x700), PLUS full-height
+        // tall frames (2400px) so every section below the fold (Mates, BOM, Diagnostics, Motion)
+        // is also checked, PLUS 260px sidebar (inner width ~640px < 860px stacked layout)
+        // in BOTH Light and Dark themes!
+        let cases: &[(&str, f32, f32, f32)] = &[
+            ("1280x800_full", 1280.0, 800.0, 0.0),
+            ("1024x768_full", 1024.0, 768.0, 0.0),
+            ("900x700_full", 900.0, 700.0, 0.0),
+            ("900x700_with_260px_sidebar", 900.0, 700.0, 260.0),
+            ("1280x2400_all_sections", 1280.0, 2400.0, 0.0),
+            ("1024x2400_all_sections", 1024.0, 2400.0, 0.0),
+            ("900x2400_all_sections", 900.0, 2400.0, 0.0),
+            ("900x2400_stacked_sidebar", 900.0, 2400.0, 260.0),
+        ];
+
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let tk = ThemeTokens::for_mode(mode);
+            for &(label, w, h, sidebar_w) in cases {
+                let ctx = egui::Context::default();
+                apply_hainbuch_theme_mode(&ctx, mode);
+                let mut toast = String::new();
+                let mut out = Default::default();
+                // Run 3 frames so egui::Grid & ScrollArea layouts converge fully.
+                for frame_idx in 0..3 {
+                    let raw = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                        time: Some(frame_idx as f64 * 0.1),
+                        ..Default::default()
+                    };
+                    out = ctx.run(raw, |ctx| {
+                        if sidebar_w > 0.0 {
+                            egui::SidePanel::left("c19c9_asm_test_sidebar")
+                                .exact_width(sidebar_w)
+                                .show(ctx, |ui| {
+                                    ui.label("FeatureManager");
+                                });
+                        }
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                let _ = ui_assembly(&mut ws, ui, &active_part, &mut toast);
+                            });
+                        });
+                    });
+                }
+
+                let texts = collect_visible_clipped_texts(&out);
+                assert!(
+                    texts.len() >= 20,
+                    "{mode:?}/{label}: expected substantial assembly UI text (>= 20), got {}",
+                    texts.len()
+                );
+
+                // Pairwise overlap check: ZERO text-rect collisions (> 1.0 px^2)!
+                let mut overlaps = Vec::new();
+                for (i, (ti, _, ri)) in texts.iter().enumerate() {
+                    for (tj, _, rj) in texts.iter().skip(i + 1) {
+                        let inter = ri.intersect(*rj);
+                        if inter.width() > 0.0 && inter.height() > 0.0 {
+                            let area = inter.width() * inter.height();
+                            if area > 1.0 {
+                                overlaps.push(format!(
+                                    "'{ti}' ({ri:?}) overlaps '{tj}' ({rj:?}) by {area:.1}px^2"
+                                ));
+                            }
+                        }
+                    }
+                }
+                assert!(
+                    overlaps.is_empty(),
+                    "{mode:?}/{label}: found {} overlapping text pairs in ui_assembly:\n{}",
+                    overlaps.len(),
+                    overlaps.join("\n")
+                );
+
+                if mode == ThemeMode::Dark {
+                    for (txt, col, _) in &texts {
+                        assert_ne!(
+                            *col, CAD_NAVY,
+                            "Dark/{label}: assembly text '{txt}' rendered in CAD_NAVY!"
+                        );
+                        assert_ne!(
+                            *col,
+                            Color32::BLACK,
+                            "Dark/{label}: assembly text '{txt}' rendered in Color32::BLACK!"
+                        );
+                        if col.a() == 255 {
+                            let best_cr = wcag_contrast_ratio(*col, tk.panel_bg)
+                                .max(wcag_contrast_ratio(*col, tk.surface_bg))
+                                .max(wcag_contrast_ratio(*col, tk.faint_bg))
+                                .max(wcag_contrast_ratio(*col, tk.active_bg))
+                                .max(wcag_contrast_ratio(*col, tk.selection_fill))
+                                .max(wcag_contrast_ratio(*col, tk.info_button_fill))
+                                .max(wcag_contrast_ratio(*col, tk.info_bg))
+                                .max(wcag_contrast_ratio(*col, tk.success_bg))
+                                .max(wcag_contrast_ratio(*col, tk.warning_bg))
+                                .max(wcag_contrast_ratio(*col, tk.error_bg));
+                            assert!(
+                                best_cr >= 4.5,
+                                "Dark/{label}: assembly text '{txt}' has low contrast {best_cr:.2}:1 (fg={col:?})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        set_active_theme_mode(ThemeMode::Light);
     }
 }

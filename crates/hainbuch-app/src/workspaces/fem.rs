@@ -2,9 +2,9 @@
 //! with 3D Viewport Face-Selection Binding for Fixed & Load Boundary Conditions.
 
 use crate::ui::i18n::{active_unit_system, t};
-use crate::ui::theme::{
-    CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_SURFACE_WHITE,
-};
+use crate::ui::theme::active_theme_tokens;
+#[cfg(test)]
+use crate::ui::theme::{CAD_GREEN, CAD_NAVY, HAINBUCH_RED};
 use crate::viewport::SelectionEngine;
 use crate::workspaces::sanitize_ui_text;
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
@@ -1098,12 +1098,13 @@ pub fn ui_fem(
     status_toast: &mut String,
 ) -> FemAction {
     let mut action = FemAction::None;
+    let tk = active_theme_tokens();
     ui.heading(
         RichText::new(t(
             "Multiphysik 3D-FEM Simulation (Statik / Thermik / Thermo-Mechanik / J2-Plastizitaet / NLGEOM / Beulen)",
             "Multiphysics 3D FEM Simulation (Static / Thermal / Thermo-Mechanical / J2 Plasticity / NLGEOM / Buckling)",
         ))
-        .color(HAINBUCH_RED),
+        .color(tk.accent_primary),
     );
     ui.horizontal_wrapped(|ui| {
         ui.strong(t("Physik-Modus:", "Physics Mode:"));
@@ -1119,7 +1120,7 @@ pub fn ui_fem(
         }
     });
     ui.colored_label(
-        CAD_AMBER,
+        tk.accent_warning,
         RichText::new(
             "Hinweis: NAFEMS-verifizierte Sparse-LDL^T & PCG Solver (Tet4/Tet10/Hex8). Fuer sicherheitskritische Bauteile Ergebnisse extern gegenpruefen.",
         )
@@ -1140,58 +1141,32 @@ pub fn ui_fem(
         state.fem_cfg.mesher,
         FemMesherKind::ConformalTet10Gmsh | FemMesherKind::ConformalTet4Gmsh
     );
+    let is_broken_gmsh = matches!(
+        gmsh_status.as_ref(),
+        Some(SolverProbeStatus::LocatedNotRunnable { .. })
+    );
 
-    if uses_builtin_tet10 {
-        Frame::NONE
-            .fill(Color32::from_rgb(235, 249, 240))
-            .stroke(Stroke::new(1.2_f32, CAD_GREEN))
-            .corner_radius(CornerRadius::same(5))
-            .inner_margin(Margin::symmetric(10, 5))
-            .show(ui, |ui| {
-                ui.colored_label(
-                    CAD_GREEN,
-                    RichText::new(
-                        "Integrierter Tet10-Vernetzer: Bereit (kein Zusatzprogramm noetig)",
-                    )
-                    .strong()
-                    .small(),
-                );
-                let builtin_detail = match state.fem_cfg.mesher {
-                    FemMesherKind::NativeConformalTet10 => {
-                        "Konformes quadratisches Tet10 laeuft direkt eingebaut (Bernstein-Jacobi-zertifiziert, 0 externe Abhaengigkeiten)."
-                    }
-                    _ => {
-                        "Auto-Modus nutzt externes Gmsh falls verfuegbar und sonst automatisch den eingebauten konformen Tet10-Vernetzer."
-                    }
-                };
-                ui.label(RichText::new(builtin_detail).small().color(CAD_NAVY));
-            });
-        ui.add_space(4.0);
-    }
-
-    // Honest 4-tier external Gmsh solver probe banner (optional info for Auto/Built-In;
-    // strict RED only when external Gmsh is explicitly required or a broken binary is LocatedNotRunnable!)
     let (g_bg, g_stroke, g_col, g_txt, g_detail) = if gmsh_verifying_minimal {
         (
-            Color32::from_rgb(236, 243, 254),
-            CAD_BLUE,
-            CAD_BLUE,
+            tk.info_bg,
+            tk.accent_info,
+            tk.accent_info,
             "Gmsh: Minimaler Mesh-Test laeuft im Hintergrund...".to_string(),
             None,
         )
     } else {
         match gmsh_status.as_ref() {
             None => (
-                Color32::from_rgb(236, 243, 254),
-                CAD_BLUE,
-                CAD_BLUE,
+                tk.info_bg,
+                tk.accent_info,
+                tk.accent_info,
                 "Gmsh: Solver-Pruefung laeuft im Hintergrund...".to_string(),
                 None,
             ),
             Some(SolverProbeStatus::NotFound) if requires_external_gmsh => (
-                Color32::from_rgb(254, 240, 240),
-                HAINBUCH_RED,
-                HAINBUCH_RED,
+                tk.error_bg,
+                tk.accent_primary,
+                tk.accent_primary,
                 "Gmsh nicht gefunden — fuer den explizit gewaehlten Gmsh-Vernetzer erforderlich"
                     .to_string(),
                 Some(
@@ -1200,9 +1175,9 @@ pub fn ui_fem(
                 ),
             ),
             Some(SolverProbeStatus::NotFound) => (
-                Color32::from_rgb(245, 247, 250),
-                SW_BORDER,
-                CAD_MUTED,
+                tk.faint_bg,
+                tk.border,
+                tk.text_muted,
                 if uses_builtin_tet10 {
                     "Optionales externes Gmsh: Nicht installiert (integrierter Tet10-Vernetzer aktiv)"
                         .to_string()
@@ -1212,9 +1187,9 @@ pub fn ui_fem(
                 None,
             ),
             Some(SolverProbeStatus::LocatedNotRunnable { path, reason }) => (
-                Color32::from_rgb(254, 240, 240),
-                HAINBUCH_RED,
-                HAINBUCH_RED,
+                tk.error_bg,
+                tk.accent_primary,
+                tk.accent_primary,
                 format!("Gmsh: Gefunden, aber nicht lauffaehig ({})", path.display()),
                 Some(format!("Ursache: {}", sanitize_ui_text(reason))),
             ),
@@ -1223,9 +1198,9 @@ pub fn ui_fem(
                 version_string,
                 ..
             }) => (
-                Color32::from_rgb(236, 243, 254),
-                CAD_BLUE,
-                CAD_BLUE,
+                tk.info_bg,
+                tk.accent_info,
+                tk.accent_info,
                 format!(
                     "Gmsh: Lauffaehig & versionskompatibel (Version {}) - noch kein Minimal-Mesh verifiziert",
                     sanitize_ui_text(version_string)
@@ -1238,9 +1213,9 @@ pub fn ui_fem(
                 minimal_check_ms,
                 ..
             }) => (
-                Color32::from_rgb(235, 249, 240),
-                CAD_GREEN,
-                CAD_GREEN,
+                tk.success_bg,
+                tk.accent_success,
+                tk.accent_success,
                 format!(
                     "Gmsh: Minimaler Mesh-Test verifiziert (Version {}, {} ms)",
                     sanitize_ui_text(version_string),
@@ -1250,103 +1225,212 @@ pub fn ui_fem(
             ),
         }
     };
-    Frame::NONE
-        .fill(g_bg)
-        .stroke(Stroke::new(1.2_f32, g_stroke))
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(Margin::symmetric(10, 5))
-        .show(ui, |ui| {
+
+    let render_external_gmsh_details =
+        |ui: &mut egui::Ui,
+         state: &mut FemWorkspaceState,
+         status_toast: &mut String,
+         g_col: Color32,
+         g_txt: &str,
+         g_detail: Option<&str>| {
             ui.horizontal_wrapped(|ui| {
-                ui.vertical(|ui| {
-                    ui.colored_label(g_col, RichText::new(g_txt).strong().small());
-                    if let Some(detail) = g_detail {
-                        ui.label(RichText::new(detail).small().color(CAD_NAVY));
-                    }
-                    if let Some(ref res_rep) = state.gmsh_resolution_report {
-                        let src_str = res_rep.source.map(|s| s.as_str()).unwrap_or("None");
-                        let path_str = res_rep
-                            .resolved_path
-                            .as_ref()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| "nicht gefunden".to_string());
-                        let ver_str = res_rep.version_string.as_deref().unwrap_or("unbekannt");
-                        ui.label(
-                            RichText::new(format!(
-                                "Gmsh-Aufloesung: source={src_str} | Pfad={} | Version={} | bevorzugt verifiziert={}",
-                                sanitize_ui_text(&path_str),
-                                sanitize_ui_text(ver_str),
-                                sanitize_ui_text(&res_rep.preferred_verified_version),
-                            ))
-                            .small()
-                            .color(CAD_NAVY),
-                        );
-                        let prov_col = if res_rep.is_known_problematic_debian_4_13_1() {
-                            CAD_AMBER
-                        } else if !res_rep.is_runnable() {
-                            if matches!(gmsh_status, Some(SolverProbeStatus::NotFound))
-                                && !requires_external_gmsh
-                            {
-                                CAD_MUTED
-                            } else {
-                                HAINBUCH_RED
-                            }
+            ui.vertical(|ui| {
+                ui.colored_label(g_col, RichText::new(g_txt).strong().small());
+                if let Some(detail) = g_detail {
+                    ui.label(RichText::new(detail).small().color(tk.text_primary));
+                }
+                if let Some(ref res_rep) = state.gmsh_resolution_report {
+                    let src_str = res_rep.source.map(|s| s.as_str()).unwrap_or("None");
+                    let path_str = res_rep
+                        .resolved_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "nicht gefunden".to_string());
+                    let ver_str = res_rep.version_string.as_deref().unwrap_or("unbekannt");
+                    ui.label(
+                        RichText::new(format!(
+                            "Gmsh-Aufloesung: source={src_str} | Pfad={} | Version={} | bevorzugt verifiziert={}",
+                            sanitize_ui_text(&path_str),
+                            sanitize_ui_text(ver_str),
+                            sanitize_ui_text(&res_rep.preferred_verified_version),
+                        ))
+                        .small()
+                        .color(tk.text_primary),
+                    );
+                    let prov_col = if res_rep.is_known_problematic_debian_4_13_1() {
+                        tk.accent_warning
+                    } else if !res_rep.is_runnable() {
+                        if matches!(gmsh_status, Some(SolverProbeStatus::NotFound))
+                            && !requires_external_gmsh
+                        {
+                            tk.text_muted
                         } else {
-                            CAD_MUTED
-                        };
+                            tk.accent_primary
+                        }
+                    } else {
+                        tk.text_muted
+                    };
+                    ui.colored_label(
+                        prov_col,
+                        RichText::new(format!(
+                            "Versions-Provenienz: {}",
+                            sanitize_ui_text(&res_rep.version_provenance_note)
+                        ))
+                        .small(),
+                    );
+                    let skipped_broken = res_rep
+                        .candidates_checked
+                        .iter()
+                        .filter(|c| !c.runnable)
+                        .count();
+                    if skipped_broken > 0 && !res_rep.diagnostic.trim().is_empty() {
                         ui.colored_label(
-                            prov_col,
+                            tk.accent_warning,
                             RichText::new(format!(
-                                "Versions-Provenienz: {}",
-                                sanitize_ui_text(&res_rep.version_provenance_note)
+                                "Kandidaten-Diagnose ({} uebersprungen/fehlerhaft): {}",
+                                skipped_broken,
+                                sanitize_ui_text(&res_rep.diagnostic)
                             ))
                             .small(),
                         );
-                        let skipped_broken = res_rep
-                            .candidates_checked
-                            .iter()
-                            .filter(|c| !c.runnable)
-                            .count();
-                        if skipped_broken > 0 && !res_rep.diagnostic.trim().is_empty() {
-                            ui.colored_label(
-                                CAD_AMBER,
-                                RichText::new(format!(
-                                    "Kandidaten-Diagnose ({} uebersprungen/fehlerhaft): {}",
-                                    skipped_broken,
-                                    sanitize_ui_text(&res_rep.diagnostic)
-                                ))
-                                .small(),
-                            );
-                        }
                     }
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(
-                            !gmsh_probe_busy,
-                            egui::Button::new("Solver neu pruefen").small(),
-                        )
-                        .clicked()
-                    {
-                        state.refresh_gmsh_probe_async();
-                        *status_toast = "Gmsh Solver-Pruefung im Hintergrund gestartet...".into();
-                    }
-                    if matches!(
-                        gmsh_status,
-                        Some(SolverProbeStatus::RunnableVersionCompatible { .. })
-                    ) && ui
-                        .add_enabled(
-                            !gmsh_probe_busy,
-                            egui::Button::new("Minimal-Mesh verifizieren").small(),
-                        )
-                        .clicked()
-                    {
-                        state.verify_gmsh_minimal_mesh_async();
-                        *status_toast =
-                            "Minimaler Gmsh-Mesh-Test im Hintergrund gestartet...".into();
-                    }
-                });
+                }
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(
+                        !gmsh_probe_busy,
+                        egui::Button::new("Solver neu pruefen").small(),
+                    )
+                    .clicked()
+                {
+                    state.refresh_gmsh_probe_async();
+                    *status_toast = "Gmsh Solver-Pruefung im Hintergrund gestartet...".into();
+                }
+                if matches!(
+                    gmsh_status,
+                    Some(SolverProbeStatus::RunnableVersionCompatible { .. })
+                ) && ui
+                    .add_enabled(
+                        !gmsh_probe_busy,
+                        egui::Button::new("Minimal-Mesh verifizieren").small(),
+                    )
+                    .clicked()
+                {
+                    state.verify_gmsh_minimal_mesh_async();
+                    *status_toast =
+                        "Minimaler Gmsh-Mesh-Test im Hintergrund gestartet...".into();
+                }
             });
         });
+        };
+
+    // Single clean solver readiness box:
+    // - Built-in Tet10 active with settled `NotFound` optional Gmsh (not probing / not verifying):
+    //   ONE calm green bar + collapsed optional external Gmsh details (NEVER stacked conflicting
+    //   "Bereit" + "Nicht installiert"!).
+    // - Any in-flight background probe (`gmsh_probe_busy` / `gmsh_verifying_minimal`), unsettled
+    //   `None` state, runnable/verified external Gmsh, broken `LocatedNotRunnable` binary, or
+    //   explicit Gmsh mesher mode renders the standard Gmsh probe banner cleanly.
+    let collapse_optional_gmsh = !requires_external_gmsh
+        && !gmsh_probe_busy
+        && !gmsh_verifying_minimal
+        && matches!(gmsh_status, Some(SolverProbeStatus::NotFound));
+
+    if uses_builtin_tet10 && collapse_optional_gmsh {
+        Frame::NONE
+            .fill(tk.success_bg)
+            .stroke(Stroke::new(1.2_f32, tk.accent_success))
+            .corner_radius(CornerRadius::same(5))
+            .inner_margin(Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                ui.colored_label(
+                    tk.accent_success,
+                    RichText::new(
+                        "Vernetzer bereit: Integrierter Tet10-Vernetzer aktiv (kein Zusatzprogramm noetig)",
+                    )
+                    .strong()
+                    .small(),
+                );
+                let builtin_detail = match state.fem_cfg.mesher {
+                    FemMesherKind::NativeConformalTet10 => {
+                        "Konformes quadratisches Tet10 laeuft direkt eingebaut (Bernstein-Jacobi-zertifiziert, 0 externe Abhaengigkeiten)."
+                    }
+                    _ => {
+                        "Auto-Modus nutzt den eingebauten konformen Tet10-Vernetzer (Bernstein-Jacobi-zertifiziert, kein Zusatzprogramm noetig)."
+                    }
+                };
+                ui.label(RichText::new(builtin_detail).small().color(tk.text_primary));
+                egui::CollapsingHeader::new(
+                    RichText::new("Erweitert: Externes Gmsh (optional)")
+                        .small()
+                        .color(tk.text_muted),
+                )
+                .id_salt("fem_optional_gmsh_details")
+                .default_open(false)
+                .show(ui, |ui| {
+                    render_external_gmsh_details(
+                        ui,
+                        state,
+                        status_toast,
+                        g_col,
+                        &g_txt,
+                        g_detail.as_deref(),
+                    );
+                });
+            });
+    } else if !uses_builtin_tet10 && collapse_optional_gmsh {
+        egui::CollapsingHeader::new(
+            RichText::new("Erweitert: Externes Gmsh (optional)")
+                .small()
+                .color(tk.text_muted),
+        )
+        .id_salt("fem_optional_gmsh_details")
+        .default_open(false)
+        .show(ui, |ui| {
+            Frame::NONE
+                .fill(g_bg)
+                .stroke(Stroke::new(1.0_f32, g_stroke))
+                .corner_radius(CornerRadius::same(5))
+                .inner_margin(Margin::symmetric(10, 5))
+                .show(ui, |ui| {
+                    render_external_gmsh_details(
+                        ui,
+                        state,
+                        status_toast,
+                        g_col,
+                        &g_txt,
+                        g_detail.as_deref(),
+                    );
+                });
+        });
+    } else {
+        Frame::NONE
+            .fill(g_bg)
+            .stroke(Stroke::new(1.2_f32, g_stroke))
+            .corner_radius(CornerRadius::same(5))
+            .inner_margin(Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                if uses_builtin_tet10 && !is_broken_gmsh {
+                    ui.colored_label(
+                        tk.accent_success,
+                        RichText::new(
+                            "Vernetzer bereit: Integrierter Tet10-Vernetzer aktiv (kein Zusatzprogramm noetig)",
+                        )
+                        .strong()
+                        .small(),
+                    );
+                }
+                render_external_gmsh_details(
+                    ui,
+                    state,
+                    status_toast,
+                    g_col,
+                    &g_txt,
+                    g_detail.as_deref(),
+                );
+            });
+    }
 
     // Direct 3D-Viewport B-Rep Face Selection binding (supports exact fixed_face_ids / load_face_ids!)
     let sel_faces: Vec<u32> = selection.selected_faces.clone();
@@ -1359,7 +1443,7 @@ pub fn ui_fem(
         let mapped = normal_to_boundary_side(fmeta.normal);
         ui.horizontal_wrapped(|ui| {
             ui.colored_label(
-                CAD_BLUE,
+                tk.accent_info,
                 format!(
                     "3D-Auswahl: {} Flaeche(n) (Primaer #{}, {:?}):",
                     sel_faces.len().max(1),
@@ -1427,7 +1511,7 @@ pub fn ui_fem(
                     state.fem_cfg.fixed_face_ids, state.fem_cfg.load_face_ids
                 ))
                 .small()
-                .color(CAD_GREEN),
+                .color(tk.accent_success),
             );
             if ui.small_button("B-Rep-Flaechen leeren").clicked() {
                 state.fem_cfg.fixed_face_ids.clear();
@@ -1589,7 +1673,7 @@ pub fn ui_fem(
                     );
                 } else {
                     ui.colored_label(
-                        HAINBUCH_RED,
+                        tk.accent_primary,
                         RichText::new(
                             "Werkstoff: UNBEKANNT / nicht zugeordnet — thermische Stoffwerte gesperrt",
                         )
@@ -1624,7 +1708,7 @@ pub fn ui_fem(
                     );
                 } else {
                     ui.colored_label(
-                        HAINBUCH_RED,
+                        tk.accent_primary,
                         RichText::new(
                             "Werkstoff: UNBEKANNT / nicht zugeordnet — Streckgrenze/E-Modul gesperrt",
                         )
@@ -1677,14 +1761,14 @@ pub fn ui_fem(
     let material_verified = doc.has_verified_material() && !linked_drift_active;
     if !material_verified {
         Frame::NONE
-            .fill(Color32::from_rgb(254, 240, 240))
-            .stroke(Stroke::new(1.4_f32, HAINBUCH_RED))
+            .fill(tk.error_bg)
+            .stroke(Stroke::new(1.4_f32, tk.accent_primary))
             .corner_radius(CornerRadius::same(5))
             .inner_margin(Margin::symmetric(10, 6))
             .show(ui, |ui| {
                 if linked_drift_active {
                     ui.colored_label(
-                        HAINBUCH_RED,
+                        tk.accent_primary,
                         RichText::new(
                             "DRIFT: Verknuepfte CAD-Quelle geaendert — NOT_VERIFIED / MATERIAL_UNASSIGNED_UNKNOWN",
                         )
@@ -1695,7 +1779,7 @@ pub fn ui_fem(
                             ui.label(
                                 RichText::new(format!("Ursache: {}", sanitize_ui_text(reason)))
                                     .small()
-                                    .color(CAD_NAVY),
+                                    .color(tk.text_primary),
                             );
                         }
                         if let Some(ref live_sha) = prov.detected_live_source_sha256 {
@@ -1709,13 +1793,13 @@ pub fn ui_fem(
                                     "Live-SHA-256: {short_live} | Erkanntes Live-Material: {live_mat}"
                                 ))
                                 .small()
-                                .color(CAD_MUTED),
+                                .color(tk.text_muted),
                             );
                         }
                     }
                 }
                 ui.colored_label(
-                    HAINBUCH_RED,
+                    tk.accent_primary,
                     RichText::new(
                         "NOT_VERIFIED / GESPERRT — Material: UNBEKANNT / nicht zugeordnet (Masse nicht verifiziert)",
                     )
@@ -1726,7 +1810,7 @@ pub fn ui_fem(
                         "Statik-FEM, Modalanalyse, Thermik, J2-Plastizitaet, NLGEOM und Beulen sind blockiert, bis ein verifizierter Werkstoff manuell zugewiesen wird.",
                     )
                     .small()
-                    .color(CAD_NAVY),
+                    .color(tk.text_primary),
                 );
                 if linked_drift_active
                     && ui
@@ -1736,7 +1820,7 @@ pub fn ui_fem(
                                     .strong()
                                     .color(Color32::WHITE),
                             )
-                            .fill(HAINBUCH_RED),
+                            .fill(tk.selection_fill),
                         )
                         .clicked()
                 {
@@ -1761,13 +1845,13 @@ pub fn ui_fem(
         .or(state.last_validation_error.as_deref())
     {
         Frame::NONE
-            .fill(Color32::from_rgb(254, 240, 240))
-            .stroke(Stroke::new(1.3_f32, HAINBUCH_RED))
+            .fill(tk.error_bg)
+            .stroke(Stroke::new(1.3_f32, tk.accent_primary))
             .corner_radius(CornerRadius::same(4))
             .inner_margin(Margin::symmetric(8, 5))
             .show(ui, |ui| {
                 ui.colored_label(
-                    HAINBUCH_RED,
+                    tk.accent_primary,
                     RichText::new(format!(
                         "UNGUELTIGE FEM/MODAL-EINGABE (Start blockiert): {}",
                         sanitize_ui_text(err)
@@ -1841,7 +1925,7 @@ pub fn ui_fem(
                 egui::Button::new(
                     RichText::new(format!("Modalanalyse ({} Moden)", state.modal_num_modes))
                         .strong()
-                        .color(CAD_BLUE),
+                        .color(tk.accent_info),
                 ),
             )
             .on_hover_text("Berechnet die niedrigsten Eigenfrequenzen (Hz) und Schwingungsformen")
@@ -1863,7 +1947,7 @@ pub fn ui_fem(
                 .button(
                     RichText::new("Im 3D-Viewport anzeigen")
                         .strong()
-                        .color(CAD_BLUE),
+                        .color(tk.accent_info),
                 )
                 .clicked()
             {
@@ -1873,7 +1957,7 @@ pub fn ui_fem(
         }
         if worker_busy {
             ui.colored_label(
-                CAD_BLUE,
+                tk.accent_info,
                 RichText::new(format!(
                     "Hintergrund-Berechnung laeuft: {}...",
                     worker_label.unwrap_or("FEM")
@@ -1885,20 +1969,30 @@ pub fn ui_fem(
     ui.separator();
 
     if let Some(ref notice) = state.last_discarded_stale_job_notice {
-        ui.colored_label(CAD_AMBER, RichText::new(notice).small());
+        ui.colored_label(tk.accent_warning, RichText::new(notice).small());
     }
 
-    // Prominent Freshness & Stale-Safety Banner (never shows green when stale!)
+    let is_unified_green_pass = material_verified
+        && state.freshness.is_current_verified()
+        && state.fem_out.as_ref().is_some_and(|r| {
+            r.status == FemStatus::Valid
+                && r.overall_verdict == OverallEngineeringVerdict::Pass
+                && r.safety_release_allowed
+        });
+
+    // Prominent Freshness & Stale-Safety Banner (merged into the single clean green PASS box
+    // on valid PASS solves; strict separate RED/AMBER banners preserved for STALE/FAIL/NOT_VERIFIED!)
+    let mut current_verified_hashes: Option<(&str, &str, &str)> = None;
     match &state.freshness {
         FemFreshnessStatus::Stale { detail_de, .. } => {
             Frame::NONE
-                .fill(Color32::from_rgb(254, 240, 240))
-                .stroke(Stroke::new(1.5_f32, HAINBUCH_RED))
+                .fill(tk.error_bg)
+                .stroke(Stroke::new(1.5_f32, tk.accent_primary))
                 .corner_radius(CornerRadius::same(5))
                 .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
                     ui.colored_label(
-                        HAINBUCH_RED,
+                        tk.accent_primary,
                         RichText::new("STALE / VERALTET — NICHT FREIGABEFAEHIG")
                             .strong()
                             .size(13.5),
@@ -1906,14 +2000,14 @@ pub fn ui_fem(
                     ui.label(
                         RichText::new(format!("Ursache: {detail_de}"))
                             .small()
-                            .color(CAD_NAVY),
+                            .color(tk.text_primary),
                     );
                     ui.label(
                         RichText::new(
                             "3D-Spannungs-Overlay automatisch ausgeblendet. Bitte FEM fuer den aktuellen Zustand neu berechnen.",
                         )
                         .small()
-                        .color(CAD_AMBER),
+                        .color(tk.accent_warning),
                     );
                 });
             ui.add_space(4.0);
@@ -1923,53 +2017,49 @@ pub fn ui_fem(
             brep_solid_sha256,
             bc_and_mesh_config_sha256,
         } => {
-            let (ban_bg, ban_col, ban_title) = match state.fem_out.as_ref() {
-                Some(r)
-                    if r.status == FemStatus::Valid
-                        && r.overall_verdict == OverallEngineeringVerdict::Pass
-                        && r.safety_release_allowed =>
-                {
-                    (
-                        Color32::from_rgb(235, 249, 240),
-                        CAD_GREEN,
-                        "AKTUELL & VERIFIZIERT (Schema v3 Pre-Solve modellgebunden) - PHYSIKALISCH GUELTIG (PASS)",
-                    )
-                }
-                Some(r)
-                    if r.status == FemStatus::Valid
-                        && r.overall_verdict == OverallEngineeringVerdict::NotVerified =>
-                {
-                    (
-                        Color32::from_rgb(255, 248, 232),
-                        CAD_AMBER,
-                        "MODELLBINDUNG AKTUELL & VERIFIZIERT (Schema v3) - PHYSIKALISCHE EIGNUNG: NOT_VERIFIED (safety_release_allowed=false)",
-                    )
-                }
-                _ => (
-                    Color32::from_rgb(254, 240, 240),
-                    HAINBUCH_RED,
-                    "MODELLBINDUNG AKTUELL - PHYSIKALISCH UNGUELTIG / FAIL (safety_release_allowed=false)",
-                ),
-            };
-            Frame::NONE
-                .fill(ban_bg)
-                .stroke(Stroke::new(1.3_f32, ban_col))
-                .corner_radius(CornerRadius::same(5))
-                .inner_margin(Margin::symmetric(10, 6))
-                .show(ui, |ui| {
-                    ui.colored_label(ban_col, RichText::new(ban_title).strong());
-                    ui.label(
-                        RichText::new(format!(
-                            "Modell: {} | B-Rep: {} | BC/Netz: {}",
-                            short_hash(model_revision_sha256),
-                            short_hash(brep_solid_sha256),
-                            short_hash(bc_and_mesh_config_sha256),
-                        ))
-                        .small()
-                        .color(CAD_NAVY),
-                    );
-                });
-            ui.add_space(4.0);
+            current_verified_hashes = Some((
+                model_revision_sha256.as_str(),
+                brep_solid_sha256.as_str(),
+                bc_and_mesh_config_sha256.as_str(),
+            ));
+            if !is_unified_green_pass {
+                let (ban_bg, ban_col, ban_title) = match state.fem_out.as_ref() {
+                    Some(r)
+                        if r.status == FemStatus::Valid
+                            && r.overall_verdict == OverallEngineeringVerdict::NotVerified =>
+                    {
+                        (
+                            tk.warning_bg,
+                            tk.accent_warning,
+                            "MODELLBINDUNG AKTUELL & VERIFIZIERT (Schema v3) - PHYSIKALISCHE EIGNUNG: NOT_VERIFIED (safety_release_allowed=false)",
+                        )
+                    }
+                    _ => (
+                        tk.error_bg,
+                        tk.accent_primary,
+                        "MODELLBINDUNG AKTUELL - PHYSIKALISCH UNGUELTIG / FAIL (safety_release_allowed=false)",
+                    ),
+                };
+                Frame::NONE
+                    .fill(ban_bg)
+                    .stroke(Stroke::new(1.3_f32, ban_col))
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.colored_label(ban_col, RichText::new(ban_title).strong());
+                        ui.label(
+                            RichText::new(format!(
+                                "Modell: {} | B-Rep: {} | BC/Netz: {}",
+                                short_hash(model_revision_sha256),
+                                short_hash(brep_solid_sha256),
+                                short_hash(bc_and_mesh_config_sha256),
+                            ))
+                            .small()
+                            .color(tk.text_primary),
+                        );
+                    });
+                ui.add_space(4.0);
+            }
         }
         FemFreshnessStatus::None => {}
     }
@@ -1978,13 +2068,13 @@ pub fn ui_fem(
         let is_current = state.freshness.is_current_verified();
         if r.status != FemStatus::Valid {
             Frame::NONE
-                .fill(Color32::from_rgb(254, 240, 240))
-                .stroke(Stroke::new(1.4_f32, HAINBUCH_RED))
+                .fill(tk.error_bg)
+                .stroke(Stroke::new(1.4_f32, tk.accent_primary))
                 .corner_radius(CornerRadius::same(5))
                 .inner_margin(Margin::symmetric(10, 6))
                 .show(ui, |ui| {
                     ui.colored_label(
-                        HAINBUCH_RED,
+                        tk.accent_primary,
                         RichText::new(format!(
                             "FEM-ABBRUCH ({:?}): {}",
                             r.status,
@@ -2009,10 +2099,10 @@ pub fn ui_fem(
                                     sanitize_ui_text(&res_rep.preferred_verified_version),
                                 ))
                                 .small()
-                                .color(CAD_NAVY),
+                                .color(tk.text_primary),
                             );
                             ui.colored_label(
-                                CAD_AMBER,
+                                tk.accent_warning,
                                 RichText::new(format!(
                                     "Hinweis: {}",
                                     sanitize_ui_text(&res_rep.version_provenance_note)
@@ -2025,7 +2115,7 @@ pub fn ui_fem(
                                 "Abhilfe: Auf 'Auto' oder 'Integriert: Konformes Tet10 (ohne Zusatzprogramm)' wechseln oder offizielles Gmsh 4.15.2 ueber GMSH_BIN / PATH bereitstellen (Bernstein-Tet10-Positivitaetspruefung bleibt strikt aktiv).",
                             )
                             .small()
-                            .color(CAD_NAVY),
+                            .color(tk.text_primary),
                         );
                     }
                 });
@@ -2034,66 +2124,11 @@ pub fn ui_fem(
             let displayed_cfg = state.solved_cfg.as_ref().unwrap_or(&state.fem_cfg);
             let mass_kg = mass_grams / 1000.0;
 
-            // Strict visual separation: Numerical solver completion vs Physical engineering usability!
-            let (ov_bg, ov_col, ov_lbl) = if !material_verified {
-                (
-                    Color32::from_rgb(254, 240, 240),
-                    HAINBUCH_RED,
-                    "STATIK-FEM GESAMT-VERDICT: NOT_VERIFIED (Werkstoff unbekannt | safety_release_allowed=false)",
-                )
-            } else {
-                match r.overall_verdict {
-                    OverallEngineeringVerdict::Pass if is_current && r.safety_release_allowed => (
-                        Color32::from_rgb(235, 249, 240),
-                        CAD_GREEN,
-                        "STATIK-FEM GESAMT-VERDICT: PASS (safety_release_allowed=true)",
-                    ),
-                    OverallEngineeringVerdict::Fail => (
-                        Color32::from_rgb(254, 240, 240),
-                        HAINBUCH_RED,
-                        "STATIK-FEM GESAMT-VERDICT: FAIL (safety_release_allowed=false)",
-                    ),
-                    OverallEngineeringVerdict::ReleaseBlocked => (
-                        Color32::from_rgb(254, 240, 240),
-                        HAINBUCH_RED,
-                        "STATIK-FEM GESAMT-VERDICT: RELEASE_BLOCKED (safety_release_allowed=false)",
-                    ),
-                    _ => (
-                        Color32::from_rgb(255, 248, 232),
-                        CAD_AMBER,
-                        "STATIK-FEM GESAMT-VERDICT: NOT_VERIFIED (safety_release_allowed=false)",
-                    ),
-                }
-            };
-            let (pv_col, pv_lbl) = match r.physical_validity.verdict {
-                FemPhysicalValidityVerdict::ValidSmallStrainWithinYield => (
-                    if is_current && r.safety_release_allowed {
-                        CAD_GREEN
-                    } else {
-                        CAD_AMBER
-                    },
-                    "VALID_SMALL_STRAIN_WITHIN_YIELD",
-                ),
-                FemPhysicalValidityVerdict::FailYieldExceeded => (
-                    HAINBUCH_RED,
-                    "FEM_PHYSICAL_VALIDITY_FAILED / FAIL_YIELD_EXCEEDED (Streckgrenze ueberschritten, SF < 1.0)",
-                ),
-                FemPhysicalValidityVerdict::FailLargeDeformationInvalidatesLinearTheory => (
-                    HAINBUCH_RED,
-                    "FEM_PHYSICAL_VALIDITY_FAILED / FAIL_LARGE_DEFORMATION_INVALIDATES_LINEAR_THEORY (lineare Theorie ungueltig!)",
-                ),
-                FemPhysicalValidityVerdict::NotVerifiedCoarseOrUnconvergedMesh => (
-                    CAD_AMBER,
-                    "NOT_VERIFIED / NOT_VERIFIED_COARSE_OR_UNCONVERGED_MESH (grobes / unkonvergiertes Netz)",
-                ),
-                FemPhysicalValidityVerdict::NotVerifiedMissingAssumptions => {
-                    (CAD_AMBER, "NOT_VERIFIED / NOT_VERIFIED_MISSING_ASSUMPTIONS")
-                }
-                FemPhysicalValidityVerdict::NumericalFailure => (
-                    HAINBUCH_RED,
-                    "FEM_PHYSICAL_VALIDITY_FAILED / NUMERICAL_FAILURE",
-                ),
-            };
+            let pass_and_verified = r.overall_verdict == OverallEngineeringVerdict::Pass
+                && is_current
+                && r.safety_release_allowed
+                && material_verified;
+
             let human_verdict_tag = if !material_verified {
                 "NICHT VERIFIZIERT"
             } else {
@@ -2113,61 +2148,155 @@ pub fn ui_fem(
                 r.min_safety_factor,
                 sanitize_ui_text(&r.mesher_used),
             );
-            Frame::NONE
-                .fill(ov_bg)
-                .stroke(Stroke::new(1.3_f32, ov_col))
-                .corner_radius(CornerRadius::same(5))
-                .inner_margin(Margin::symmetric(10, 6))
-                .show(ui, |ui| {
-                    ui.colored_label(
-                        ov_col,
-                        RichText::new(human_verdict_header).strong().size(14.0),
-                    );
-                    ui.colored_label(ov_col, RichText::new(ov_lbl).strong());
-                    ui.colored_label(
-                        if r.numerical_solve_converged {
-                            CAD_BLUE
-                        } else {
-                            HAINBUCH_RED
-                        },
-                        RichText::new(format!(
-                            "Numerische Solver-Konvergenz (getrennt von Eignung): {} | safety_release_allowed={}",
-                            if r.numerical_solve_converged {
-                                "KONVERGIERT (rein numerisch, KEIN physikalischer Eignungsnachweis)"
-                            } else {
-                                "NICHT KONVERGIERT"
-                            },
-                            r.safety_release_allowed
-                        ))
-                        .small(),
-                    );
-                    ui.colored_label(
-                        pv_col,
-                        RichText::new(format!("Physikalische Eignung: {pv_lbl}"))
-                            .small()
-                            .strong(),
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            "Verformungsverhaeltnis: u_max/L_char={:.4} | u_max/min_span={:.4} (Kleinverformungs-Limit: {:.3})",
-                            r.physical_validity.max_displacement_to_char_len_ratio,
-                            r.physical_validity.max_displacement_to_min_span_ratio,
-                            r.physical_validity.small_deformation_ratio_limit
-                        ))
-                        .small()
-                        .color(CAD_NAVY),
-                    );
-                    for reason in &r.physical_validity.reasons {
+
+            if pass_and_verified {
+                // Single calm, non-contradictory green PASS verdict box (ZERO "KEIN physikalischer Eignungsnachweis"!)
+                let tet10_certified = r
+                    .integrity
+                    .as_ref()
+                    .and_then(|c| c.tet10_jacobian_cert.as_ref())
+                    .is_some_and(|t| t.all_certified_positive());
+                let pass_subline = if tet10_certified {
+                    "Modellbindung (Schema v3) & physikalische Eignung bestanden — Solver konvergiert, Bernstein-Tet10 zertifiziert (0 invertiert)."
+                } else {
+                    "Modellbindung (Schema v3) & physikalische Eignung bestanden — Solver konvergiert."
+                };
+                Frame::NONE
+                    .fill(tk.success_bg)
+                    .stroke(Stroke::new(1.3_f32, tk.accent_success))
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
                         ui.colored_label(
-                            if r.overall_verdict == OverallEngineeringVerdict::Fail {
-                                HAINBUCH_RED
-                            } else {
-                                CAD_AMBER
-                            },
-                            RichText::new(format!("- {}", sanitize_ui_text(reason))).small(),
+                            tk.accent_success,
+                            RichText::new(human_verdict_header).strong().size(14.0),
                         );
+                        ui.label(RichText::new(pass_subline).small().color(tk.text_primary));
+                        if let Some((m_sha, b_sha, bc_sha)) = current_verified_hashes {
+                            ui.label(
+                                RichText::new(format!(
+                                    "AKTUELL & VERIFIZIERT | Modell: {} | B-Rep: {} | BC/Netz: {} | u_max/L_char={:.4} (Limit: {:.3})",
+                                    short_hash(m_sha),
+                                    short_hash(b_sha),
+                                    short_hash(bc_sha),
+                                    r.physical_validity.max_displacement_to_char_len_ratio,
+                                    r.physical_validity.small_deformation_ratio_limit
+                                ))
+                                .small()
+                                .color(tk.text_muted),
+                            );
+                        }
+                    });
+            } else {
+                // Fail-closed RED/AMBER verdict box preserving strict numerical-vs-physical separation
+                // whenever `safety_release_allowed == false` or `overall_verdict != Pass`!
+                let (ov_bg, ov_col, ov_lbl) = if !material_verified {
+                    (
+                        tk.error_bg,
+                        tk.accent_primary,
+                        "STATIK-FEM GESAMT-VERDICT: NOT_VERIFIED (Werkstoff unbekannt | safety_release_allowed=false)",
+                    )
+                } else {
+                    match r.overall_verdict {
+                        OverallEngineeringVerdict::Fail => (
+                            tk.error_bg,
+                            tk.accent_primary,
+                            "STATIK-FEM GESAMT-VERDICT: FAIL (safety_release_allowed=false)",
+                        ),
+                        OverallEngineeringVerdict::ReleaseBlocked => (
+                            tk.error_bg,
+                            tk.accent_primary,
+                            "STATIK-FEM GESAMT-VERDICT: RELEASE_BLOCKED (safety_release_allowed=false)",
+                        ),
+                        _ => (
+                            tk.warning_bg,
+                            tk.accent_warning,
+                            "STATIK-FEM GESAMT-VERDICT: NOT_VERIFIED (safety_release_allowed=false)",
+                        ),
                     }
-                });
+                };
+                let (pv_col, pv_lbl) = match r.physical_validity.verdict {
+                    FemPhysicalValidityVerdict::ValidSmallStrainWithinYield => (
+                        tk.accent_warning,
+                        "VALID_SMALL_STRAIN_WITHIN_YIELD",
+                    ),
+                    FemPhysicalValidityVerdict::FailYieldExceeded => (
+                        tk.accent_primary,
+                        "FEM_PHYSICAL_VALIDITY_FAILED / FAIL_YIELD_EXCEEDED (Streckgrenze ueberschritten, SF < 1.0)",
+                    ),
+                    FemPhysicalValidityVerdict::FailLargeDeformationInvalidatesLinearTheory => (
+                        tk.accent_primary,
+                        "FEM_PHYSICAL_VALIDITY_FAILED / FAIL_LARGE_DEFORMATION_INVALIDATES_LINEAR_THEORY (lineare Theorie ungueltig!)",
+                    ),
+                    FemPhysicalValidityVerdict::NotVerifiedCoarseOrUnconvergedMesh => (
+                        tk.accent_warning,
+                        "NOT_VERIFIED / NOT_VERIFIED_COARSE_OR_UNCONVERGED_MESH (grobes / unkonvergiertes Netz)",
+                    ),
+                    FemPhysicalValidityVerdict::NotVerifiedMissingAssumptions => (
+                        tk.accent_warning,
+                        "NOT_VERIFIED / NOT_VERIFIED_MISSING_ASSUMPTIONS",
+                    ),
+                    FemPhysicalValidityVerdict::NumericalFailure => (
+                        tk.accent_primary,
+                        "FEM_PHYSICAL_VALIDITY_FAILED / NUMERICAL_FAILURE",
+                    ),
+                };
+                Frame::NONE
+                    .fill(ov_bg)
+                    .stroke(Stroke::new(1.3_f32, ov_col))
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.colored_label(
+                            ov_col,
+                            RichText::new(human_verdict_header).strong().size(14.0),
+                        );
+                        ui.colored_label(ov_col, RichText::new(ov_lbl).strong());
+                        ui.colored_label(
+                            if r.numerical_solve_converged {
+                                tk.accent_info
+                            } else {
+                                tk.accent_primary
+                            },
+                            RichText::new(format!(
+                                "Numerische Solver-Konvergenz (getrennt von Eignung): {} | safety_release_allowed={}",
+                                if r.numerical_solve_converged {
+                                    "KONVERGIERT (rein numerisch, KEIN physikalischer Eignungsnachweis)"
+                                } else {
+                                    "NICHT KONVERGIERT"
+                                },
+                                r.safety_release_allowed
+                            ))
+                            .small(),
+                        );
+                        ui.colored_label(
+                            pv_col,
+                            RichText::new(format!("Physikalische Eignung: {pv_lbl}"))
+                                .small()
+                                .strong(),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "Verformungsverhaeltnis: u_max/L_char={:.4} | u_max/min_span={:.4} (Kleinverformungs-Limit: {:.3})",
+                                r.physical_validity.max_displacement_to_char_len_ratio,
+                                r.physical_validity.max_displacement_to_min_span_ratio,
+                                r.physical_validity.small_deformation_ratio_limit
+                            ))
+                            .small()
+                            .color(tk.text_primary),
+                        );
+                        for reason in &r.physical_validity.reasons {
+                            ui.colored_label(
+                                if r.overall_verdict == OverallEngineeringVerdict::Fail {
+                                    tk.accent_primary
+                                } else {
+                                    tk.accent_warning
+                                },
+                                RichText::new(format!("- {}", sanitize_ui_text(reason))).small(),
+                            );
+                        }
+                    });
+            }
             ui.add_space(4.0);
 
             egui::Grid::new("fem_res_grid_v3")
@@ -2207,16 +2336,16 @@ pub fn ui_fem(
                     let col = if r.overall_verdict == OverallEngineeringVerdict::Fail
                         || r.min_safety_factor < 1.0
                     {
-                        HAINBUCH_RED
+                        tk.accent_primary
                     } else if !is_current
                         || !r.safety_release_allowed
                         || r.overall_verdict != OverallEngineeringVerdict::Pass
                     {
-                        CAD_AMBER
+                        tk.accent_warning
                     } else if r.min_safety_factor >= 2.0 {
-                        CAD_GREEN
+                        tk.accent_success
                     } else {
-                        HAINBUCH_RED
+                        tk.accent_primary
                     };
                     ui.colored_label(col, format!("{:.2}x", r.min_safety_factor));
                     ui.end_row();
@@ -2238,12 +2367,12 @@ pub fn ui_fem(
                             ui.strong("Tet10 Bernstein-Zertifikat:");
                             let t10_col = if t10.all_certified_positive() {
                                 if is_current {
-                                    CAD_GREEN
+                                    tk.accent_success
                                 } else {
-                                    CAD_AMBER
+                                    tk.accent_warning
                                 }
                             } else {
-                                HAINBUCH_RED
+                                tk.accent_primary
                             };
                             ui.colored_label(
                                 t10_col,
@@ -2265,12 +2394,12 @@ pub fn ui_fem(
                     let num_ver = r.verify_numerical_invariants();
                     let eq_col = if num_ver.valid {
                         if is_current {
-                            CAD_GREEN
+                            tk.accent_success
                         } else {
-                            CAD_AMBER
+                            tk.accent_warning
                         }
                     } else {
-                        HAINBUCH_RED
+                        tk.accent_primary
                     };
                     ui.colored_label(
                         eq_col,
@@ -2288,7 +2417,7 @@ pub fn ui_fem(
                     let integ = r.verify_integrity_detailed();
                     if !is_current {
                         ui.colored_label(
-                            HAINBUCH_RED,
+                            tk.accent_primary,
                             format!(
                                 "VERALTET / STALE (Schema v{} gehoert zu frueherer Modell-/Lastfall-Revision — NICHT aktuell)",
                                 integ.schema_version
@@ -2296,11 +2425,11 @@ pub fn ui_fem(
                         );
                     } else {
                         let integ_col = if integ.valid && integ.document_bound {
-                            CAD_GREEN
+                            tk.accent_success
                         } else if integ.valid {
-                            CAD_AMBER
+                            tk.accent_warning
                         } else {
-                            HAINBUCH_RED
+                            tk.accent_primary
                         };
                         ui.colored_label(
                             integ_col,
@@ -2334,20 +2463,29 @@ pub fn ui_fem(
                                 short_hash(&cert.certificate_sha256),
                             ))
                             .small()
-                            .color(CAD_MUTED),
+                            .color(tk.text_muted),
                         );
                         ui.end_row();
                     }
                     ui.strong("Validierungsstufe (Saeule 3):");
                     ui.colored_label(
-                        CAD_AMBER,
+                        tk.accent_warning,
                         "ValidationLevel::NumericalSimulation — reine Software-FEM, NICHT physisch validiert (IndustrialRelease bleibt mit VALIDATION_LEVEL_TOO_LOW blockiert)",
                     );
                     ui.end_row();
                 });
         }
+        let suppress_gmsh_fallback_noise =
+            is_unified_green_pass && r.mesher_used.contains("Built-in Native");
         for w in &r.warnings {
-            ui.colored_label(CAD_AMBER, format!("Hinweis: {w}"));
+            if suppress_gmsh_fallback_noise
+                && (w.contains("Externes Gmsh nicht installiert")
+                    || w.contains("integrierter konformer Tet10-Vernetzer"))
+            {
+                continue;
+            }
+            let trimmed = w.trim_start_matches("Hinweis:").trim();
+            ui.colored_label(tk.accent_warning, format!("Hinweis: {trimmed}"));
         }
     }
 
@@ -2383,9 +2521,9 @@ pub fn ui_fem(
                 .as_ref()
                 .is_none_or(|r| r.safety_release_allowed)
         {
-            CAD_GREEN
+            tk.accent_success
         } else {
-            HAINBUCH_RED
+            tk.accent_primary
         };
         ui.colored_label(
             gate_col,
@@ -2408,7 +2546,7 @@ pub fn ui_fem(
                 )
             }) {
                 ui.colored_label(
-                    HAINBUCH_RED,
+                    tk.accent_primary,
                     RichText::new(format!(
                         "  [{}] {}: {}",
                         v.code,
@@ -2424,17 +2562,21 @@ pub fn ui_fem(
 
     if let Some(ref arep) = state.adaptive_conv {
         let (badge, col) = match arep.verdict {
-            ConvergenceVerdict::Converged => ("ADAPTIVE KONVERGENZ: KONVERGIERT", CAD_GREEN),
+            ConvergenceVerdict::Converged => {
+                ("ADAPTIVE KONVERGENZ: KONVERGIERT", tk.accent_success)
+            }
             ConvergenceVerdict::StressSingularityDetected => (
                 "ADAPTIVE KONVERGENZ: SPANNUNGSSINGULARITAET ERKANNT",
-                CAD_AMBER,
+                tk.accent_warning,
             ),
             ConvergenceVerdict::BudgetExhausted => {
-                ("ADAPTIVE KONVERGENZ: BUDGET ERREICHT", CAD_AMBER)
+                ("ADAPTIVE KONVERGENZ: BUDGET ERREICHT", tk.accent_warning)
             }
-            ConvergenceVerdict::NotVerified => ("ADAPTIVE KONVERGENZ: NOT_VERIFIED", CAD_AMBER),
-            ConvergenceVerdict::Cancelled => ("ADAPTIVE KONVERGENZ: ABGEBROCHEN", CAD_MUTED),
-            ConvergenceVerdict::Failed => ("ADAPTIVE KONVERGENZ: FEHLER", HAINBUCH_RED),
+            ConvergenceVerdict::NotVerified => {
+                ("ADAPTIVE KONVERGENZ: NOT_VERIFIED", tk.accent_warning)
+            }
+            ConvergenceVerdict::Cancelled => ("ADAPTIVE KONVERGENZ: ABGEBROCHEN", tk.text_muted),
+            ConvergenceVerdict::Failed => ("ADAPTIVE KONVERGENZ: FEHLER", tk.accent_primary),
         };
         ui.add_space(4.0);
         ui.colored_label(col, RichText::new(badge).strong());
@@ -2453,16 +2595,16 @@ pub fn ui_fem(
                     gci.energy_status
                 ))
                 .small()
-                .color(CAD_MUTED),
+                .color(tk.text_muted),
             );
             let res_txt = gci
                 .richardson_residual_disp
                 .map(|r| format!(" | Residuum={r:.2e}"))
                 .unwrap_or_default();
             let asym_col = if gci.asymptotic_range_verified {
-                CAD_GREEN
+                tk.accent_success
             } else {
-                CAD_AMBER
+                tk.accent_warning
             };
             ui.colored_label(
                 asym_col,
@@ -2481,7 +2623,7 @@ pub fn ui_fem(
             );
         }
         for w in &arep.warnings {
-            ui.colored_label(CAD_AMBER, RichText::new(w).small());
+            ui.colored_label(tk.accent_warning, RichText::new(w).small());
         }
     }
 
@@ -2490,7 +2632,7 @@ pub fn ui_fem(
         ui.separator();
         ui.strong(
             RichText::new("Modalanalyse - Eigenfrequenzen (K * u = omega^2 * M * u)")
-                .color(CAD_BLUE),
+                .color(tk.accent_info),
         );
         let combined = evaluate_combined_modal_campbell_verdict(mres, campbell_report);
         let (comb_bg, comb_col, comb_lbl) = match combined.overall_verdict {
@@ -2498,24 +2640,24 @@ pub fn ui_fem(
                 if combined.overall_passed && combined.operational_release_allowed =>
             {
                 (
-                    Color32::from_rgb(235, 249, 240),
-                    CAD_GREEN,
+                    tk.success_bg,
+                    tk.accent_success,
                     "MODAL/CAMPBELL GESAMT-VERDICT: PASS (operational_release_allowed=true)",
                 )
             }
             OverallEngineeringVerdict::Fail => (
-                Color32::from_rgb(254, 240, 240),
-                HAINBUCH_RED,
+                tk.error_bg,
+                tk.accent_primary,
                 "MODAL/CAMPBELL GESAMT-VERDICT: FAIL (operational_release_allowed=false)",
             ),
             OverallEngineeringVerdict::ReleaseBlocked => (
-                Color32::from_rgb(254, 240, 240),
-                HAINBUCH_RED,
+                tk.error_bg,
+                tk.accent_primary,
                 "MODAL/CAMPBELL GESAMT-VERDICT: RELEASE_BLOCKED (operational_release_allowed=false)",
             ),
             _ => (
-                Color32::from_rgb(255, 248, 232),
-                CAD_AMBER,
+                tk.warning_bg,
+                tk.accent_warning,
                 "MODAL/CAMPBELL GESAMT-VERDICT: NOT_VERIFIED (operational_release_allowed=false)",
             ),
         };
@@ -2539,28 +2681,28 @@ pub fn ui_fem(
                         mres.release_bindable
                     ))
                     .small()
-                    .color(CAD_NAVY),
+                    .color(tk.text_primary),
                 );
                 let (conv_col, conv_lbl) = if !mres.numerical_eigen_converged {
                     (
-                        HAINBUCH_RED,
+                        tk.accent_primary,
                         "MODAL_EIGEN_NOT_CONVERGED (Eigenloeser nicht konvergiert, release_bindable=false)",
                     )
                 } else {
                     match mres.convergence.status {
                         ModalConvergenceStatus::SingleMeshUnverified => (
-                            CAD_AMBER,
+                            tk.accent_warning,
                             "MODAL_CONVERGENCE_UNVERIFIED / SINGLE_MESH_UNVERIFIED (Netzkonvergenz NICHT verifiziert, release_bindable=false)",
                         ),
                         ModalConvergenceStatus::MultiMeshUnconverged => (
-                            HAINBUCH_RED,
+                            tk.accent_primary,
                             "MODAL_CONVERGENCE_UNVERIFIED / MULTI_MESH_UNCONVERGED (nicht konvergiert, release_bindable=false)",
                         ),
                         ModalConvergenceStatus::MultiMeshConvergedWithModeTracking => (
                             if mres.release_bindable && material_verified {
-                                CAD_GREEN
+                                tk.accent_success
                             } else {
-                                CAD_AMBER
+                                tk.accent_warning
                             },
                             "MULTI_MESH_CONVERGED_WITH_MODE_TRACKING",
                         ),
@@ -2584,12 +2726,12 @@ pub fn ui_fem(
                             combined.campbell_operational_release_allowed.unwrap_or(false)
                         ))
                         .small()
-                        .color(CAD_NAVY),
+                        .color(tk.text_primary),
                     );
                 }
                 if let Some(ref disc) = combined.frequency_discrepancy {
                     ui.colored_label(
-                        CAD_AMBER,
+                        tk.accent_warning,
                         RichText::new(format!(
                             "FREQUENZ-DISKREPANZ (models_are_not_equivalent={}): 3D-Modal f1={:.2} Hz vs. 1D-Campbell f1={:.2} Hz (Faktor {:.2}x) | {}",
                             disc.models_are_not_equivalent,
@@ -2605,9 +2747,9 @@ pub fn ui_fem(
                 for reason in &combined.blocking_reasons {
                     ui.colored_label(
                         if combined.overall_verdict == OverallEngineeringVerdict::Fail {
-                            HAINBUCH_RED
+                            tk.accent_primary
                         } else {
-                            CAD_AMBER
+                            tk.accent_warning
                         },
                         RichText::new(format!("- {}", sanitize_ui_text(reason))).small(),
                     );
@@ -2617,7 +2759,7 @@ pub fn ui_fem(
 
         if mres.status != FemStatus::Valid {
             ui.colored_label(
-                HAINBUCH_RED,
+                tk.accent_primary,
                 format!(
                     "Modalanalyse fehlgeschlagen ({:?}): {}",
                     mres.status,
@@ -2638,11 +2780,11 @@ pub fn ui_fem(
             );
             let mut pick_mode: Option<usize> = None;
             let freq_col = if combined.overall_verdict == OverallEngineeringVerdict::Fail {
-                HAINBUCH_RED
+                tk.accent_primary
             } else if mres.release_bindable && combined.overall_passed {
-                CAD_GREEN
+                tk.accent_success
             } else {
-                CAD_AMBER
+                tk.accent_warning
             };
             egui::Grid::new("fem_modal_grid_v42")
                 .striped(true)
@@ -2668,7 +2810,8 @@ pub fn ui_fem(
                 action = FemAction::OpenHeatmapIn3D;
             }
             for w in &mres.warnings {
-                ui.colored_label(CAD_AMBER, format!("Hinweis: {w}"));
+                let trimmed = w.trim_start_matches("Hinweis:").trim();
+                ui.colored_label(tk.accent_warning, format!("Hinweis: {trimmed}"));
             }
         }
     }
@@ -2693,7 +2836,7 @@ pub fn ui_fem(
         ));
         for (res, st, err) in &c.failed_levels {
             ui.colored_label(
-                HAINBUCH_RED,
+                tk.accent_primary,
                 format!("Stufe {res} fehlgeschlagen ({st:?}): {err}"),
             );
         }
@@ -2729,11 +2872,12 @@ pub fn ui_fem(
         ui.add_space(8.0);
         ui.separator();
         ui.strong(
-            RichText::new("3D-Waermeleitung (Stationaer, Direct Sparse LDL^T)").color(CAD_BLUE),
+            RichText::new("3D-Waermeleitung (Stationaer, Direct Sparse LDL^T)")
+                .color(tk.accent_info),
         );
         match res {
             Err(e) => {
-                ui.colored_label(HAINBUCH_RED, format!("Thermik-Fehler: {e}"));
+                ui.colored_label(tk.accent_primary, format!("Thermik-Fehler: {e}"));
             }
             Ok(t) => {
                 egui::Grid::new("fem_thermal_grid_v81")
@@ -2762,11 +2906,11 @@ pub fn ui_fem(
         ui.separator();
         ui.strong(
             RichText::new("Gekoppelte 3D-Thermo-Mechanik (T -> eps_th -> Spannung)")
-                .color(CAD_BLUE),
+                .color(tk.accent_info),
         );
         match res {
             Err(e) => {
-                ui.colored_label(HAINBUCH_RED, format!("Thermo-Mechanik-Fehler: {e}"));
+                ui.colored_label(tk.accent_primary, format!("Thermo-Mechanik-Fehler: {e}"));
             }
             Ok(tm) => {
                 let unit = active_unit_system();
@@ -2794,9 +2938,9 @@ pub fn ui_fem(
                         ui.end_row();
                         ui.strong("Min. Sicherheitsfaktor:");
                         let col = if tm.min_safety_factor >= 2.0 {
-                            CAD_GREEN
+                            tk.accent_success
                         } else {
-                            HAINBUCH_RED
+                            tk.accent_primary
                         };
                         ui.colored_label(col, format!("{:.2}x", tm.min_safety_factor));
                         ui.end_row();
@@ -2811,18 +2955,22 @@ pub fn ui_fem(
         ui.separator();
         ui.strong(
             RichText::new("Nichtlineare J2-Elastoplastizitaet (Simo-Hughes Newton-Raphson)")
-                .color(HAINBUCH_RED),
+                .color(tk.accent_primary),
         );
         match res {
             Err(e) => {
-                ui.colored_label(HAINBUCH_RED, format!("Elastoplastizitaet-Fehler: {e}"));
+                ui.colored_label(tk.accent_primary, format!("Elastoplastizitaet-Fehler: {e}"));
             }
             Ok(ep) => {
                 egui::Grid::new("fem_ep_grid_v81")
                     .striped(true)
                     .show(ui, |ui| {
                         ui.strong("Konvergenz / NR-Iterationen:");
-                        let col = if ep.converged { CAD_GREEN } else { CAD_AMBER };
+                        let col = if ep.converged {
+                            tk.accent_success
+                        } else {
+                            tk.accent_warning
+                        };
                         ui.colored_label(
                             col,
                             format!(
@@ -2871,11 +3019,11 @@ pub fn ui_fem(
                     let plot_size = egui::vec2(320.0, 120.0);
                     let (rect, _) = ui.allocate_exact_size(plot_size, egui::Sense::hover());
                     let painter = ui.painter_at(rect);
-                    painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(248, 250, 252));
+                    painter.rect_filled(rect, 3.0, tk.surface_bg);
                     painter.rect_stroke(
                         rect,
                         3.0,
-                        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(200, 210, 222)),
+                        egui::Stroke::new(1.0_f32, tk.border),
                         egui::StrokeKind::Inside,
                     );
                     let inner = rect.shrink2(egui::vec2(18.0, 14.0));
@@ -2895,11 +3043,11 @@ pub fn ui_fem(
                     for win in pts.windows(2) {
                         painter.line_segment(
                             [win[0], win[1]],
-                            egui::Stroke::new(2.0_f32, HAINBUCH_RED),
+                            egui::Stroke::new(2.0_f32, tk.accent_primary),
                         );
                     }
                     for &p in &pts[1..] {
-                        painter.circle_filled(p, 3.0, CAD_BLUE);
+                        painter.circle_filled(p, 3.0, tk.accent_info);
                     }
                 }
             }
@@ -2912,15 +3060,19 @@ pub fn ui_fem(
         ui.separator();
         ui.strong(
             RichText::new("NLGEOM Grosse Verformung (Total-Lagrangian Green-Lagrange)")
-                .color(CAD_BLUE),
+                .color(tk.accent_info),
         );
         match res {
             Err(e) => {
-                ui.colored_label(HAINBUCH_RED, format!("NLGEOM-Fehler: {e}"));
+                ui.colored_label(tk.accent_primary, format!("NLGEOM-Fehler: {e}"));
             }
             Ok(nl) => {
                 let unit = active_unit_system();
-                let col = if nl.converged { CAD_GREEN } else { CAD_AMBER };
+                let col = if nl.converged {
+                    tk.accent_success
+                } else {
+                    tk.accent_warning
+                };
                 ui.colored_label(
                     col,
                     format!(
@@ -2946,18 +3098,18 @@ pub fn ui_fem(
         ui.separator();
         ui.strong(
             RichText::new("Lineares Eigenwert-Beulen (K * phi = -lambda * K_G * phi)")
-                .color(CAD_BLUE),
+                .color(tk.accent_info),
         );
         match res {
             Err(e) => {
-                ui.colored_label(HAINBUCH_RED, format!("Beulanalyse-Fehler: {e}"));
+                ui.colored_label(tk.accent_primary, format!("Beulanalyse-Fehler: {e}"));
             }
             Ok(b) => {
                 let unit = active_unit_system();
                 let col = if b.buckling_safe {
-                    CAD_GREEN
+                    tk.accent_success
                 } else {
-                    HAINBUCH_RED
+                    tk.accent_primary
                 };
                 ui.colored_label(
                     col,
@@ -2990,8 +3142,8 @@ pub fn ui_fem(
     ui.add_space(10.0);
     ui.separator();
     Frame::NONE
-        .fill(SW_SURFACE_WHITE)
-        .stroke(Stroke::new(1.0_f32, SW_BORDER))
+        .fill(tk.surface_bg)
+        .stroke(Stroke::new(1.0_f32, tk.border))
         .corner_radius(CornerRadius::same(5))
         .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
@@ -2999,13 +3151,13 @@ pub fn ui_fem(
                 ui.label(
                     RichText::new("Fuer 360-Grad Angst-Toleranzen & CalculiX ccx:")
                         .small()
-                        .color(CAD_MUTED),
+                        .color(tk.text_muted),
                 );
                 if ui
                     .button(
                         RichText::new("CalculiX-Lab oeffnen ->")
                             .strong()
-                            .color(HAINBUCH_RED),
+                            .color(tk.accent_primary),
                     )
                     .clicked()
                 {
@@ -3171,8 +3323,9 @@ mod tests {
             let items = collect_texts_and_colors(&frame_out);
             assert!(
                 items.iter().any(|(t, c)| {
-                    t.contains("Integrierter Tet10-Vernetzer: Bereit (kein Zusatzprogramm noetig)")
-                        && *c == CAD_GREEN
+                    t.contains(
+                        "Vernetzer bereit: Integrierter Tet10-Vernetzer aktiv (kein Zusatzprogramm noetig)",
+                    ) && *c == CAD_GREEN
                 }),
                 "{mesher:?} must show calm GREEN built-in Tet10 readiness badge without Gmsh: {items:?}"
             );
@@ -3339,5 +3492,216 @@ mod tests {
                 .any(|(t, c)| t.contains("GEHT NICHT (FAIL)") && *c == HAINBUCH_RED),
             "Overloaded FAIL result banner must show unmistakable RED 'GEHT NICHT (FAIL)': {fail_items:?}"
         );
+    }
+
+    #[test]
+    fn c19c9_bug6_fem_pass_without_gmsh_has_zero_contradictory_text_and_dark_theme_ok() {
+        use crate::ui::theme::{apply_hainbuch_theme_mode, ThemeMode, ThemeTokens};
+        use hainbuch_core::fem::{
+            capture_fem_model_binding_from_parts, run_fem_analysis_for_document_without_gmsh,
+        };
+        use hainbuch_core::job::JobContext;
+        use hainbuch_core::{BasePlane, FeatureKind, PlaneRef};
+        use hainbuch_sketch::Sketch2D;
+
+        fn collect_texts_and_colors(out: &egui::FullOutput) -> Vec<(String, Color32)> {
+            fn walk(shape: &egui::Shape, acc: &mut Vec<(String, Color32)>) {
+                match shape {
+                    egui::Shape::Text(ts) => {
+                        let col = ts
+                            .galley
+                            .job
+                            .sections
+                            .first()
+                            .map(|s| s.format.color)
+                            .unwrap_or(ts.fallback_color);
+                        acc.push((ts.galley.text().to_string(), col));
+                    }
+                    egui::Shape::Vec(list) => {
+                        for s in list {
+                            walk(s, acc);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut acc = Vec::new();
+            for clipped in &out.shapes {
+                walk(&clipped.shape, &mut acc);
+            }
+            acc
+        }
+
+        let mut doc = PartDocument::empty("C19C9_Bug6_FemBeam");
+        doc.material = MaterialKind::AlloySteel42CrMo4;
+        let mut sk = Sketch2D::new();
+        sk.add_rectangle(100.0, 0.0, 200.0, 20.0, false);
+        let sk_id = doc.push_feature(
+            "BeamSketch",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "BeamExtrude",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let out_part = doc.rebuild(0.25);
+        let solid = out_part.solid.as_ref().expect("beam solid");
+        let binding = capture_fem_model_binding_from_parts(
+            &doc,
+            out_part.geometry_stale,
+            &out_part.blocked_feature_ids,
+            solid,
+            &out_part.mesh,
+            &out_part.mass_props,
+            &out_part.tnp_registry,
+        )
+        .expect("fem binding");
+
+        let cfg = FemConfig {
+            grid_resolution: 6,
+            fixed_side: BoundarySide::LeftX,
+            load_side: BoundarySide::RightX,
+            force_n: [0.0, -500.0, 0.0],
+            material: doc.material,
+            mesher: FemMesherKind::NativeConformalTet10,
+            ..FemConfig::default()
+        };
+        let mut res =
+            run_fem_analysis_for_document_without_gmsh(&doc, &out_part, &cfg, &JobContext::new())
+                .expect("native tet10 pass solve");
+        assert_eq!(res.status, FemStatus::Valid);
+        assert_eq!(res.overall_verdict, OverallEngineeringVerdict::Pass);
+        assert!(res.safety_release_allowed);
+        // Simulate AutoConformalTet4 fallback notice to verify PASS UI suppresses redundant amber Gmsh noise
+        res.warnings.push(
+            "Hinweis: Externes Gmsh nicht installiert — integrierter konformer Tet10-Vernetzer (ohne Zusatzprogramm) verwendet."
+                .into(),
+        );
+
+        let identity = FemWorkspaceIdentity::compute(
+            &doc,
+            &binding,
+            &cfg,
+            &out_part.mesh,
+            &out_part.tnp_registry,
+        )
+        .expect("identity");
+
+        let mut state = FemWorkspaceState {
+            fem_cfg: cfg.clone(),
+            ..FemWorkspaceState::default()
+        };
+        state.set_test_gmsh_probe_override(Some((
+            PathBuf::from("/nonexistent/hainbuch_c19c9_gmsh_absent"),
+            Duration::from_secs(1),
+        )));
+        let rep = state
+            .wait_gmsh_probe_settled(Duration::from_secs(5))
+            .expect("probe settled");
+        assert!(matches!(rep.status, SolverProbeStatus::NotFound));
+        state.apply_verified_result(res, identity, cfg);
+
+        let sel = SelectionEngine::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(1280.0, 1200.0),
+            )),
+            ..Default::default()
+        };
+
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let ctx = egui::Context::default();
+            apply_hainbuch_theme_mode(&ctx, mode);
+            let tk = ThemeTokens::for_mode(mode);
+            let mut toast = String::new();
+            let frame = ctx.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = ui_fem(
+                        &mut state,
+                        ui,
+                        &doc,
+                        true,
+                        out_part.mass_grams,
+                        &out_part.mesh,
+                        1,
+                        &out_part.tnp_registry,
+                        Some(&binding),
+                        None,
+                        None,
+                        None,
+                        &sel,
+                        false,
+                        None,
+                        0.0,
+                        &mut toast,
+                    );
+                });
+            });
+            let items = collect_texts_and_colors(&frame);
+            assert!(
+                items.iter().any(|(t, c)| {
+                    t.contains(
+                        "Vernetzer bereit: Integrierter Tet10-Vernetzer aktiv (kein Zusatzprogramm noetig)",
+                    ) && *c == tk.accent_success
+                }),
+                "{mode:?}: expected single calm green readiness bar: {items:?}"
+            );
+            assert!(
+                items.iter().any(|(t, c)| {
+                    t.contains("GEHT (PASS)")
+                        && t.contains("Max. Von-Mises:")
+                        && t.contains("Sicherheit:")
+                        && *c == tk.accent_success
+                }),
+                "{mode:?}: expected green GEHT (PASS) header: {items:?}"
+            );
+            assert!(
+                items.iter().any(|(t, _)| {
+                    t.contains("Modellbindung (Schema v3) & physikalische Eignung bestanden")
+                }),
+                "{mode:?}: expected non-contradictory PASS subline: {items:?}"
+            );
+            assert!(
+                !items
+                    .iter()
+                    .any(|(t, _)| t.contains("KEIN physikalischer Eignungsnachweis")),
+                "{mode:?}: PASS result MUST NEVER paint contradictory 'KEIN physikalischer Eignungsnachweis': {items:?}"
+            );
+            assert!(
+                !items
+                    .iter()
+                    .any(|(t, _)| t.contains("Gmsh: Nicht installiert")
+                        || t.contains("Gmsh nicht gefunden")
+                        || t.contains("Externes Gmsh nicht installiert")),
+                "{mode:?}: PASS without Gmsh MUST NOT paint conflicting Gmsh-missing banner/warning outside collapsed header: {items:?}"
+            );
+            assert!(
+                items
+                    .iter()
+                    .any(|(t, _)| t.contains("Erweitert: Externes Gmsh (optional)")),
+                "{mode:?}: optional external Gmsh details must sit inside collapsed header: {items:?}"
+            );
+            if mode == ThemeMode::Dark {
+                let bad_navy: Vec<&str> = items
+                    .iter()
+                    .filter(|(_, c)| *c == CAD_NAVY)
+                    .map(|(t, _)| t.as_str())
+                    .collect();
+                assert!(
+                    bad_navy.is_empty(),
+                    "Dark mode ui_fem MUST render 0 CAD_NAVY texts, found: {bad_navy:?}"
+                );
+            }
+        }
     }
 }

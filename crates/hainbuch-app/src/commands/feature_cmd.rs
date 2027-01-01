@@ -2293,10 +2293,11 @@ impl PendingFeatureCmd {
             && !self.is_preview_computing()
     }
 
-    /// Returns the live 3D ghost mesh ONLY when [`Self::is_preview_current`] is `true` and
-    /// interactive face/point picking is not hiding the ghost. Stale meshes are NEVER returned.
+    /// Returns the live 3D ghost mesh ONLY when [`Self::is_preview_current`] is `true`,
+    /// no preview error is active, and interactive face/point picking is not hiding the ghost.
+    /// Stale or errored meshes are NEVER returned.
     pub fn current_preview_mesh_if_fresh(&self) -> Option<&Arc<RenderMesh>> {
-        if !self.is_preview_current() {
+        if !self.is_preview_current() || self.preview_error.is_some() {
             return None;
         }
         if matches!(
@@ -2865,7 +2866,7 @@ impl PendingFeatureCmd {
         }
 
         // Instant O(1) prerequisite validation runs immediately without waiting for debounce
-        if let Some(err_msg) = self.instant_prerequisite_validation_error() {
+        if let Some(err_msg) = self.instant_prerequisite_validation_error_for_doc(doc) {
             self.preview_dirty = false;
             self.dirty_since = None;
             self.clear_stale_preview_output();
@@ -3090,7 +3091,10 @@ impl PendingFeatureCmd {
             .iter()
             .find(|d| d.feature_id == fid && d.severity != hainbuch_core::eval::Severity::Error);
         if let Some(diag) = err_diag {
-            self.preview_error = Some(diag.message.clone());
+            self.preview_error = Some(Self::format_preview_error_for_kind(
+                &self.kind,
+                &diag.message,
+            ));
             self.preview_warning = None;
             self.preview_failure_report = diag.failure_report.clone();
             self.preview_mesh = None;
@@ -3131,7 +3135,178 @@ impl PendingFeatureCmd {
         false
     }
 
-    fn instant_prerequisite_validation_error(&self) -> Option<String> {
+    /// Returns `true` for all sheet-metal feature variants.
+    pub fn is_sheet_metal_kind(kind: &FeatureKind) -> bool {
+        matches!(
+            kind,
+            FeatureKind::SheetMetal { .. }
+                | FeatureKind::SheetBaseFlange { .. }
+                | FeatureKind::SheetEdgeFlange { .. }
+                | FeatureKind::SheetUnfold { .. }
+        )
+    }
+
+    fn format_preview_error_for_kind(kind: &FeatureKind, msg: &str) -> String {
+        if Self::is_sheet_metal_kind(kind) && !msg.starts_with("Blech") {
+            format!("Blech ungültig: {msg}")
+        } else {
+            msg.to_string()
+        }
+    }
+
+    fn has_active_prior_sheet_metal_body(doc: &PartDocument) -> bool {
+        let limit = doc
+            .rollback_count
+            .unwrap_or(doc.features.len())
+            .min(doc.features.len());
+        doc.features[..limit].iter().any(|f| {
+            !f.suppressed
+                && matches!(
+                    f.kind,
+                    FeatureKind::SheetBaseFlange { .. } | FeatureKind::SheetMetal { .. }
+                )
+        })
+    }
+
+    /// Validates intrinsic parameters and DIN 6935 flat-pattern feasibility for sheet-metal kinds.
+    pub fn validate_sheet_metal_kind(kind: &FeatureKind) -> Result<(), String> {
+        match kind {
+            FeatureKind::SheetMetal { part } => {
+                hainbuch_core::sheet_metal::compute_flat_pattern(part)
+                    .map(|_| ())
+                    .map_err(|err| format!("Blech ungültig: {err}"))
+            }
+            FeatureKind::SheetBaseFlange {
+                base_width_mm,
+                base_depth_mm,
+                params,
+            } => {
+                if !base_width_mm.is_finite() || *base_width_mm <= 0.0 {
+                    return Err(format!(
+                        "Blech ungültig: Grundplatten-Breite muss endlich und > 0 sein (erhalten: {base_width_mm})"
+                    ));
+                }
+                if !base_depth_mm.is_finite() || *base_depth_mm <= 0.0 {
+                    return Err(format!(
+                        "Blech ungültig: Grundplatten-Tiefe muss endlich und > 0 sein (erhalten: {base_depth_mm})"
+                    ));
+                }
+                if !params.thickness_mm.is_finite() || params.thickness_mm <= 0.0 {
+                    return Err(format!(
+                        "Blech ungültig: Blechdicke muss endlich und > 0 sein (erhalten: {})",
+                        params.thickness_mm
+                    ));
+                }
+                if !params.bend_radius_mm.is_finite() || params.bend_radius_mm <= 0.0 {
+                    return Err(format!(
+                        "Blech ungültig: Biegeradius muss endlich und > 0 sein (erhalten: {})",
+                        params.bend_radius_mm
+                    ));
+                }
+                if !params.k_factor.is_finite() || !(0.05..=0.95).contains(&params.k_factor) {
+                    return Err(format!(
+                        "Blech ungültig: K-Faktor muss im Bereich [0.05, 0.95] liegen (erhalten: {})",
+                        params.k_factor
+                    ));
+                }
+                if !params.relief_width_mm.is_finite()
+                    || params.relief_width_mm < 0.0
+                    || !params.relief_depth_mm.is_finite()
+                    || params.relief_depth_mm < 0.0
+                {
+                    return Err(format!(
+                        "Blech ungültig: Freischnitt-Maße müssen endlich und >= 0 sein (Breite: {}, Tiefe: {})",
+                        params.relief_width_mm, params.relief_depth_mm
+                    ));
+                }
+                let sm = SheetMetalPart {
+                    name: "Basisflansch".to_string(),
+                    params: *params,
+                    base_width_mm: *base_width_mm,
+                    base_depth_mm: *base_depth_mm,
+                    flanges: Vec::new(),
+                    hems: Vec::new(),
+                    jogs: Vec::new(),
+                    holes: Vec::new(),
+                };
+                hainbuch_core::sheet_metal::compute_flat_pattern(&sm)
+                    .map(|_| ())
+                    .map_err(|err| format!("Blech ungültig: {err}"))
+            }
+            FeatureKind::SheetEdgeFlange { flange } => {
+                if !flange.length_mm.is_finite() || flange.length_mm <= 0.0 {
+                    return Err(format!(
+                        "Blech ungültig: Flanschlänge an {} muss endlich und > 0 sein (erhalten: {})",
+                        flange.edge.label_de(),
+                        flange.length_mm
+                    ));
+                }
+                if !flange.angle_deg.is_finite() || !(10.0..=170.0).contains(&flange.angle_deg) {
+                    return Err(format!(
+                        "Blech ungültig: Biegewinkel an {} muss in [10°, 170°] liegen (erhalten: {}°)",
+                        flange.edge.label_de(),
+                        flange.angle_deg
+                    ));
+                }
+                if let Some(r) = flange.bend_radius_mm {
+                    if !r.is_finite() || r <= 0.0 {
+                        return Err(format!(
+                            "Blech ungültig: Biegeradius an {} muss endlich und > 0 sein (erhalten: {r})",
+                            flange.edge.label_de()
+                        ));
+                    }
+                }
+                if let Some(rw) = flange.relief_width_mm {
+                    if !rw.is_finite() || rw < 0.0 {
+                        return Err(format!(
+                            "Blech ungültig: Freischnitt-Breite an {} muss endlich und >= 0 sein (erhalten: {rw})",
+                            flange.edge.label_de()
+                        ));
+                    }
+                }
+                if let Some(rd) = flange.relief_depth_mm {
+                    if !rd.is_finite() || rd < 0.0 {
+                        return Err(format!(
+                            "Blech ungültig: Freischnitt-Tiefe an {} muss endlich und >= 0 sein (erhalten: {rd})",
+                            flange.edge.label_de()
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            FeatureKind::SheetUnfold { .. } => Ok(()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Document-aware sheet-metal validation used by preview gating, PropertyManager OK gating,
+    /// and atomic commit so invalid sheet metal or missing base bodies can NEVER appear valid.
+    pub fn validate_sheet_metal_for_doc(&self, doc: &PartDocument) -> Result<(), String> {
+        Self::validate_sheet_metal_kind(&self.kind)?;
+        match &self.kind {
+            FeatureKind::SheetEdgeFlange { .. } => {
+                if !Self::has_active_prior_sheet_metal_body(doc) {
+                    return Err(
+                        "Blech ungültig: Kantenlasche erfordert einen vorherigen aktiven Blech-Basisflansch."
+                            .into(),
+                    );
+                }
+                Ok(())
+            }
+            FeatureKind::SheetUnfold { .. } => {
+                if !Self::has_active_prior_sheet_metal_body(doc) {
+                    return Err(
+                        "Blech ungültig: Abwicklung erfordert einen vorherigen aktiven Blech-Basisflansch."
+                            .into(),
+                    );
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn instant_prerequisite_validation_error_for_doc(&self, doc: &PartDocument) -> Option<String> {
         match &self.kind {
             FeatureKind::Shell {
                 remove_face_ids, ..
@@ -3185,9 +3360,10 @@ impl PendingFeatureCmd {
                     None
                 }
             }
-            FeatureKind::SheetMetal { part } => {
-                hainbuch_core::sheet_metal::validate_sheet_metal_part(part).err()
-            }
+            FeatureKind::SheetMetal { .. }
+            | FeatureKind::SheetBaseFlange { .. }
+            | FeatureKind::SheetEdgeFlange { .. }
+            | FeatureKind::SheetUnfold { .. } => self.validate_sheet_metal_for_doc(doc).err(),
             FeatureKind::FillPatch { .. }
             | FeatureKind::RuledSurface { .. }
             | FeatureKind::SurfaceExtend { .. }
@@ -3309,16 +3485,33 @@ impl PendingFeatureCmd {
                     self.preview_elapsed_ms = res.elapsed_ms;
                     self.preview_heal_report = res.heal_report;
                     self.preview_surface_continuity = res.surface_continuity;
-                    self.preview_error = res.error;
+                    self.preview_error = res
+                        .error
+                        .as_deref()
+                        .map(|msg| Self::format_preview_error_for_kind(&self.kind, msg));
                     self.preview_warning = res.warning;
                     self.preview_failure_report = res.failure_report;
                     #[cfg(test)]
                     {
-                        self.preview_mass_props = res.mass_props;
-                        self.preview_brep_sha256 = res.brep_sha256;
-                        self.preview_tnp_registry = res.tnp_registry;
+                        self.preview_mass_props = if self.preview_error.is_some() {
+                            None
+                        } else {
+                            res.mass_props
+                        };
+                        self.preview_brep_sha256 = if self.preview_error.is_some() {
+                            None
+                        } else {
+                            res.brep_sha256
+                        };
+                        self.preview_tnp_registry = if self.preview_error.is_some() {
+                            None
+                        } else {
+                            res.tnp_registry
+                        };
                     }
-                    if let Some(m) = res.mesh {
+                    if self.preview_error.is_some() {
+                        self.preview_mesh = None;
+                    } else if let Some(m) = res.mesh {
                         self.preview_mesh = Some(m);
                         self.preview_revision = self.preview_revision.wrapping_add(1);
                     } else {
@@ -3353,7 +3546,9 @@ impl PendingFeatureCmd {
         ) || matches!(
             self.hole_pick_stage,
             Some(HolePickStage::SelectFace | HolePickStage::PlacePoint { .. })
-        ) || self.instant_prerequisite_validation_error().is_some();
+        ) || self
+            .instant_prerequisite_validation_error_for_doc(doc)
+            .is_some();
         if is_instant {
             if let Some(ref mut worker) = self.async_worker {
                 worker.invalidate_before_generation(self.request_generation);
@@ -3486,9 +3681,10 @@ impl PendingFeatureCmd {
             FeatureKind::Sketch3D { sketch } if sketch.sample_spine_polylines(12).is_empty() => {
                 Err("3D-Skizze erfordert mindestens eine gueltige 3D-Kurve (Helix, Spline oder Linienzug).".into())
             }
-            FeatureKind::SheetMetal { part } => {
-                hainbuch_core::sheet_metal::validate_sheet_metal_part(part)
-            }
+            FeatureKind::SheetMetal { .. }
+            | FeatureKind::SheetBaseFlange { .. }
+            | FeatureKind::SheetEdgeFlange { .. }
+            | FeatureKind::SheetUnfold { .. } => Self::validate_sheet_metal_kind(&self.kind),
             FeatureKind::TextEngrave {
                 text,
                 height_mm,
@@ -3533,6 +3729,12 @@ impl PendingFeatureCmd {
         }
     }
 
+    /// Document-aware pre-commit validation including active prior sheet-metal body checks.
+    pub fn validate_before_commit_for_doc(&self, doc: &PartDocument) -> Result<(), String> {
+        self.validate_before_commit()?;
+        self.validate_sheet_metal_for_doc(doc)
+    }
+
     /// Commits this pending command into `ctrl` atomically with a single Undo snapshot,
     /// staging all feature creation, rollback-bar alignment, TNP binding, and OCCT B-Rep rebuild
     /// on a cloned candidate document first so any rebuild failure rolls back with ZERO mutation
@@ -3571,7 +3773,7 @@ impl PendingFeatureCmd {
         }
 
         Self::normalize_edit_recognized_hole_kind(&mut self.kind);
-        self.validate_before_commit()?;
+        self.validate_before_commit_for_doc(&ctrl.doc)?;
         // Stop any active background preview worker BEFORE touching OCCT on commit so the worker
         // never contends for `g_occt_kernel_mutex` during staged rebuild.
         self.cancel_preview();
@@ -7130,5 +7332,211 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn c19c9_bug4_sheet_metal_all_variants_fail_closed_and_clear_preview_mesh() {
+        use hainbuch_core::sheet_metal::{
+            BendDirection, EdgeFlangeSpec, FlangeEdge, SheetMetalParams,
+        };
+
+        // 1. Invalid SheetBaseFlange (thickness=0, k_factor=1.5, width<=0) -> preview_error, mesh=None, commit Err
+        let mut empty_ctrl = DocumentController::new(PartDocument::empty("SheetBaseValidation"));
+        for bad_params in [
+            (
+                0.0,
+                60.0,
+                SheetMetalParams {
+                    thickness_mm: 2.0,
+                    bend_radius_mm: 2.0,
+                    k_factor: 0.4,
+                    ..SheetMetalParams::default()
+                },
+            ),
+            (
+                100.0,
+                60.0,
+                SheetMetalParams {
+                    thickness_mm: 0.0,
+                    bend_radius_mm: 2.0,
+                    k_factor: 0.4,
+                    ..SheetMetalParams::default()
+                },
+            ),
+            (
+                100.0,
+                60.0,
+                SheetMetalParams {
+                    thickness_mm: 2.0,
+                    bend_radius_mm: 2.0,
+                    k_factor: 1.5,
+                    ..SheetMetalParams::default()
+                },
+            ),
+        ] {
+            let mut cmd = PendingFeatureCmd::start(PendingFeatureType::SheetMetal, None, &[], &[]);
+            cmd.name = "UngueltigerBasisflansch".into();
+            cmd.kind = FeatureKind::SheetBaseFlange {
+                base_width_mm: bad_params.0,
+                base_depth_mm: bad_params.1,
+                params: bad_params.2,
+            };
+            cmd.mark_dirty();
+            let _ = cmd.update_preview_if_needed(
+                &empty_ctrl.doc,
+                &empty_ctrl.resolved_planes,
+                None,
+                None,
+            );
+            assert!(
+                cmd.preview_error.is_some(),
+                "Invalid SheetBaseFlange must set preview_error"
+            );
+            assert!(
+                cmd.current_preview_mesh_if_fresh().is_none(),
+                "Invalid SheetBaseFlange must clear preview_mesh"
+            );
+            assert!(
+                cmd.commit(&mut empty_ctrl).is_err(),
+                "Invalid SheetBaseFlange commit must return Err"
+            );
+        }
+
+        // 2. SheetEdgeFlange & SheetUnfold on solid flange (no prior sheet metal) -> preview_error, mesh=None, commit Err
+        let mut solid_ctrl = DocumentController::new(PartDocument::sample_hainbuch_flange());
+        let solid_feat_count = solid_ctrl.doc.features.len();
+        for invalid_kind in [
+            FeatureKind::SheetEdgeFlange {
+                flange: EdgeFlangeSpec {
+                    edge: FlangeEdge::PosX,
+                    length_mm: 25.0,
+                    angle_deg: 90.0,
+                    direction: BendDirection::Up,
+                    bend_radius_mm: None,
+                    relief_width_mm: None,
+                    relief_depth_mm: None,
+                },
+            },
+            FeatureKind::SheetUnfold { unfolded: true },
+        ] {
+            let mut cmd = PendingFeatureCmd::start(PendingFeatureType::SheetMetal, None, &[], &[]);
+            cmd.name = "UngueltigesFolgeblech".into();
+            cmd.kind = invalid_kind;
+            cmd.mark_dirty();
+            let _ = cmd.update_preview_if_needed(
+                &solid_ctrl.doc,
+                &solid_ctrl.resolved_planes,
+                solid_ctrl.solid.as_ref(),
+                Some(&solid_ctrl.mesh),
+            );
+            assert!(cmd.preview_error.is_some());
+            assert!(cmd.current_preview_mesh_if_fresh().is_none());
+            assert!(cmd.commit(&mut solid_ctrl).is_err());
+            assert_eq!(solid_ctrl.doc.features.len(), solid_feat_count);
+        }
+
+        // 3. Valid SheetBaseFlange -> SheetEdgeFlange (valid OK, duplicate edge fails closed!) -> SheetUnfold (OK)
+        let mut sm_ctrl = DocumentController::new(PartDocument::empty("SheetMetalChain"));
+        let mut base_cmd = PendingFeatureCmd::start(PendingFeatureType::SheetMetal, None, &[], &[]);
+        base_cmd.name = "Basisflansch".into();
+        base_cmd.kind = FeatureKind::SheetBaseFlange {
+            base_width_mm: 100.0,
+            base_depth_mm: 60.0,
+            params: SheetMetalParams::default(),
+        };
+        base_cmd.mark_dirty();
+        let _ =
+            base_cmd.update_preview_if_needed(&sm_ctrl.doc, &sm_ctrl.resolved_planes, None, None);
+        assert!(
+            base_cmd.preview_error.is_none(),
+            "Valid SheetBaseFlange preview_error: {:?}",
+            base_cmd.preview_error
+        );
+        assert!(base_cmd.current_preview_mesh_if_fresh().is_some());
+        let _ = base_cmd
+            .commit(&mut sm_ctrl)
+            .expect("valid SheetBaseFlange commit");
+
+        let mut fl1_cmd = PendingFeatureCmd::start(PendingFeatureType::SheetMetal, None, &[], &[]);
+        fl1_cmd.name = "LaschePosX".into();
+        fl1_cmd.kind = FeatureKind::SheetEdgeFlange {
+            flange: EdgeFlangeSpec {
+                edge: FlangeEdge::PosX,
+                length_mm: 25.0,
+                angle_deg: 90.0,
+                direction: BendDirection::Up,
+                bend_radius_mm: None,
+                relief_width_mm: None,
+                relief_depth_mm: None,
+            },
+        };
+        fl1_cmd.mark_dirty();
+        let _ = fl1_cmd.update_preview_if_needed(
+            &sm_ctrl.doc,
+            &sm_ctrl.resolved_planes,
+            sm_ctrl.solid.as_ref(),
+            Some(&sm_ctrl.mesh),
+        );
+        assert!(
+            fl1_cmd.preview_error.is_none(),
+            "Valid SheetEdgeFlange preview_error: {:?}",
+            fl1_cmd.preview_error
+        );
+        assert!(fl1_cmd.current_preview_mesh_if_fresh().is_some());
+        let _ = fl1_cmd
+            .commit(&mut sm_ctrl)
+            .expect("valid SheetEdgeFlange commit");
+
+        // Duplicate PosX edge flange must fail rebuild -> preview_error Some, preview_mesh None, commit Err!
+        let mut dup_cmd = PendingFeatureCmd::start(PendingFeatureType::SheetMetal, None, &[], &[]);
+        dup_cmd.name = "DoppelteLaschePosX".into();
+        dup_cmd.kind = FeatureKind::SheetEdgeFlange {
+            flange: EdgeFlangeSpec {
+                edge: FlangeEdge::PosX,
+                length_mm: 25.0,
+                angle_deg: 90.0,
+                direction: BendDirection::Up,
+                bend_radius_mm: None,
+                relief_width_mm: None,
+                relief_depth_mm: None,
+            },
+        };
+        dup_cmd.mark_dirty();
+        let _ = dup_cmd.update_preview_if_needed(
+            &sm_ctrl.doc,
+            &sm_ctrl.resolved_planes,
+            sm_ctrl.solid.as_ref(),
+            Some(&sm_ctrl.mesh),
+        );
+        assert!(
+            dup_cmd.preview_error.is_some(),
+            "Duplicate PosX SheetEdgeFlange must emit preview_error"
+        );
+        assert!(
+            dup_cmd.current_preview_mesh_if_fresh().is_none(),
+            "Duplicate PosX SheetEdgeFlange must clear preview_mesh (never keep old solid as valid!)"
+        );
+        assert!(dup_cmd.commit(&mut sm_ctrl).is_err());
+
+        // Valid SheetUnfold on existing SheetBaseFlange + SheetEdgeFlange must succeed!
+        let mut uf_cmd = PendingFeatureCmd::start(PendingFeatureType::SheetMetal, None, &[], &[]);
+        uf_cmd.name = "Abwicklung".into();
+        uf_cmd.kind = FeatureKind::SheetUnfold { unfolded: true };
+        uf_cmd.mark_dirty();
+        let _ = uf_cmd.update_preview_if_needed(
+            &sm_ctrl.doc,
+            &sm_ctrl.resolved_planes,
+            sm_ctrl.solid.as_ref(),
+            Some(&sm_ctrl.mesh),
+        );
+        assert!(
+            uf_cmd.preview_error.is_none(),
+            "Valid SheetUnfold preview_error: {:?}",
+            uf_cmd.preview_error
+        );
+        assert!(uf_cmd.current_preview_mesh_if_fresh().is_some());
+        let _ = uf_cmd
+            .commit(&mut sm_ctrl)
+            .expect("valid SheetUnfold commit");
     }
 }

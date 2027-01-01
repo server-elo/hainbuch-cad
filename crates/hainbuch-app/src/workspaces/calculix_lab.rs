@@ -5,9 +5,7 @@
 //! 2. CalculiX (`ccx`) Export & Live-Solver (Single-Part & Multi-Body Surface-to-Surface Contact `.inp`,
 //!    strict `validate_calculix_inp` check, and real `.frd` results scorecard when `ccx` is installed).
 
-use crate::ui::theme::{
-    CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER,
-};
+use crate::ui::theme::{active_theme_tokens, ThemeMode, CAD_GREEN, CAD_MUTED};
 use crate::ui::CenterMode;
 use crate::workspaces::{
     draw_studio_header, draw_subtab_pill, sanitize_ui_text, studio_card, LabTempDir,
@@ -827,51 +825,59 @@ impl CalculixLabState {
 pub fn tolerance_target_validation_badge(
     status: ToleranceTargetValidationStatus,
 ) -> (&'static str, Color32) {
+    let tk = active_theme_tokens();
     match status {
-        ToleranceTargetValidationStatus::BoundVerified => ("BoundVerified", CAD_GREEN),
-        ToleranceTargetValidationStatus::Unbound => ("Unbound", HAINBUCH_RED),
-        ToleranceTargetValidationStatus::PartMismatch => ("PartMismatch", HAINBUCH_RED),
-        ToleranceTargetValidationStatus::InvalidFaceId => ("InvalidFaceId", HAINBUCH_RED),
+        ToleranceTargetValidationStatus::BoundVerified => ("BoundVerified", tk.accent_success),
+        ToleranceTargetValidationStatus::Unbound => ("Unbound", tk.accent_primary),
+        ToleranceTargetValidationStatus::PartMismatch => ("PartMismatch", tk.accent_primary),
+        ToleranceTargetValidationStatus::InvalidFaceId => ("InvalidFaceId", tk.accent_primary),
         ToleranceTargetValidationStatus::StaleOrUnresolvedTnp => {
-            ("StaleOrUnresolvedTnp", HAINBUCH_RED)
+            ("StaleOrUnresolvedTnp", tk.accent_primary)
         }
         ToleranceTargetValidationStatus::RenumberedFaceMismatch => {
-            ("RenumberedFaceMismatch", HAINBUCH_RED)
+            ("RenumberedFaceMismatch", tk.accent_primary)
         }
-        ToleranceTargetValidationStatus::InvalidFeatureId => ("InvalidFeatureId", HAINBUCH_RED),
+        ToleranceTargetValidationStatus::InvalidFeatureId => {
+            ("InvalidFeatureId", tk.accent_primary)
+        }
         ToleranceTargetValidationStatus::InvalidPmiReference => {
-            ("InvalidPmiReference", HAINBUCH_RED)
+            ("InvalidPmiReference", tk.accent_primary)
         }
         ToleranceTargetValidationStatus::NotVerifiedNoLiveModel => {
-            ("NotVerifiedNoLiveModel", CAD_AMBER)
+            ("NotVerifiedNoLiveModel", tk.accent_warning)
         }
     }
 }
 
 /// Maps a [`ToleranceSpecProvenance`] to an honest, strictly ASCII German badge label and color.
 pub fn tolerance_provenance_badge(prov: ToleranceSpecProvenance) -> (&'static str, Color32) {
+    let tk = active_theme_tokens();
     match prov {
-        ToleranceSpecProvenance::BoundPmiDimension => ("Gebunden (PMI-Mass)", CAD_GREEN),
-        ToleranceSpecProvenance::BoundIso286Fit => ("Gebunden (ISO-286)", CAD_GREEN),
-        ToleranceSpecProvenance::BoundPmiGdt => ("Gebunden (PMI GD&T)", CAD_GREEN),
-        ToleranceSpecProvenance::BoundAssemblyConstraint => ("Gebunden (Baugruppe)", CAD_GREEN),
-        ToleranceSpecProvenance::ExplicitManualOverride => ("Manueller Override", CAD_BLUE),
-        ToleranceSpecProvenance::ExploratoryTemplateDefault => {
-            ("Explorative Vorlage - keine Fertigungsfreigabe", CAD_AMBER)
+        ToleranceSpecProvenance::BoundPmiDimension => ("Gebunden (PMI-Mass)", tk.accent_success),
+        ToleranceSpecProvenance::BoundIso286Fit => ("Gebunden (ISO-286)", tk.accent_success),
+        ToleranceSpecProvenance::BoundPmiGdt => ("Gebunden (PMI GD&T)", tk.accent_success),
+        ToleranceSpecProvenance::BoundAssemblyConstraint => {
+            ("Gebunden (Baugruppe)", tk.accent_success)
         }
+        ToleranceSpecProvenance::ExplicitManualOverride => ("Manueller Override", tk.accent_info),
+        ToleranceSpecProvenance::ExploratoryTemplateDefault => (
+            "Explorative Vorlage - keine Fertigungsfreigabe",
+            tk.accent_warning,
+        ),
         ToleranceSpecProvenance::UnknownUnbound => {
-            ("Unbekannt / Nicht gebunden - gesperrt", HAINBUCH_RED)
+            ("Unbekannt / Nicht gebunden - gesperrt", tk.accent_primary)
         }
     }
 }
 
 /// Maps a `TrafficLight` tolerance verdict to a crisp German badge label and color (strictly ASCII).
 pub fn traffic_light_badge(tl: TrafficLight) -> (&'static str, Color32) {
+    let tk = active_theme_tokens();
     match tl {
-        TrafficLight::GreenLoosen => ("GRUEN (Aufweiten)", CAD_GREEN),
-        TrafficLight::YellowControlDirection => ("GELB (Richtung)", CAD_AMBER),
-        TrafficLight::RedKeepTight => ("ROT (Eng halten)", HAINBUCH_RED),
-        TrafficLight::RedOverconstrained => ("ROT (Doppelpassung)", HAINBUCH_RED),
+        TrafficLight::GreenLoosen => ("GRUEN (Aufweiten)", tk.accent_success),
+        TrafficLight::YellowControlDirection => ("GELB (Richtung)", tk.accent_warning),
+        TrafficLight::RedKeepTight => ("ROT (Eng halten)", tk.accent_primary),
+        TrafficLight::RedOverconstrained => ("ROT (Doppelpassung)", tk.accent_primary),
     }
 }
 
@@ -981,6 +987,7 @@ fn draw_tolerance_scan_tab(
     action: &mut CalculixLabAction,
 ) {
     let has_solid = solid.is_some();
+    let tk = active_theme_tokens();
     state.sync_tolerances_from_source(doc, assembly_ctx);
     ui.columns(2, |cols| {
         // Left Column: Auto-Defeaturing Preview + 360-deg Load Case Inputs
@@ -1007,7 +1014,7 @@ fn draw_tolerance_scan_tab(
                             egui::Button::new(
                                 RichText::new("Auto-Defeaturing Vorschau")
                                     .strong()
-                                    .color(CAD_BLUE),
+                                    .color(tk.accent_info),
                             ),
                         )
                         .clicked()
@@ -1036,7 +1043,7 @@ fn draw_tolerance_scan_tab(
                         _ => "nicht gemessen".to_string(),
                     };
                     ui.colored_label(
-                        CAD_GREEN,
+                        tk.accent_success,
                         RichText::new(format!(
                             "Unterdrueckt: {}/{} (Geschuetzt: {}) | Mesh: {red_str}",
                             rep.suppressed_feature_ids.len(),
@@ -1049,7 +1056,7 @@ fn draw_tolerance_scan_tab(
                         ui.label(
                             RichText::new(format!("Features: {}", rep.suppressed_names.join(", ")))
                                 .small()
-                                .color(CAD_MUTED),
+                                .color(tk.text_muted),
                         );
                     }
                 }
@@ -1077,7 +1084,10 @@ fn draw_tolerance_scan_tab(
                                 sanitize_ui_text(&asm.name)
                             )
                         };
-                        ui.colored_label(CAD_BLUE, RichText::new(scope_lbl).small().strong());
+                        ui.colored_label(
+                            tk.accent_info,
+                            RichText::new(scope_lbl).small().strong(),
+                        );
                         ui.checkbox(
                             &mut state.auto_infer_from_assembly,
                             "Baugruppe statt Einzelteil scannen",
@@ -1100,7 +1110,7 @@ fn draw_tolerance_scan_tab(
                             sanitize_ui_text(&doc.name)
                         ))
                         .small()
-                        .color(CAD_MUTED),
+                        .color(tk.text_muted),
                     );
                     ui.add_space(4.0);
                 }
@@ -1189,10 +1199,12 @@ fn draw_tolerance_scan_tab(
 
                 // Active Tolerance Specs & Provenance Inspector (CAD-bound vs Manual Override vs Exploratory)
                 ui.horizontal_wrapped(|ui| {
-                    ui.strong(RichText::new("Aktive Toleranz-Spezifikationen:").color(CAD_NAVY));
+                    ui.strong(
+                        RichText::new("Aktive Toleranz-Spezifikationen:").color(tk.text_primary),
+                    );
                     if state.tol_specs_manually_overridden {
                         ui.colored_label(
-                            CAD_BLUE,
+                            tk.accent_info,
                             RichText::new("[Manueller Override aktiv]").small().strong(),
                         );
                     }
@@ -1235,7 +1247,7 @@ fn draw_tolerance_scan_tab(
                     && state.tol_specs.iter().all(|s| s.provenance.is_cad_bound());
                 if live_failed_binding_count > 0 {
                     ui.colored_label(
-                        HAINBUCH_RED,
+                        tk.accent_primary,
                         RichText::new(format!(
                             "BINDUNGSFEHLER: {live_failed_binding_count} Toleranzziel(e) gegen Live-B-Rep/TNP ungueltig - NICHT gebunden!"
                         ))
@@ -1244,7 +1256,7 @@ fn draw_tolerance_scan_tab(
                     );
                 } else if all_cad_bound {
                     ui.colored_label(
-                        CAD_GREEN,
+                        tk.accent_success,
                         RichText::new(format!(
                             "OK: {} echte CAD-gebundene Toleranz(en) aus PMI / ISO-286 / Baugruppe aktiv.",
                             state.tol_specs.len()
@@ -1254,7 +1266,7 @@ fn draw_tolerance_scan_tab(
                     );
                 } else if any_unbound {
                     ui.colored_label(
-                        HAINBUCH_RED,
+                        tk.accent_primary,
                         RichText::new(
                             "WARNUNG: Unbekannte / nicht gebundene Toleranzen vorhanden - gesperrt fuer Freigabe!",
                         )
@@ -1263,7 +1275,7 @@ fn draw_tolerance_scan_tab(
                     );
                 } else if any_template {
                     ui.colored_label(
-                        CAD_AMBER,
+                        tk.accent_warning,
                         RichText::new(
                             "HINWEIS: Explorative Vorlage - keine Fertigungsfreigabe (keine gebundenen CAD/PMI-Toleranzen im Modell).",
                         )
@@ -1348,7 +1360,7 @@ fn draw_tolerance_scan_tab(
                         .strong()
                         .color(Color32::WHITE),
                 )
-                .fill(HAINBUCH_RED)
+                .fill(tk.selection_fill)
                 .corner_radius(CornerRadius::same(4));
                 if ui.add(run_btn).clicked() {
                     let rep = state.run_tolerance_scan(doc, solid, assembly_ctx);
@@ -1376,13 +1388,13 @@ fn draw_tolerance_scan_tab(
             let scan_is_fresh = state.scan_freshness.is_current();
             if let ToleranceScanFreshness::Stale { ref reasons_de } = state.scan_freshness {
                 Frame::NONE
-                    .fill(Color32::from_rgb(254, 240, 240))
-                    .stroke(Stroke::new(1.5_f32, HAINBUCH_RED))
+                    .fill(tk.error_bg)
+                    .stroke(Stroke::new(1.5_f32, tk.accent_primary))
                     .corner_radius(CornerRadius::same(5))
                     .inner_margin(Margin::symmetric(10, 7))
                     .show(ui, |ui| {
                         ui.colored_label(
-                            HAINBUCH_RED,
+                            tk.accent_primary,
                             RichText::new(
                                 "VERALTET / STALE - Scan ungueltig, Weiterverwendung gesperrt",
                             )
@@ -1393,7 +1405,7 @@ fn draw_tolerance_scan_tab(
                             ui.label(
                                 RichText::new(format!("- {}", sanitize_ui_text(reason)))
                                     .small()
-                                    .color(CAD_NAVY),
+                                    .color(tk.text_primary),
                             );
                         }
                         ui.label(
@@ -1401,7 +1413,7 @@ fn draw_tolerance_scan_tab(
                                 "Bitte links '360-Grad Toleranz-Scan starten' klicken, um einen aktuellen Bericht zu berechnen.",
                             )
                             .small()
-                            .color(CAD_AMBER),
+                            .color(tk.accent_warning),
                         );
                     });
                 ui.add_space(6.0);
@@ -1418,9 +1430,9 @@ fn draw_tolerance_scan_tab(
                 if scan_is_fresh {
                     let (id_bg, id_stroke, id_col, id_txt) = if all_live_targets_verified {
                         (
-                            Color32::from_rgb(235, 249, 240),
-                            CAD_GREEN,
-                            CAD_GREEN,
+                            tk.success_bg,
+                            tk.accent_success,
+                            tk.accent_success,
                             format!(
                                 "AKTUELL: Alle {} Toleranz(en) CAD-gebunden (BoundVerified) | Seed {} | ID {}",
                                 rep.items.len(),
@@ -1436,9 +1448,9 @@ fn draw_tolerance_scan_tab(
                         )
                     } else if !failed_bindings.is_empty() {
                         (
-                            Color32::from_rgb(254, 240, 240),
-                            HAINBUCH_RED,
-                            HAINBUCH_RED,
+                            tk.error_bg,
+                            tk.accent_primary,
+                            tk.accent_primary,
                             format!(
                                 "AKTUELL (NICHT GEBUNDEN: {} ungueltige Zielbindung(en)!) | Seed {} | ID {}",
                                 failed_bindings.len(),
@@ -1454,9 +1466,9 @@ fn draw_tolerance_scan_tab(
                         )
                     } else {
                         (
-                            Color32::from_rgb(255, 248, 232),
-                            CAD_AMBER,
-                            CAD_AMBER,
+                            tk.warning_bg,
+                            tk.accent_warning,
+                            tk.accent_warning,
                             format!(
                                 "AKTUELL (NICHT freigabefaehig: Vorlage/Override/Ungebunden) | Seed {} | ID {}",
                                 rep.halton_seed,
@@ -1483,13 +1495,13 @@ fn draw_tolerance_scan_tab(
 
                 if !failed_bindings.is_empty() {
                     Frame::NONE
-                        .fill(Color32::from_rgb(254, 240, 240))
-                        .stroke(Stroke::new(1.3_f32, HAINBUCH_RED))
+                        .fill(tk.error_bg)
+                        .stroke(Stroke::new(1.3_f32, tk.accent_primary))
                         .corner_radius(CornerRadius::same(4))
                         .inner_margin(Margin::symmetric(8, 5))
                         .show(ui, |ui| {
                             ui.colored_label(
-                                HAINBUCH_RED,
+                                tk.accent_primary,
                                 RichText::new(format!(
                                     "Live-Bindungspruefung: {} ungueltiges / ungebundenes Ziel (NIEMALS gruen):",
                                     failed_bindings.len()
@@ -1523,7 +1535,7 @@ fn draw_tolerance_scan_tab(
                 if !rep.tolerance_binding_diagnostics.is_empty() {
                     for diag in rep.tolerance_binding_diagnostics.iter().take(4) {
                         ui.colored_label(
-                            CAD_AMBER,
+                            tk.accent_warning,
                             RichText::new(format!("- {}", sanitize_ui_text(diag))).small(),
                         );
                     }
@@ -1532,13 +1544,13 @@ fn draw_tolerance_scan_tab(
 
                 if rep.overconstraint_detected {
                     Frame::NONE
-                        .fill(Color32::from_rgb(254, 240, 240))
-                        .stroke(Stroke::new(1.2_f32, HAINBUCH_RED))
+                        .fill(tk.error_bg)
+                        .stroke(Stroke::new(1.2_f32, tk.accent_primary))
                         .corner_radius(CornerRadius::same(4))
                         .inner_margin(Margin::symmetric(8, 6))
                         .show(ui, |ui| {
                             ui.colored_label(
-                                HAINBUCH_RED,
+                                tk.accent_primary,
                                 RichText::new(format!(
                                     "UEBERBESTIMMUNG (DOPPELPASSUNG): Aufweiten der engen Hinterfuehrung verbessert P99-Rundlauf um {:.2} um!",
                                     rep.overconstraint_relief_um
@@ -1550,13 +1562,13 @@ fn draw_tolerance_scan_tab(
                 }
                 if rep.chip_coolant_ingress_risk {
                     Frame::NONE
-                        .fill(Color32::from_rgb(255, 244, 229))
-                        .stroke(Stroke::new(1.2_f32, CAD_AMBER))
+                        .fill(tk.warning_bg)
+                        .stroke(Stroke::new(1.2_f32, tk.accent_warning))
                         .corner_radius(CornerRadius::same(4))
                         .inner_margin(Margin::symmetric(8, 6))
                         .show(ui, |ui| {
                             ui.colored_label(
-                                HAINBUCH_RED,
+                                tk.accent_primary,
                                 RichText::new(format!(
                                     "WARNUNG SPAENE/KSS-RISIKO: Fugenklaffen {:.2} um > {:.1} um (Schrauben-SF {:.2}x)!",
                                     rep.max_joint_gap_opening_um,
@@ -1582,7 +1594,11 @@ fn draw_tolerance_scan_tab(
                                 rep.elastic_averaging_gain_pct
                             ))
                             .strong()
-                            .color(if scan_is_fresh { CAD_BLUE } else { CAD_MUTED }),
+                            .color(if scan_is_fresh {
+                                tk.accent_info
+                            } else {
+                                tk.text_muted
+                            }),
                         );
                         ui.end_row();
 
@@ -1596,11 +1612,11 @@ fn draw_tolerance_scan_tab(
 
                         ui.strong("Kegel-Traganteil / Reibarbeit:");
                         let bcol = if rep.cone_edge_loading_risk {
-                            HAINBUCH_RED
+                            tk.accent_primary
                         } else if scan_is_fresh {
-                            CAD_GREEN
+                            tk.accent_success
                         } else {
-                            CAD_MUTED
+                            tk.text_muted
                         };
                         ui.colored_label(
                             bcol,
@@ -1628,7 +1644,9 @@ fn draw_tolerance_scan_tab(
                     });
 
                 ui.add_space(8.0);
-                ui.strong(RichText::new("Ampel-Ranking (Hover: Begruendung):").color(CAD_NAVY));
+                ui.strong(
+                    RichText::new("Ampel-Ranking (Hover: Begruendung):").color(tk.text_primary),
+                );
                 ui.add_space(4.0);
 
                 egui::ScrollArea::horizontal()
@@ -1704,11 +1722,11 @@ fn draw_tolerance_scan_tab(
                                         .small(),
                                     );
                                     let dtir_col = if item.delta_runout_um < -0.2 {
-                                        CAD_GREEN
+                                        tk.accent_success
                                     } else if item.delta_runout_um <= 0.6 {
-                                        CAD_BLUE
+                                        tk.accent_info
                                     } else {
-                                        HAINBUCH_RED
+                                        tk.accent_primary
                                     };
                                     ui.colored_label(
                                         dtir_col,
@@ -1717,7 +1735,7 @@ fn draw_tolerance_scan_tab(
                                             .strong(),
                                     );
                                     ui.colored_label(
-                                        CAD_GREEN,
+                                        tk.accent_success,
                                         RichText::new(format!(
                                             "-{:.0}%",
                                             item.estimated_cost_saving_pct
@@ -1730,12 +1748,30 @@ fn draw_tolerance_scan_tab(
                     });
 
                 ui.add_space(10.0);
+                let disabled_fill = if tk.mode == ThemeMode::Light {
+                    CAD_MUTED
+                } else {
+                    tk.faint_bg
+                };
+                let disabled_txt = if tk.mode == ThemeMode::Light {
+                    Color32::WHITE
+                } else {
+                    tk.disabled_text
+                };
                 let apply_btn = egui::Button::new(
                     RichText::new("GRUEN/UEBERBESTIMMT im Optimierer pruefen ->")
                         .strong()
-                        .color(Color32::WHITE),
+                        .color(if scan_is_fresh {
+                            Color32::WHITE
+                        } else {
+                            disabled_txt
+                        }),
                 )
-                .fill(if scan_is_fresh { CAD_GREEN } else { CAD_MUTED })
+                .fill(if scan_is_fresh {
+                    CAD_GREEN
+                } else {
+                    disabled_fill
+                })
                 .corner_radius(CornerRadius::same(4));
                 if ui.add_enabled(scan_is_fresh, apply_btn).clicked() {
                     *action = CalculixLabAction::ApplyTolerancesInOptimizer;
@@ -1745,7 +1781,7 @@ fn draw_tolerance_scan_tab(
                     RichText::new(
                         "Starte links den 360-Grad Toleranz-Scan, um Angst-Toleranzen, elastische Ausmittelung und statische Doppelpassungen zu identifizieren.",
                     )
-                    .color(CAD_MUTED),
+                    .color(tk.text_muted),
                 );
             }
         });
@@ -1760,6 +1796,7 @@ fn draw_calculix_solver_tab(
     assembly_ctx: Option<(&AssemblyDocument, Option<&AssemblyBuildOutput>)>,
     status_toast: &mut String,
 ) {
+    let tk = active_theme_tokens();
     let probe_busy = state.poll_ccx_probe();
     let verifying_minimal = state.is_ccx_probe_verifying_minimal();
     if probe_busy {
@@ -1778,9 +1815,9 @@ fn draw_calculix_solver_tab(
     // Honest 4-tier CalculiX solver probe banner (NEVER green or runnable from banner-only fake ccx!)
     let (ban_bg, ban_stroke, ban_col, ban_txt, ban_detail) = if verifying_minimal {
         (
-            Color32::from_rgb(236, 243, 254),
-            CAD_BLUE,
-            CAD_BLUE,
+            tk.info_bg,
+            tk.accent_info,
+            tk.accent_info,
             "CalculiX (ccx): Minimaler Solve-Test laeuft im Hintergrund...".to_string(),
             None,
         )
@@ -1793,9 +1830,9 @@ fn draw_calculix_solver_tab(
             .cloned()
             .unwrap_or_else(|| "Minimal-Solve-Ausfuehrung fehlgeschlagen".into());
         (
-            Color32::from_rgb(254, 240, 240),
-            HAINBUCH_RED,
-            HAINBUCH_RED,
+            tk.error_bg,
+            tk.accent_primary,
+            tk.accent_primary,
             format!(
                 "CalculiX (ccx): ExecutionProbeFailed - Ausfuehrung NICHT verifiziert ({})",
                 exec_rep
@@ -1813,24 +1850,24 @@ fn draw_calculix_solver_tab(
     } else {
         match ccx_status.as_ref() {
             None => (
-                Color32::from_rgb(236, 243, 254),
-                CAD_BLUE,
-                CAD_BLUE,
+                tk.info_bg,
+                tk.accent_info,
+                tk.accent_info,
                 "CalculiX (ccx): Pruefung laeuft im Hintergrund...".to_string(),
                 None,
             ),
             Some(SolverProbeStatus::NotFound) => (
-                Color32::from_rgb(245, 247, 250),
-                SW_BORDER,
-                CAD_MUTED,
+                tk.faint_bg,
+                tk.border,
+                tk.text_muted,
                 "CalculiX (ccx): Nicht gefunden (Export jederzeit moeglich; fuer Live-Rechnung z. B. brew install calculix-ccx)"
                     .to_string(),
                 None,
             ),
             Some(SolverProbeStatus::LocatedNotRunnable { path, reason }) => (
-                Color32::from_rgb(254, 240, 240),
-                HAINBUCH_RED,
-                HAINBUCH_RED,
+                tk.error_bg,
+                tk.accent_primary,
+                tk.accent_primary,
                 format!(
                     "CalculiX (ccx): Gefunden, aber nicht lauffaehig ({})",
                     path.display()
@@ -1842,9 +1879,9 @@ fn draw_calculix_solver_tab(
                 version_string,
                 ..
             }) => (
-                Color32::from_rgb(236, 243, 254),
-                CAD_BLUE,
-                CAD_BLUE,
+                tk.info_bg,
+                tk.accent_info,
+                tk.accent_info,
                 format!(
                     "CalculiX (ccx): Lauffaehig & versionskompatibel (Version {}) - noch kein Minimal-Solve verifiziert (Live-Solve gesperrt)",
                     sanitize_ui_text(version_string)
@@ -1860,9 +1897,9 @@ fn draw_calculix_solver_tab(
                 minimal_check_ms,
                 ..
             }) => (
-                Color32::from_rgb(235, 249, 240),
-                CAD_GREEN,
-                CAD_GREEN,
+                tk.success_bg,
+                tk.accent_success,
+                tk.accent_success,
                 format!(
                     "CalculiX (ccx): Minimaler Solve-Test verifiziert (Version {}, {} ms)",
                     sanitize_ui_text(version_string),
@@ -1885,7 +1922,7 @@ fn draw_calculix_solver_tab(
                 ui.vertical(|ui| {
                     ui.colored_label(ban_col, RichText::new(ban_txt).strong().small());
                     if let Some(detail) = ban_detail {
-                        ui.label(RichText::new(detail).small().color(CAD_NAVY));
+                        ui.label(RichText::new(detail).small().color(tk.text_primary));
                     }
                     if let Some(exec_rep) = state.ccx_exec_probe_report.as_ref() {
                         ui.label(
@@ -1898,9 +1935,9 @@ fn draw_calculix_solver_tab(
                             ))
                             .small()
                             .color(if exec_rep.is_execution_verified() {
-                                CAD_GREEN
+                                tk.accent_success
                             } else {
-                                HAINBUCH_RED
+                                tk.accent_primary
                             }),
                         );
                     }
@@ -2029,7 +2066,7 @@ fn draw_calculix_solver_tab(
                         .strong()
                         .color(Color32::WHITE),
                 )
-                .fill(CAD_BLUE)
+                .fill(tk.info_button_fill)
                 .corner_radius(CornerRadius::same(4));
                 if ui.add_enabled(can_run, exp_btn).clicked() {
                     state.ccx_cfg.defeature_config = state.defeature_cfg.clone();
@@ -2054,7 +2091,7 @@ fn draw_calculix_solver_tab(
                             .strong()
                             .color(Color32::WHITE),
                     )
-                    .fill(HAINBUCH_RED)
+                    .fill(tk.selection_fill)
                     .corner_radius(CornerRadius::same(4));
                     if ui.add_enabled(can_run, solve_btn).clicked() {
                         run_live_calculix_solve(state, doc, assembly_ctx, status_toast);
@@ -2065,7 +2102,7 @@ fn draw_calculix_solver_tab(
                             "Live-Solve gesperrt bis CalculiX-Minimal-Solve verifiziert ist.",
                         )
                         .small()
-                        .color(CAD_MUTED),
+                        .color(tk.text_muted),
                     );
                 }
             });
@@ -2078,13 +2115,13 @@ fn draw_calculix_solver_tab(
             |ui| {
                 if let Some(ref err) = state.last_ccx_error {
                     Frame::NONE
-                        .fill(Color32::from_rgb(254, 240, 240))
-                        .stroke(Stroke::new(1.2_f32, HAINBUCH_RED))
+                        .fill(tk.error_bg)
+                        .stroke(Stroke::new(1.2_f32, tk.accent_primary))
                         .corner_radius(CornerRadius::same(4))
                         .inner_margin(Margin::symmetric(8, 6))
                         .show(ui, |ui| {
                             ui.colored_label(
-                                HAINBUCH_RED,
+                                tk.accent_primary,
                                 RichText::new(sanitize_ui_text(err)).strong().small(),
                             );
                         });
@@ -2092,7 +2129,7 @@ fn draw_calculix_solver_tab(
                 }
 
                 if let Some(ref rep) = state.last_ccx_report {
-                    ui.strong(RichText::new("Letzter .inp Export:").color(CAD_NAVY));
+                    ui.strong(RichText::new("Letzter .inp Export:").color(tk.text_primary));
                     egui::Grid::new("ccx_export_report_grid")
                         .striped(true)
                         .spacing([12.0, 4.0])
@@ -2114,7 +2151,7 @@ fn draw_calculix_solver_tab(
                                 ui.label(
                                     RichText::new(sanitize_ui_text(&rep.body_bc_summary.join(" | ")))
                                         .small()
-                                        .color(CAD_MUTED),
+                                        .color(tk.text_muted),
                                 );
                                 ui.end_row();
                             }
@@ -2129,12 +2166,12 @@ fn draw_calculix_solver_tab(
                                 ui.strong("Deck-Validierung:");
                                 if val_errs.is_empty() {
                                     ui.colored_label(
-                                        CAD_GREEN,
+                                        tk.accent_success,
                                         RichText::new("OK: 0 Fehler (ccx-konform)").strong(),
                                     );
                                 } else {
                                     ui.colored_label(
-                                        HAINBUCH_RED,
+                                        tk.accent_primary,
                                         RichText::new(format!("FAIL: {} Fehler", val_errs.len()))
                                             .strong(),
                                     );
@@ -2144,7 +2181,10 @@ fn draw_calculix_solver_tab(
                         });
                     if let Some(ref val_errs) = state.last_ccx_validation_errors {
                         for ve in val_errs.iter().take(6) {
-                            ui.colored_label(HAINBUCH_RED, RichText::new(format!("- {ve}")).small());
+                            ui.colored_label(
+                                tk.accent_primary,
+                                RichText::new(format!("- {ve}")).small(),
+                            );
                         }
                     }
                     ui.add_space(10.0);
@@ -2154,12 +2194,15 @@ fn draw_calculix_solver_tab(
 
                 if let Some(ref solve) = state.last_ccx_solve {
                     let (conv_txt, conv_col) = if solve.converged {
-                        ("KONVERGIERT (OK)", CAD_GREEN)
+                        ("KONVERGIERT (OK)", tk.accent_success)
                     } else {
-                        ("NICHT KONVERGIERT (FAIL)", HAINBUCH_RED)
+                        ("NICHT KONVERGIERT (FAIL)", tk.accent_primary)
                     };
                     ui.horizontal_wrapped(|ui| {
-                        ui.strong(RichText::new("Live CalculiX (.frd) Auswertung:").color(CAD_NAVY));
+                        ui.strong(
+                            RichText::new("Live CalculiX (.frd) Auswertung:")
+                                .color(tk.text_primary),
+                        );
                         ui.colored_label(conv_col, RichText::new(conv_txt).strong());
                     });
                     ui.add_space(4.0);
@@ -2187,7 +2230,7 @@ fn draw_calculix_solver_tab(
 
                             ui.strong("Radial-Rundlauf TIR:");
                             ui.colored_label(
-                                CAD_BLUE,
+                                tk.accent_info,
                                 RichText::new(format!("{:.2} um", solve.max_radial_tir_um))
                                     .strong(),
                             );
@@ -2206,9 +2249,9 @@ fn draw_calculix_solver_tab(
 
                             ui.strong("Max. Klaffen (Gap):");
                             let gap_col = if solve.max_gap_opening_um > 5.0 {
-                                HAINBUCH_RED
+                                tk.accent_primary
                             } else {
-                                CAD_GREEN
+                                tk.accent_success
                             };
                             ui.colored_label(
                                 gap_col,
@@ -2223,11 +2266,11 @@ fn draw_calculix_solver_tab(
                         egui::CollapsingHeader::new(
                             RichText::new(format!("CalculiX Warnungen ({})", solve.warnings.len()))
                                 .small()
-                                .color(CAD_AMBER),
+                                .color(tk.accent_warning),
                         )
                         .show(ui, |ui| {
                             for w in solve.warnings.iter().take(15) {
-                                ui.label(RichText::new(w).small().color(CAD_AMBER));
+                                ui.label(RichText::new(w).small().color(tk.accent_warning));
                             }
                         });
                     }
@@ -2240,7 +2283,7 @@ fn draw_calculix_solver_tab(
                                 RichText::new(&solve.stdout_tail)
                                     .monospace()
                                     .small()
-                                    .color(CAD_MUTED),
+                                    .color(tk.text_muted),
                             );
                         });
                     }
@@ -2249,7 +2292,7 @@ fn draw_calculix_solver_tab(
                         RichText::new(
                             "Exportiere ein solver-konformes CalculiX .inp Deck oder starte direkt eine Live-Rechnung mit ccx.",
                         )
-                        .color(CAD_MUTED),
+                        .color(tk.text_muted),
                     );
                 }
             },
@@ -2351,6 +2394,7 @@ fn draw_clamping_force_curve_tab(
     doc: &PartDocument,
     status_toast: &mut String,
 ) {
+    let tk = active_theme_tokens();
     state.clamping_cfg.chuck_material = doc.material;
     ui.columns(2, |cols| {
         studio_card(&mut cols[0], "Nichtlineare Spannkraft- & Werkstueck-Parameter", |ui| {
@@ -2490,7 +2534,11 @@ fn draw_clamping_force_curve_tab(
 
             ui.add_space(8.0);
             if ui
-                .button(RichText::new("Spannkraft-Kurve berechnen").strong().color(CAD_NAVY))
+                .button(
+                    RichText::new("Spannkraft-Kurve berechnen")
+                        .strong()
+                        .color(tk.text_primary),
+                )
                 .clicked()
             {
                 match analyze_clamping_system(&state.clamping_cfg) {
@@ -2506,16 +2554,16 @@ fn draw_clamping_force_curve_tab(
                 }
             }
             if let Some(ref err) = state.clamping_error {
-                ui.colored_label(HAINBUCH_RED, RichText::new(err).small());
+                ui.colored_label(tk.accent_primary, RichText::new(err).small());
             }
         });
 
         studio_card(&mut cols[1], "Spannkraft-Scorecard & Drehzahlkurve", |ui| {
             if let Some(ref rep) = state.clamping_report {
                 let col = match rep.verdict {
-                    ClampingVerdict::Pass => CAD_GREEN,
-                    ClampingVerdict::Fail => HAINBUCH_RED,
-                    ClampingVerdict::NotVerified => CAD_AMBER,
+                    ClampingVerdict::Pass => tk.accent_success,
+                    ClampingVerdict::Fail => tk.accent_primary,
+                    ClampingVerdict::NotVerified => tk.accent_warning,
                 };
                 ui.colored_label(
                     col,
@@ -2554,9 +2602,9 @@ fn draw_clamping_force_curve_tab(
                             >= state.clamping_cfg.min_safety_factor
                             && rep.operating_point.crush_safety_factor >= 1.25
                         {
-                            CAD_GREEN
+                            tk.accent_success
                         } else {
-                            HAINBUCH_RED
+                            tk.accent_primary
                         };
                         ui.colored_label(
                             sf_col,
@@ -2601,7 +2649,7 @@ fn draw_clamping_force_curve_tab(
 
                 for w in &rep.warnings {
                     ui.colored_label(
-                        CAD_AMBER,
+                        tk.accent_warning,
                         RichText::new(format!("- {}", sanitize_ui_text(w))).small(),
                     );
                 }
@@ -2609,12 +2657,12 @@ fn draw_clamping_force_curve_tab(
                 ui.label(
                     RichText::new(sanitize_ui_text(&rep.operating_envelope.disclaimer_de))
                         .small()
-                        .color(CAD_MUTED),
+                        .color(tk.text_muted),
                 );
             } else {
                 ui.label(
                     RichText::new("Klicken Sie auf 'Spannkraft-Kurve berechnen', um Fliehkraftverlust, Lame-Rohrverformung und sichere Grenzdrehzahl zu pruefen.")
-                        .color(CAD_MUTED),
+                        .color(tk.text_muted),
                 );
             }
         });

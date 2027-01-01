@@ -4703,6 +4703,10 @@ impl PartDocument {
             }
             self.parameters.push(gp);
         }
+        if !self.parameter_bindings.is_empty() {
+            self.sync_bound_feature_fields();
+            self.sync_feature_dimension_names();
+        }
     }
 
     pub fn bind_parameter(
@@ -4724,6 +4728,211 @@ impl PartDocument {
                 field,
                 expr: expr.into(),
             });
+        }
+    }
+
+    /// Returns the raw parameter or equation expression currently bound to `(feature_id, field)`,
+    /// if any (used by PropertyManager to display an informative `= <Param>` badge next to bound fields).
+    pub fn bound_parameter_for_field(&self, feature_id: FeatureId, field: &str) -> Option<&str> {
+        self.parameter_bindings
+            .iter()
+            .find(|b| b.feature_id == feature_id && field_matches_alias(&b.field, field))
+            .map(|b| b.expr.as_str())
+    }
+
+    /// Synchronizes stored feature fields on `self.features` against all currently resolvable,
+    /// finite `parameter_bindings` so inspectors (such as Desktop PropertyManager) never display
+    /// stale pre-parameter values alongside live global parameters.
+    fn sync_bound_feature_fields(&mut self) {
+        if self.parameter_bindings.is_empty() {
+            return;
+        }
+        let (resolved, _) = resolve_parameters(&self.parameters);
+        for b in &self.parameter_bindings {
+            if let Ok(val) = eval_expression(&b.expr, &resolved) {
+                if val.is_finite() {
+                    if let Some(node) = self.features.iter_mut().find(|f| f.id == b.feature_id) {
+                        let _ = rebuild::apply_feature_field(&mut node.kind, &b.field, val);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Synchronizes a direct feature-property edit (e.g. from the PropertyManager) back into
+    /// `self.parameters` and `self.parameter_bindings` so bound fields NEVER silently snap back
+    /// on the next `rebuild()`.
+    ///
+    /// - **Case A (direct global parameter identifier, e.g. `"Flansch_H"`, `"Lochkreis_D"`):**
+    ///   updates that global parameter's expression cleanly to the newly typed numeric value so
+    ///   ALL dependent features stay 100% parametrically synchronized (returning a clear German
+    ///   notice when replacing a derived formula such as `"Flansch_D * 0.8"`).
+    /// - **Case B (inline formula binding on the feature, e.g. `"Flansch_D * 0.5"`):**
+    ///   removes ONLY that overridden `(feature_id, field)` binding so the direct edit takes
+    ///   effect immediately, returning a clear German notice.
+    /// - Always refreshes embedded numeric dimension labels via [`Self::sync_feature_dimension_names`].
+    pub fn sync_direct_feature_edit(
+        &mut self,
+        feature_id: FeatureId,
+        prev_kind: &FeatureKind,
+    ) -> Vec<String> {
+        let Some(new_kind) = self.feature(feature_id).map(|f| f.kind.clone()) else {
+            return Vec::new();
+        };
+
+        let matching_bindings: Vec<(String, String)> = self
+            .parameter_bindings
+            .iter()
+            .filter(|b| b.feature_id == feature_id)
+            .map(|b| (b.field.clone(), b.expr.clone()))
+            .collect();
+
+        let mut notices = Vec::new();
+        let mut updated_any_global_param = false;
+        let mut bindings_to_remove: Vec<String> = Vec::new();
+
+        for (field, expr) in matching_bindings {
+            let Some(new_v) = rebuild::read_feature_field(&new_kind, &field) else {
+                continue;
+            };
+            if !new_v.is_finite() {
+                continue;
+            }
+            let old_v = rebuild::read_feature_field(prev_kind, &field);
+            let changed = match old_v {
+                Some(ov) if ov.is_finite() => (new_v - ov).abs() > 1e-9,
+                _ => true,
+            };
+            if !changed {
+                continue;
+            }
+
+            let clean_num = format_clean_param_number(new_v);
+            if let Some(ident) = is_valid_param_ident(&expr) {
+                if let Some(param_idx) = self.parameters.iter().position(|p| p.name == ident) {
+                    let old_expr = self.parameters[param_idx].expr.clone();
+                    let unit = self.parameters[param_idx].unit.clone();
+                    let val_with_unit = if unit.trim().is_empty() {
+                        clean_num.clone()
+                    } else {
+                        format!("{clean_num} {}", unit.trim())
+                    };
+                    self.parameters[param_idx].expr = clean_num.clone();
+                    if self.config_baseline_captured && self.active_configuration.is_none() {
+                        if let Some(bp) = self
+                            .config_baseline_parameters
+                            .iter_mut()
+                            .find(|bp| bp.name == ident)
+                        {
+                            bp.expr = clean_num.clone();
+                        }
+                    }
+                    updated_any_global_param = true;
+                    if is_plain_numeric_literal(&old_expr) {
+                        notices.push(format!(
+                            "Parameter '{ident}' auf {val_with_unit} aktualisiert"
+                        ));
+                    } else {
+                        notices.push(format!(
+                            "Parameter '{ident}' auf {val_with_unit} gesetzt (vorher Formel '{old_expr}')"
+                        ));
+                    }
+                    continue;
+                }
+            }
+
+            // Case B: inline formula binding (or unknown identifier) -> remove only this binding.
+            bindings_to_remove.push(field.clone());
+            notices.push(format!(
+                "Parameterbindung '{field}' (= '{expr}') durch Direkteingabe ({clean_num}) gelöst"
+            ));
+        }
+
+        if !bindings_to_remove.is_empty() {
+            self.parameter_bindings
+                .retain(|b| !(b.feature_id == feature_id && bindings_to_remove.contains(&b.field)));
+        }
+        if updated_any_global_param {
+            self.sync_bound_feature_fields();
+        }
+        self.sync_feature_dimension_names();
+        notices
+    }
+
+    /// Updates embedded numeric dimension suffixes in feature names (such as
+    /// `"Austragen1 (Flansch 18 mm)"` -> `"Austragen1 (Flansch 24 mm)"` or
+    /// `"Verrundung1 (R1,0 mm)"` -> `"Verrundung1 (R2,0 mm)"`) to match each feature's live
+    /// effective scalar dimension without altering user-custom names that carry no dimension token.
+    pub fn sync_feature_dimension_names(&mut self) {
+        let (resolved_params, _) = resolve_parameters(&self.parameters);
+        let bindings = &self.parameter_bindings;
+        let effective_field = |feat: &FeatureNode, field: &str| -> Option<f64> {
+            if let Some(b) = bindings
+                .iter()
+                .find(|b| b.feature_id == feat.id && field_matches_alias(&b.field, field))
+            {
+                if let Ok(val) = eval_expression(&b.expr, &resolved_params) {
+                    if val.is_finite() {
+                        return Some(val);
+                    }
+                }
+            }
+            rebuild::read_feature_field(&feat.kind, field)
+        };
+
+        for feat in &mut self.features {
+            let updated_name = match &feat.kind {
+                FeatureKind::ExtrudeBoss { .. } | FeatureKind::ExtrudeCut { .. } => {
+                    effective_field(feat, "depth_mm")
+                        .and_then(|d| replace_paren_dim_token(&feat.name, "", " mm", d, false))
+                }
+                FeatureKind::Fillet { .. } => effective_field(feat, "radius_mm")
+                    .and_then(|r| replace_paren_dim_token(&feat.name, "R", " mm", r, true)),
+                FeatureKind::Chamfer { .. } => effective_field(feat, "distance_mm").and_then(|d| {
+                    replace_paren_dim_token(&feat.name, "C", " mm", d, true)
+                        .or_else(|| replace_paren_dim_token(&feat.name, "", " mm", d, false))
+                }),
+                FeatureKind::Shell { .. } => effective_field(feat, "thickness_mm")
+                    .and_then(|t| replace_paren_dim_token(&feat.name, "", " mm", t, false)),
+                FeatureKind::CircularHolePattern { .. } => {
+                    effective_field(feat, "bolt_circle_dia_mm")
+                        .and_then(|d| replace_paren_dim_token(&feat.name, "TK Ø", "", d, false))
+                }
+                FeatureKind::Sketch { sketch, .. } | FeatureKind::SketchOnFace { sketch, .. } => {
+                    let bound_radius = bindings
+                        .iter()
+                        .find(|b| b.feature_id == feat.id && b.field.starts_with("circle_radius:"))
+                        .and_then(|b| {
+                            eval_expression(&b.expr, &resolved_params)
+                                .ok()
+                                .filter(|v| v.is_finite() && *v > 0.0)
+                                .or_else(|| rebuild::read_feature_field(&feat.kind, &b.field))
+                        });
+                    let single_circle_radius = bound_radius.or_else(|| {
+                        let mut radii = sketch.entities.iter().filter_map(|e| match *e {
+                            hainbuch_sketch::SketchEntity::Circle {
+                                radius,
+                                construction: false,
+                                ..
+                            } => Some(radius),
+                            _ => None,
+                        });
+                        let first = radii.next()?;
+                        if radii.next().is_none() {
+                            Some(first)
+                        } else {
+                            None
+                        }
+                    });
+                    single_circle_radius
+                        .map(|r| 2.0 * r)
+                        .and_then(|dia| replace_paren_dim_token(&feat.name, "Ø", "", dia, false))
+                }
+                _ => None,
+            };
+            if let Some(new_name) = updated_name {
+                feat.name = new_name;
+            }
         }
     }
 
@@ -5248,6 +5457,10 @@ impl PartDocument {
             self.material = base_mat;
         }
         self.active_configuration = Some(cfg.name);
+        if !self.parameter_bindings.is_empty() {
+            self.sync_bound_feature_fields();
+            self.sync_feature_dimension_names();
+        }
         true
     }
 
@@ -5563,4 +5776,246 @@ impl PartDocument {
         self.schema_version = CURRENT_SCHEMA_VERSION;
         Ok(())
     }
+}
+
+fn format_clean_param_number(val: f64) -> String {
+    if !val.is_finite() {
+        return "0".to_string();
+    }
+    let v = if val.abs() < 1e-12 { 0.0 } else { val };
+    if (v - v.round()).abs() < 1e-6 && v.abs() < 1e12 {
+        return format!("{}", v.round() as i64);
+    }
+    let s = format!("{v:.6}");
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "-0" {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn is_plain_numeric_literal(expr: &str) -> bool {
+    let trimmed = expr.trim();
+    !trimmed.is_empty() && trimmed.parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+fn is_valid_param_ident(expr: &str) -> Option<&str> {
+    let trimmed = expr.trim();
+    let mut chars = trimmed.chars();
+    let first = chars.next()?;
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return None;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("pi") {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn field_matches_alias(bound_field: &str, query_field: &str) -> bool {
+    if bound_field == query_field {
+        return true;
+    }
+    matches!(
+        (bound_field, query_field),
+        ("dist1_mm", "distance_1_mm")
+            | ("distance_1_mm", "dist1_mm")
+            | ("dist2_mm", "distance_2_mm")
+            | ("distance_2_mm", "dist2_mm")
+            | ("angle_deg", "draft_angle_deg")
+            | ("draft_angle_deg", "angle_deg")
+            | ("target_diameter_mm", "diameter_mm")
+            | ("diameter_mm", "target_diameter_mm")
+            | ("target_depth_mm", "depth_mm")
+            | ("depth_mm", "target_depth_mm")
+    )
+}
+
+fn format_dim_label_number(val: f64, old_token: &str, keep_one_decimal_if_had_dec: bool) -> String {
+    let used_comma = old_token.contains(',');
+    let had_dec = used_comma || old_token.contains('.');
+    let v = if val.abs() < 1e-12 { 0.0 } else { val };
+    let is_int = (v - v.round()).abs() < 1e-4 && v.abs() < 1e12;
+    let mut out = if is_int && !(keep_one_decimal_if_had_dec && had_dec) {
+        format!("{}", v.round() as i64)
+    } else if is_int {
+        format!("{:.1}", v.round())
+    } else {
+        let s = format!("{v:.2}");
+        let t = s.trim_end_matches('0').trim_end_matches('.');
+        if keep_one_decimal_if_had_dec && had_dec && !t.contains('.') {
+            format!("{t}.0")
+        } else {
+            t.to_string()
+        }
+    };
+    if used_comma {
+        out = out.replace('.', ",");
+    }
+    out
+}
+
+fn parse_dim_token(tok: &str) -> Option<f64> {
+    if !tok.bytes().any(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let normalized = tok.replace(',', ".");
+    normalized.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn scan_leading_dim_token_len(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut digits = 0usize;
+    let mut saw_sep = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_digit() {
+            digits += 1;
+            i += 1;
+        } else if (b == b'.' || b == b',')
+            && !saw_sep
+            && digits > 0
+            && i + 1 < bytes.len()
+            && bytes[i + 1].is_ascii_digit()
+        {
+            saw_sep = true;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if digits > 0 {
+        Some(i)
+    } else {
+        None
+    }
+}
+
+fn replace_paren_dim_token(
+    name: &str,
+    prefix: &str,
+    suffix: &str,
+    new_val: f64,
+    keep_one_decimal_if_had_dec: bool,
+) -> Option<String> {
+    if !new_val.is_finite() || new_val <= 0.0 {
+        return None;
+    }
+    let open = name.rfind('(')?;
+    let close_rel = name[open + 1..].find(')')?;
+    let inner_start = open + 1;
+    let inner_end = inner_start + close_rel;
+    let inner = &name[inner_start..inner_end];
+
+    let mut search_from = 0usize;
+    while search_from <= inner.len() {
+        let rest = inner.get(search_from..)?;
+        if prefix.is_empty() {
+            let suf_rel = rest.find(suffix)?;
+            let suf_abs = search_from + suf_rel;
+            let after_suf = inner.get(suf_abs + suffix.len()..).unwrap_or("");
+            let valid_after = after_suf.is_empty()
+                || after_suf.starts_with(' ')
+                || after_suf.starts_with(',')
+                || after_suf.starts_with(';');
+            if valid_after {
+                let before = &inner[..suf_abs];
+                let mut num_start = suf_abs;
+                let mut saw_sep = false;
+                let mut digit_count = 0usize;
+                for (idx, ch) in before.char_indices().rev() {
+                    if ch.is_ascii_digit() {
+                        digit_count += 1;
+                        num_start = idx;
+                    } else if (ch == '.' || ch == ',')
+                        && !saw_sep
+                        && digit_count > 0
+                        && idx > 0
+                        && before
+                            .as_bytes()
+                            .get(idx - 1)
+                            .is_some_and(u8::is_ascii_digit)
+                    {
+                        saw_sep = true;
+                        num_start = idx;
+                    } else {
+                        break;
+                    }
+                }
+                if digit_count > 0 {
+                    let prev_char = inner[..num_start].chars().next_back();
+                    let valid_before = matches!(prev_char, None | Some(' ' | '\t'));
+                    if valid_before {
+                        let old_tok = &inner[num_start..suf_abs];
+                        if let Some(old_val) = parse_dim_token(old_tok) {
+                            if (old_val - new_val).abs() <= 1e-4 {
+                                return None;
+                            }
+                            let formatted = format_dim_label_number(
+                                new_val,
+                                old_tok,
+                                keep_one_decimal_if_had_dec,
+                            );
+                            let mut out = String::with_capacity(name.len() + 4);
+                            out.push_str(&name[..inner_start + num_start]);
+                            out.push_str(&formatted);
+                            out.push_str(&name[inner_start + suf_abs..]);
+                            return Some(out);
+                        }
+                    }
+                }
+            }
+            search_from = suf_abs + suffix.len().max(1);
+        } else {
+            let pref_rel = rest.find(prefix)?;
+            let pref_abs = search_from + pref_rel;
+            let prev_char = inner[..pref_abs].chars().next_back();
+            let valid_before = matches!(prev_char, None | Some(' ' | '\t' | ','));
+            let num_start = pref_abs + prefix.len();
+            if valid_before {
+                if let Some(num_len) = inner.get(num_start..).and_then(scan_leading_dim_token_len) {
+                    let num_end = num_start + num_len;
+                    let after_num = inner.get(num_end..).unwrap_or("");
+                    let suffix_ok = if suffix.is_empty() {
+                        after_num.is_empty()
+                            || after_num.starts_with(' ')
+                            || after_num.starts_with(',')
+                            || after_num.starts_with(';')
+                    } else if let Some(after_suf) = after_num.strip_prefix(suffix) {
+                        after_suf.is_empty()
+                            || after_suf.starts_with(' ')
+                            || after_suf.starts_with(',')
+                            || after_suf.starts_with(';')
+                    } else {
+                        false
+                    };
+                    if suffix_ok {
+                        let old_tok = &inner[num_start..num_end];
+                        if let Some(old_val) = parse_dim_token(old_tok) {
+                            if (old_val - new_val).abs() <= 1e-4 {
+                                return None;
+                            }
+                            let formatted = format_dim_label_number(
+                                new_val,
+                                old_tok,
+                                keep_one_decimal_if_had_dec,
+                            );
+                            let mut out = String::with_capacity(name.len() + 4);
+                            out.push_str(&name[..inner_start + num_start]);
+                            out.push_str(&formatted);
+                            out.push_str(&name[inner_start + num_end..]);
+                            return Some(out);
+                        }
+                    }
+                }
+            }
+            search_from = pref_abs + prefix.len().max(1);
+        }
+    }
+    None
 }

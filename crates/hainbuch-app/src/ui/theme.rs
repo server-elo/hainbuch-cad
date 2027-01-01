@@ -156,24 +156,24 @@ impl ThemeTokens {
             },
             ThemeMode::Dark => Self {
                 mode,
-                accent_primary: Color32::from_rgb(255, 107, 116),
-                accent_info: Color32::from_rgb(96, 165, 250),
+                accent_primary: Color32::from_rgb(255, 126, 134),
+                accent_info: Color32::from_rgb(116, 180, 255),
                 accent_success: Color32::from_rgb(52, 211, 153),
                 accent_warning: Color32::from_rgb(251, 191, 36),
                 text_primary: Color32::from_rgb(241, 245, 249),
                 text_secondary: Color32::from_rgb(203, 213, 225),
-                text_muted: Color32::from_rgb(148, 163, 184),
-                disabled_text: Color32::from_rgb(138, 152, 172),
+                text_muted: Color32::from_rgb(162, 177, 198),
+                disabled_text: Color32::from_rgb(152, 166, 186),
                 menubar_bg: Color32::from_rgb(17, 21, 28),
                 ribbon_bg: Color32::from_rgb(24, 29, 38),
                 panel_bg: Color32::from_rgb(21, 26, 34),
-                surface_bg: Color32::from_rgb(30, 37, 48),
-                faint_bg: Color32::from_rgb(35, 43, 56),
-                tab_active_bg: Color32::from_rgb(36, 44, 58),
+                surface_bg: Color32::from_rgb(42, 51, 66),
+                faint_bg: Color32::from_rgb(33, 41, 54),
+                tab_active_bg: Color32::from_rgb(48, 59, 76),
                 status_bg: Color32::from_rgb(17, 21, 28),
-                border: Color32::from_rgb(51, 62, 79),
-                border_strong: Color32::from_rgb(78, 92, 114),
-                hover_bg: Color32::from_rgb(37, 54, 82),
+                border: Color32::from_rgb(84, 98, 120),
+                border_strong: Color32::from_rgb(112, 128, 152),
+                hover_bg: Color32::from_rgb(58, 78, 108),
                 active_bg: Color32::from_rgb(72, 30, 37),
                 error_bg: Color32::from_rgb(62, 24, 29),
                 warning_bg: Color32::from_rgb(58, 44, 18),
@@ -186,7 +186,7 @@ impl ThemeTokens {
             },
             ThemeMode::HighContrast => Self {
                 mode,
-                accent_primary: Color32::from_rgb(255, 108, 118),
+                accent_primary: Color32::from_rgb(255, 130, 140),
                 accent_info: Color32::from_rgb(112, 200, 255),
                 accent_success: Color32::from_rgb(74, 242, 146),
                 accent_warning: Color32::from_rgb(255, 220, 48),
@@ -197,14 +197,14 @@ impl ThemeTokens {
                 menubar_bg: Color32::BLACK,
                 ribbon_bg: Color32::from_rgb(10, 12, 16),
                 panel_bg: Color32::from_rgb(8, 10, 14),
-                surface_bg: Color32::from_rgb(18, 22, 28),
-                faint_bg: Color32::from_rgb(24, 28, 36),
-                tab_active_bg: Color32::from_rgb(28, 34, 44),
+                surface_bg: Color32::from_rgb(28, 36, 48),
+                faint_bg: Color32::from_rgb(22, 29, 40),
+                tab_active_bg: Color32::from_rgb(36, 46, 62),
                 status_bg: Color32::BLACK,
                 border: Color32::from_rgb(180, 194, 214),
                 border_strong: Color32::WHITE,
                 hover_bg: Color32::from_rgb(0, 68, 138),
-                active_bg: Color32::from_rgb(120, 12, 24),
+                active_bg: Color32::from_rgb(108, 12, 24),
                 error_bg: Color32::from_rgb(80, 8, 16),
                 warning_bg: Color32::from_rgb(72, 54, 0),
                 info_bg: Color32::from_rgb(0, 46, 96),
@@ -319,7 +319,11 @@ pub fn apply_hainbuch_theme_mode(ctx: &egui::Context, mode: ThemeMode) {
     visuals.panel_fill = tk.panel_bg;
     visuals.window_fill = tk.surface_bg;
     visuals.window_stroke = Stroke::new(border_w, tk.border);
-    visuals.extreme_bg_color = tk.surface_bg;
+    visuals.extreme_bg_color = if mode == ThemeMode::Light {
+        tk.surface_bg
+    } else {
+        tk.faint_bg
+    };
     visuals.faint_bg_color = tk.faint_bg;
     visuals.code_bg_color = tk.faint_bg;
     visuals.text_cursor.stroke = Stroke::new(2.0_f32, tk.accent_info);
@@ -339,20 +343,25 @@ pub fn apply_hainbuch_theme_mode(ctx: &egui::Context, mode: ThemeMode) {
     visuals.error_fg_color = tk.accent_primary;
 
     visuals.widgets.noninteractive.bg_fill = tk.panel_bg;
-    visuals.widgets.noninteractive.weak_bg_fill = tk.panel_bg;
+    visuals.widgets.noninteractive.weak_bg_fill = if mode == ThemeMode::Light {
+        tk.panel_bg
+    } else {
+        tk.surface_bg
+    };
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(border_w, tk.border);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, tk.text_primary);
 
     let inactive_fill = match mode {
         ThemeMode::Light => Color32::from_rgb(250, 251, 253),
-        ThemeMode::Dark => Color32::from_rgb(34, 42, 54),
-        ThemeMode::HighContrast => Color32::from_rgb(20, 24, 32),
+        ThemeMode::Dark => Color32::from_rgb(48, 59, 76),
+        ThemeMode::HighContrast => Color32::from_rgb(34, 42, 56),
     };
     let weak_inactive_fill = match mode {
         ThemeMode::Light => Color32::from_rgb(244, 246, 249),
-        ThemeMode::Dark => Color32::from_rgb(28, 35, 46),
-        ThemeMode::HighContrast => Color32::from_rgb(14, 18, 24),
+        ThemeMode::Dark => Color32::from_rgb(44, 54, 70),
+        ThemeMode::HighContrast => Color32::from_rgb(28, 36, 48),
     };
+    visuals.button_frame = true;
 
     visuals.widgets.inactive.bg_fill = inactive_fill;
     visuals.widgets.inactive.weak_bg_fill = weak_inactive_fill;
@@ -923,5 +932,432 @@ mod tests {
                 dark.panel_bg
             );
         }
+    }
+
+    #[test]
+    fn c19c9_bug2_dark_theme_buttons_no_black_boxes_and_wcag_contrast_across_workspaces() {
+        use crate::document::DocumentController;
+        use crate::ui::icons::{draw_icon_button, CadIcon};
+        use crate::ui::CenterMode;
+        use crate::workspaces::calculix_lab::{ui_calculix_lab, CalculixLabState};
+        use crate::workspaces::cam::{ui_cam, CamWorkspaceState};
+        use crate::workspaces::metrology::{ui_metrology_lab, MetrologyLabState};
+        use crate::workspaces::openfoam_lab::{ui_openfoam_lab, OpenFoamLabState};
+        use crate::workspaces::optimize::{ui_optimize_lab, OptimizeLabState};
+        use crate::workspaces::parameters::{ui_parameters, ParametersWorkspaceState};
+        use crate::workspaces::{draw_studio_header, draw_subtab_pill, studio_card};
+        use egui::{Pos2, Rect, Vec2};
+        use hainbuch_core::verify::PmiVerificationScope;
+        use hainbuch_core::PartDocument;
+
+        struct PaintedRect {
+            rect: Rect,
+            fill: Color32,
+            stroke_w: f32,
+            stroke_col: Color32,
+        }
+
+        fn collect_shapes(
+            out: &egui::FullOutput,
+        ) -> (Vec<PaintedRect>, Vec<(String, Rect, Color32)>) {
+            fn walk(
+                shape: &egui::Shape,
+                clip: Rect,
+                rects: &mut Vec<PaintedRect>,
+                texts: &mut Vec<(String, Rect, Color32)>,
+            ) {
+                match shape {
+                    egui::Shape::Rect(rs) => {
+                        let visible = rs.rect.intersect(clip);
+                        if visible.width() > 0.5 && visible.height() > 0.5 {
+                            rects.push(PaintedRect {
+                                rect: rs.rect,
+                                fill: rs.fill,
+                                stroke_w: rs.stroke.width,
+                                stroke_col: rs.stroke.color,
+                            });
+                        }
+                    }
+                    egui::Shape::Text(ts) => {
+                        let txt = ts.galley.text().to_string();
+                        if !txt.trim().is_empty() {
+                            let col = ts
+                                .override_text_color
+                                .or_else(|| {
+                                    ts.galley
+                                        .job
+                                        .sections
+                                        .first()
+                                        .map(|s| s.format.color)
+                                        .filter(|c| *c != Color32::PLACEHOLDER)
+                                })
+                                .unwrap_or(ts.fallback_color);
+                            for row in &ts.galley.rows {
+                                if row.glyphs.is_empty() {
+                                    continue;
+                                }
+                                let rect = row.rect.translate(ts.pos.to_vec2());
+                                let visible = rect.intersect(clip);
+                                if visible.width() > 0.5 && visible.height() > 0.5 {
+                                    texts.push((txt.clone(), visible, col));
+                                }
+                            }
+                        }
+                    }
+                    egui::Shape::Vec(list) => {
+                        for s in list {
+                            walk(s, clip, rects, texts);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut rects = Vec::new();
+            let mut texts = Vec::new();
+            for clipped in &out.shapes {
+                walk(&clipped.shape, clipped.clip_rect, &mut rects, &mut texts);
+            }
+            (rects, texts)
+        }
+
+        fn composite_over(fg: Color32, bg: Color32) -> Color32 {
+            let a = f32::from(fg.a()) / 255.0;
+            if a >= 0.999 {
+                return fg;
+            }
+            let blend = |f: u8, b: u8| -> u8 {
+                (f32::from(f) * a + f32::from(b) * (1.0 - a)).round() as u8
+            };
+            Color32::from_rgb(
+                blend(fg.r(), bg.r()),
+                blend(fg.g(), bg.g()),
+                blend(fg.b(), bg.b()),
+            )
+        }
+
+        fn enclosing_bg(pt: Pos2, rects: &[PaintedRect], fallback: Color32) -> Color32 {
+            let mut bg = fallback;
+            for r in rects {
+                if r.fill.a() > 0 && r.rect.contains(pt) {
+                    bg = composite_over(r.fill, bg);
+                }
+            }
+            bg
+        }
+
+        let ctrl = DocumentController::new(PartDocument::sample_hainbuch_flange());
+        let (resolved_params, _) = hainbuch_core::resolve_parameters(&ctrl.doc.parameters);
+        let raw_base = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 900.0))),
+            system_theme: Some(egui::Theme::Light),
+            ..Default::default()
+        };
+
+        for mode in [ThemeMode::Dark, ThemeMode::HighContrast] {
+            let tk = ThemeTokens::for_mode(mode);
+            let panel_lum = relative_luminance(tk.panel_bg);
+            let ctx = egui::Context::default();
+            apply_hainbuch_theme_mode(&ctx, mode);
+
+            // 1. Render standard egui buttons, small_button, draw_icon_button (enabled/disabled),
+            //    ComboBox, and studio header/card/subtab chrome.
+            let mut combo_val = "Option A";
+            let mut subtab_val = 0usize;
+            let mut captured_buttons: Vec<(&'static str, Rect, bool)> = Vec::new();
+            let mut out_controls = Default::default();
+            for frame_idx in 0..2 {
+                captured_buttons.clear();
+                let mut raw = raw_base.clone();
+                raw.time = Some(frame_idx as f64 * 0.1);
+                out_controls = ctx.run(raw, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = draw_studio_header(
+                            ui,
+                            "Dark Theme Kontrast-Pruefung",
+                            "Keine schwarzen Kaesten im Dark/High-Contrast Modus",
+                            Some(("Zum Optimierer", CenterMode::Optimize)),
+                        );
+                        ui.add_space(6.0);
+                        studio_card(ui, "Interaktive Steuerelemente", |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                let r1 = ui.add(egui::Button::new("Standard Button")).rect;
+                                captured_buttons.push(("egui::Button", r1, true));
+
+                                let r2 = ui.small_button("Small Button").rect;
+                                captured_buttons.push(("small_button", r2, true));
+
+                                let r3 = draw_icon_button(
+                                    ui,
+                                    CadIcon::ExtrudeBoss,
+                                    "Icon Aktiv",
+                                    false,
+                                    false,
+                                    true,
+                                )
+                                .rect;
+                                captured_buttons.push(("draw_icon_button(enabled)", r3, true));
+
+                                let r4 = draw_icon_button(
+                                    ui,
+                                    CadIcon::Fillet,
+                                    "Icon Deaktiviert",
+                                    false,
+                                    false,
+                                    false,
+                                )
+                                .rect;
+                                captured_buttons.push(("draw_icon_button(disabled)", r4, false));
+
+                                let cb_resp = egui::ComboBox::from_id_salt("c19c9_bug2_cb")
+                                    .selected_text(combo_val)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut combo_val, "Option A", "Option A");
+                                        ui.selectable_value(&mut combo_val, "Option B", "Option B");
+                                    });
+                                captured_buttons.push(("ComboBox", cb_resp.response.rect, true));
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                let _ = draw_subtab_pill(ui, &mut subtab_val, 0, "Aktiver Tab");
+                                let pill_rect = ui
+                                    .scope(|ui| {
+                                        let _ = draw_subtab_pill(
+                                            ui,
+                                            &mut subtab_val,
+                                            1,
+                                            "Inaktiver Tab",
+                                        );
+                                    })
+                                    .response
+                                    .rect;
+                                captured_buttons.push(("subtab_pill(inactive)", pill_rect, true));
+                            });
+                        });
+                    });
+                });
+            }
+
+            let (rects, texts) = collect_shapes(&out_controls);
+            assert!(
+                texts.len() >= 8,
+                "{mode:?}: expected >= 8 rendered labels/buttons, got {}",
+                texts.len()
+            );
+
+            // Verify EVERY captured button has an elevated non-black fill & crisp border stroke!
+            for (name, btn_rect, is_enabled) in &captured_buttons {
+                let matched = rects.iter().rfind(|r| {
+                    r.fill.a() > 0
+                        && r.rect.contains(btn_rect.center())
+                        && r.rect.width() <= btn_rect.width() + 40.0
+                        && r.rect.height() <= btn_rect.height() + 14.0
+                });
+                let filled = matched.unwrap_or_else(|| {
+                    panic!(
+                        "{mode:?}: missing painted filled rect for button '{name}' at {btn_rect:?}"
+                    )
+                });
+                let fill_lum = relative_luminance(filled.fill);
+                assert!(
+                    fill_lum > panel_lum + 0.008,
+                    "{mode:?}: button '{name}' fill {:?} (lum={fill_lum:.4}) is NOT elevated above panel_bg {:?} (lum={panel_lum:.4})",
+                    filled.fill,
+                    tk.panel_bg
+                );
+                if mode == ThemeMode::Dark {
+                    assert!(
+                        !(filled.fill.r() <= 20 && filled.fill.g() <= 24 && filled.fill.b() <= 32),
+                        "Dark button '{name}' rendered as near-black box: {:?}",
+                        filled.fill
+                    );
+                }
+                // Check crisp border stroke on button rect (may be painted in same or subsequent stroke-only Shape::Rect)
+                let border_rect = rects.iter().rev().find(|r| {
+                    r.stroke_w >= 1.0
+                        && r.stroke_col.a() > 0
+                        && r.rect.contains(btn_rect.center())
+                        && r.rect.width() <= btn_rect.width() + 40.0
+                        && r.rect.height() <= btn_rect.height() + 14.0
+                });
+                let stroke = border_rect.unwrap_or_else(|| {
+                    panic!("{mode:?}: button '{name}' is missing a crisp border stroke!")
+                });
+                if mode == ThemeMode::HighContrast {
+                    assert!(
+                        stroke.stroke_w >= 1.5,
+                        "HighContrast button '{name}' border width {:.2} < 1.5px",
+                        stroke.stroke_w
+                    );
+                }
+                if *is_enabled {
+                    assert!(
+                        relative_luminance(stroke.stroke_col) > fill_lum,
+                        "{mode:?}: button '{name}' border {:?} does not stand out against fill {:?}",
+                        stroke.stroke_col,
+                        filled.fill
+                    );
+                }
+            }
+
+            // Verify EVERY button & label text meets WCAG AA >= 4.5:1 against its actual painted bg,
+            // and ZERO CAD_NAVY or Color32::BLACK text shapes exist!
+            for (txt, rect, col) in &texts {
+                assert_ne!(
+                    *col, CAD_NAVY,
+                    "{mode:?}: text '{txt}' rendered in CAD_NAVY!"
+                );
+                assert_ne!(
+                    *col,
+                    Color32::BLACK,
+                    "{mode:?}: text '{txt}' rendered in Color32::BLACK!"
+                );
+                let bg = enclosing_bg(rect.center(), &rects, tk.panel_bg);
+                let eff_fg = composite_over(*col, bg);
+                let cr = wcag_contrast_ratio(eff_fg, bg);
+                assert!(
+                    cr >= 4.5,
+                    "{mode:?}: text '{txt}' contrast {cr:.2}:1 < 4.5:1 (fg={col:?}, bg={bg:?})"
+                );
+            }
+
+            // 2. Render all owned studio/engineering workspaces in Dark & HighContrast modes
+            //    and assert ZERO hardcoded light-mode white/near-white frame fills & ZERO CAD_NAVY/BLACK text!
+            let mut param_ws = ParametersWorkspaceState::default();
+            let mut cam_ws = CamWorkspaceState::default();
+            let mut foam_ws = OpenFoamLabState::default();
+            let mut met_ws = MetrologyLabState::default();
+            let mut ccx_ws = CalculixLabState::default();
+            let mut opt_ws = OptimizeLabState::default();
+            let mut toast = String::new();
+
+            let workspace_names = [
+                "parameters",
+                "cam",
+                "openfoam_lab",
+                "metrology",
+                "calculix_lab",
+                "optimize",
+            ];
+            for (idx, ws_name) in workspace_names.iter().enumerate() {
+                let mut raw = raw_base.clone();
+                raw.time = Some(1.0 + idx as f64 * 0.1);
+                let out_ws = ctx.run(raw, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| match *ws_name {
+                            "parameters" => {
+                                let _ = ui_parameters(
+                                    &mut param_ws,
+                                    ui,
+                                    &ctrl.doc,
+                                    &resolved_params,
+                                    None,
+                                );
+                            }
+                            "cam" => {
+                                let _ = ui_cam(
+                                    &mut cam_ws,
+                                    ui,
+                                    &ctrl.doc,
+                                    ctrl.solid.as_ref(),
+                                    false,
+                                    &ctrl.mesh,
+                                    &ctrl.mass_props,
+                                    ctrl.mesh_revision,
+                                    &mut toast,
+                                );
+                            }
+                            "openfoam_lab" => {
+                                let _ = ui_openfoam_lab(
+                                    &mut foam_ws,
+                                    ui,
+                                    &ctrl.doc,
+                                    ctrl.solid.is_some(),
+                                    ctrl.mesh_revision,
+                                    None,
+                                    &mut toast,
+                                );
+                            }
+                            "metrology" => {
+                                let _ = ui_metrology_lab(
+                                    &mut met_ws,
+                                    ui,
+                                    &ctrl,
+                                    None,
+                                    None,
+                                    0,
+                                    PmiVerificationScope::ModelAndDrawingAnnotations,
+                                    false,
+                                    &mut toast,
+                                );
+                            }
+                            "calculix_lab" => {
+                                let _ = ui_calculix_lab(
+                                    &mut ccx_ws,
+                                    ui,
+                                    &ctrl.doc,
+                                    ctrl.solid.as_ref(),
+                                    None,
+                                    &mut toast,
+                                );
+                            }
+                            "optimize" => {
+                                let _ = ui_optimize_lab(&mut opt_ws, ui, &ctrl, None, &[], None);
+                            }
+                            _ => {}
+                        });
+                    });
+                });
+
+                let (ws_rects, ws_texts) = collect_shapes(&out_ws);
+                assert!(
+                    ws_texts.len() >= 5,
+                    "{mode:?}/{ws_name}: expected rendered workspace text, got {}",
+                    ws_texts.len()
+                );
+                for r in &ws_rects {
+                    if r.fill.a() >= 220 && r.rect.width() >= 40.0 && r.rect.height() >= 24.0 {
+                        assert!(
+                            !(r.fill.r() >= 225 && r.fill.g() >= 225 && r.fill.b() >= 225),
+                            "{mode:?}/{ws_name}: hardcoded light-mode bright container fill {:?} at {:?}",
+                            r.fill,
+                            r.rect
+                        );
+                    }
+                }
+                let egui_disabled_text = ctx.style().visuals.weak_text_color();
+                let egui_disabled_white = egui::ecolor::tint_color_towards(
+                    Color32::WHITE,
+                    ctx.style().visuals.fade_out_to_color(),
+                );
+                for (txt, rect, col) in &ws_texts {
+                    assert_ne!(
+                        *col, CAD_NAVY,
+                        "{mode:?}/{ws_name}: text '{txt}' rendered in CAD_NAVY!"
+                    );
+                    assert_ne!(
+                        *col,
+                        Color32::BLACK,
+                        "{mode:?}/{ws_name}: text '{txt}' rendered in Color32::BLACK!"
+                    );
+                    let bg = enclosing_bg(rect.center(), &ws_rects, tk.panel_bg);
+                    let eff_fg = composite_over(*col, bg);
+                    let cr = wcag_contrast_ratio(eff_fg, bg);
+                    // Enforce strict WCAG AA >= 4.5:1 on every enabled control/label; allow
+                    // egui's exact `add_enabled(false, ...)` gray-out tint at >= 3.5:1 (WCAG 1.4.3
+                    // exempts inactive controls, and 3.5:1 still guarantees crisp legibility).
+                    let is_egui_disabled_tint =
+                        *col == egui_disabled_text || *col == egui_disabled_white;
+                    let min_cr = if is_egui_disabled_tint { 3.5 } else { 4.5 };
+                    if col.a() == 255 {
+                        assert!(
+                            cr >= min_cr,
+                            "{mode:?}/{ws_name}: opaque text '{txt}' contrast {cr:.2}:1 < {min_cr:.1}:1 (fg={col:?}, bg={bg:?})"
+                        );
+                    }
+                }
+            }
+        }
+
+        set_active_theme_mode(ThemeMode::Light);
     }
 }

@@ -2,40 +2,40 @@
 //! `hainbuch-core`, `hainbuch-app` (Desktop GUI), and `hainbuch-agent` (`hainbuch-cli` / `hainbuch-mcp`).
 //!
 //! Keeps `Cargo.toml` (`CARGO_VERSION = "19.4.0"`) untouched while exposing one canonical
-//! cycle tag (`19C8`) and candidate label (`v19.25.13-Kandidat`) so GUI, CLI, and About
+//! cycle tag (`19C9`) and candidate label (`v19.25.14-Kandidat`) so GUI, CLI, and About
 //! surfaces can never drift apart.
 
 /// Underlying Cargo package version (`env!("CARGO_PKG_VERSION")`, kept at `19.4.0`).
 pub const CARGO_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Authoritative engineering cycle tag for this build (single workspace source of truth).
-pub const CYCLE_TAG: &str = "19C8";
+pub const CYCLE_TAG: &str = "19C9";
 
 /// Authoritative pre-release candidate identifier (kept distinct from `Cargo.toml` `19.4.0`
 /// and published GitHub Release `v19.2.1`).
-pub const CANDIDATE_VERSION: &str = "v19.25.13-Kandidat";
+pub const CANDIDATE_VERSION: &str = "v19.25.14-Kandidat";
 
-/// Short display version string: `"19.4.0 (19C8)"`.
+/// Short display version string: `"19.4.0 (19C9)"`.
 pub fn display_version_short() -> String {
     format!("{CARGO_VERSION} ({CYCLE_TAG})")
 }
 
-/// Full display version string: `"19.4.0 (Zyklus 19C8 / v19.25.13-Kandidat)"`.
+/// Full display version string: `"19.4.0 (Zyklus 19C9 / v19.25.14-Kandidat)"`.
 pub fn display_version_long() -> String {
     format!("{CARGO_VERSION} (Zyklus {CYCLE_TAG} / {CANDIDATE_VERSION})")
 }
 
-/// Full top-menubar brand badge (`"HAINBUCH CAD 19.4.0 (19C8)"`).
+/// Full top-menubar brand badge (`"HAINBUCH CAD 19.4.0 (19C9)"`).
 pub fn display_version_badge() -> String {
     format!("HAINBUCH CAD {CARGO_VERSION} ({CYCLE_TAG})")
 }
 
-/// Compact top-menubar brand badge for narrow windows (`< 1120 px`): `"HAINBUCH 19C8"`.
+/// Compact top-menubar brand badge for narrow windows (`< 1120 px`): `"HAINBUCH 19C9"`.
 pub fn display_version_badge_compact() -> String {
     format!("HAINBUCH {CYCLE_TAG}")
 }
 
-/// Full About-dialog headline (`"HAINBUCH CAD v19.4.0 (Zyklus 19C8 / v19.25.13-Kandidat)"`).
+/// Full About-dialog headline (`"HAINBUCH CAD v19.4.0 (Zyklus 19C9 / v19.25.14-Kandidat)"`).
 pub fn display_version_about_title() -> String {
     format!("HAINBUCH CAD v{CARGO_VERSION} (Zyklus {CYCLE_TAG} / {CANDIDATE_VERSION})")
 }
@@ -71,45 +71,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn single_source_version_metadata_matches_cycle_19c8_contract() {
+    fn single_source_version_metadata_matches_cycle_19c9_contract() {
         assert_eq!(CARGO_VERSION, "19.4.0");
-        assert_eq!(CYCLE_TAG, "19C8");
-        assert_eq!(CANDIDATE_VERSION, "v19.25.13-Kandidat");
-        assert_eq!(display_version_short(), "19.4.0 (19C8)");
+        assert_eq!(CYCLE_TAG, "19C9");
+        assert_eq!(CANDIDATE_VERSION, "v19.25.14-Kandidat");
+        assert_eq!(display_version_short(), "19.4.0 (19C9)");
         assert_eq!(
             display_version_long(),
-            "19.4.0 (Zyklus 19C8 / v19.25.13-Kandidat)"
+            "19.4.0 (Zyklus 19C9 / v19.25.14-Kandidat)"
         );
-        assert_eq!(display_version_badge(), "HAINBUCH CAD 19.4.0 (19C8)");
-        assert_eq!(display_version_badge_compact(), "HAINBUCH 19C8");
+        assert_eq!(display_version_badge(), "HAINBUCH CAD 19.4.0 (19C9)");
+        assert_eq!(display_version_badge_compact(), "HAINBUCH 19C9");
         assert_eq!(
             display_version_about_title(),
-            "HAINBUCH CAD v19.4.0 (Zyklus 19C8 / v19.25.13-Kandidat)"
+            "HAINBUCH CAD v19.4.0 (Zyklus 19C9 / v19.25.14-Kandidat)"
         );
         assert_eq!(
             display_version_about_subtitle(),
-            "Cargo-Basis: 19.4.0 | Entwicklungsstand: Zyklus 19C8 (nicht veröffentlicht)"
+            "Cargo-Basis: 19.4.0 | Entwicklungsstand: Zyklus 19C9 (nicht veröffentlicht)"
         );
         assert_eq!(
             window_title_for_doc(None, false),
-            "Hainbuch CAD 19.4.0 (19C8) — Parametrisches 3D-CAD"
+            "Hainbuch CAD 19.4.0 (19C9) — Parametrisches 3D-CAD"
         );
         assert_eq!(
             window_title_for_doc(None, true),
-            "Hainbuch CAD 19.4.0 (19C8) * — Parametrisches 3D-CAD"
+            "Hainbuch CAD 19.4.0 (19C9) * — Parametrisches 3D-CAD"
         );
         assert_eq!(
             window_title_for_doc(Some("Spannflansch_DN110"), false),
-            "Hainbuch CAD 19.4.0 (19C8) — Spannflansch_DN110"
+            "Hainbuch CAD 19.4.0 (19C9) — Spannflansch_DN110"
         );
         assert_eq!(
             window_title_for_doc(Some("  Spannflansch_DN110  "), true),
-            "Hainbuch CAD 19.4.0 (19C8) — Spannflansch_DN110 *"
+            "Hainbuch CAD 19.4.0 (19C9) — Spannflansch_DN110 *"
         );
         assert_eq!(
             window_title_for_doc(Some("   "), false),
-            "Hainbuch CAD 19.4.0 (19C8) — Parametrisches 3D-CAD"
+            "Hainbuch CAD 19.4.0 (19C9) — Parametrisches 3D-CAD"
         );
-        assert!(default_startup_ready_toast().contains("19.4.0 (19C8)"));
+        assert!(default_startup_ready_toast().contains("19.4.0 (19C9)"));
     }
 }

@@ -1867,14 +1867,23 @@ fn c19c7_bug15_drawing_date_is_today_and_layout_has_zero_overlap_or_clipping() {
     assert_eq!(unix_days_to_iso_date(0), "1970-01-01");
     assert_eq!(unix_days_to_iso_date(11_016), "2000-02-29");
     assert_eq!(unix_days_to_iso_date(19_782), "2024-02-29");
-    let today = current_utc_date_iso();
+    let today_utc = current_utc_date_iso();
+    assert!(
+        is_valid_iso_date(&today_utc),
+        "today UTC date must be valid ISO: {today_utc}"
+    );
+    assert_ne!(
+        today_utc, "2026-12-15",
+        "current_utc_date_iso() must use real current UTC system date, never hardcoded 2026-12-15"
+    );
+    let today = current_local_date_iso();
     assert!(
         is_valid_iso_date(&today),
-        "today UTC date must be valid ISO: {today}"
+        "today local date must be valid ISO: {today}"
     );
     assert_ne!(
         today, "2026-12-15",
-        "Drawing default date must use real current UTC system date, never hardcoded 2026-12-15"
+        "Drawing default date must use real current local system date, never hardcoded 2026-12-15"
     );
     let def_cfg = DrawingDocument::default();
     assert_eq!(def_cfg.date_iso, today);

@@ -2473,6 +2473,60 @@ pub fn current_utc_date_iso() -> String {
     unix_days_to_iso_date(secs.div_euclid(86_400))
 }
 
+/// Returns today's current **local** system calendar date in ISO-8601 `YYYY-MM-DD` format
+/// (respecting the host OS timezone, e.g. CET/CEST, so local calendar rollover never lags behind
+/// UTC). Falls back cleanly to [`current_utc_date_iso`] if the OS call fails or on non-Unix targets.
+pub fn current_local_date_iso() -> String {
+    #[cfg(unix)]
+    {
+        // SAFETY: `libc::time` returns the current epoch seconds (or -1 on error).
+        // `tm` is zero-initialized POD `libc::tm` and `libc::localtime_r` is thread-safe,
+        // writing into `tm` and returning a null pointer on error.
+        let (ok, year, month, day) = unsafe {
+            let t = libc::time(std::ptr::null_mut());
+            if t == -1 {
+                (false, 0_i32, 0_i32, 0_i32)
+            } else {
+                let mut tm: libc::tm = std::mem::zeroed();
+                let res = libc::localtime_r(&t, &mut tm);
+                if res.is_null() {
+                    (false, 0_i32, 0_i32, 0_i32)
+                } else {
+                    (
+                        true,
+                        tm.tm_year.saturating_add(1900),
+                        tm.tm_mon.saturating_add(1),
+                        tm.tm_mday,
+                    )
+                }
+            }
+        };
+        if ok && (1970..=9999).contains(&year) && (1..=12).contains(&month) {
+            let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+            let max_day = match month {
+                1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                4 | 6 | 9 | 11 => 30,
+                2 => {
+                    if leap {
+                        29
+                    } else {
+                        28
+                    }
+                }
+                _ => 0,
+            };
+            if (1..=max_day).contains(&day) {
+                return format!("{year:04}-{month:02}-{day:02}");
+            }
+        }
+        current_utc_date_iso()
+    }
+    #[cfg(not(unix))]
+    {
+        current_utc_date_iso()
+    }
+}
+
 /// Axis-aligned bounding rectangle on a 2D ISO drawing sheet in mm (origin top-left, +Y downward).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SheetRect {
@@ -4233,8 +4287,8 @@ pub struct DrawingDocument {
     pub revision: String,
     #[serde(default = "default_author")]
     pub author: String,
-    /// Drawing creation/display date in ISO-8601 `YYYY-MM-DD` format (defaults to today's UTC system date).
-    #[serde(default = "current_utc_date_iso")]
+    /// Drawing creation/display date in ISO-8601 `YYYY-MM-DD` format (defaults to today's local system date).
+    #[serde(default = "current_local_date_iso")]
     pub date_iso: String,
     #[serde(default = "default_sheet_size")]
     pub sheet_size: SheetSize,
@@ -4326,7 +4380,7 @@ impl Default for DrawingDocument {
             part_number: "HB-DRW-001".into(),
             revision: default_revision(),
             author: "Hainbuch CAD".into(),
-            date_iso: current_utc_date_iso(),
+            date_iso: current_local_date_iso(),
             sheet_size: SheetSize::A4Landscape,
             orientation: SheetOrientation::Landscape,
             sheets: Vec::new(),
@@ -8044,7 +8098,7 @@ fn render_drawing_svg_with_stale_banner(
         escape_xml(&mat_line)
     );
     let drw_date = if drw.config.date_iso.trim().is_empty() {
-        current_utc_date_iso()
+        current_local_date_iso()
     } else {
         drw.config.date_iso.trim().to_string()
     };
@@ -9189,7 +9243,7 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput, stale_banner_detail: Optio
         pdf_escape(&pdf_mat_line)
     );
     let pdf_drw_date = if drw.config.date_iso.trim().is_empty() {
-        current_utc_date_iso()
+        current_local_date_iso()
     } else {
         drw.config.date_iso.trim().to_string()
     };
@@ -9850,7 +9904,7 @@ fn export_drawing_dxf_with_stale_banner(
         &dxf_mat_line,
     );
     let dxf_drw_date = if drw.config.date_iso.trim().is_empty() {
-        current_utc_date_iso()
+        current_local_date_iso()
     } else {
         drw.config.date_iso.trim().to_string()
     };

@@ -5,8 +5,8 @@
 //! upfront dry-run validation (syntax, unknown symbols, cycles, division by zero, non-finite
 //! results, and feature-binding/rebuild validity) via [`validate_and_stage_parameter_action`].
 
-use crate::ui::theme::{CAD_AMBER, CAD_GREEN, CAD_MUTED, HAINBUCH_RED};
-use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
+use crate::ui::theme::active_theme_tokens;
+use egui::{CornerRadius, Frame, Margin, RichText, Stroke};
 use hainbuch_core::eval::Severity;
 use hainbuch_core::{
     eval_expression, resolve_parameters, FeatureDiagnostic, FeatureId, PartDocument,
@@ -511,26 +511,27 @@ pub fn ui_parameters(
     let mut pending_commit: Option<(String, String)> = None;
     let mut revert_param: Option<String> = None;
 
-    ui.heading(RichText::new("Globale Parameter & Gleichungen").color(HAINBUCH_RED));
+    let tk = active_theme_tokens();
+    ui.heading(RichText::new("Globale Parameter & Gleichungen").color(tk.accent_primary));
     ui.label(
         RichText::new(
             "Unterstuetzt +, -, *, /, ^, Klammern, pi, sin, cos, tan, sqrt, abs, min, max mit Zyklenpruefung. Enter/Fokusverlust uebernimmt atomar; Esc verwirft Entwurf.",
         )
         .small()
-        .color(CAD_MUTED),
+        .color(tk.text_muted),
     );
 
     if let Some(ref err_msg) = state.last_error {
         ui.add_space(4.0);
         Frame::NONE
-            .fill(Color32::from_rgb(254, 240, 240))
-            .stroke(Stroke::new(1.2_f32, HAINBUCH_RED))
+            .fill(tk.error_bg)
+            .stroke(Stroke::new(1.2_f32, tk.accent_primary))
             .corner_radius(CornerRadius::same(4))
             .inner_margin(Margin::symmetric(8, 6))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(
-                        HAINBUCH_RED,
+                        tk.accent_primary,
                         RichText::new(format!("Validierungsfehler: {err_msg}")).strong(),
                     );
                     if let Some(ref ep) = state.error_param {
@@ -566,7 +567,7 @@ pub fn ui_parameters(
                     .id_salt(("param_expr_edit", p.name.as_str()))
                     .desired_width(150.0);
                 if is_err_row {
-                    te = te.text_color(HAINBUCH_RED);
+                    te = te.text_color(tk.accent_primary);
                 }
                 let resp = ui.add(te);
 
@@ -608,15 +609,18 @@ pub fn ui_parameters(
 
                 let draft_differs = draft.trim() != p.expr.trim();
                 if is_err_row {
-                    ui.colored_label(HAINBUCH_RED, "Ungueltig");
+                    ui.colored_label(tk.accent_primary, "Ungueltig");
                 } else if let Some(val) = resolved.get(&p.name) {
                     if draft_differs {
-                        ui.colored_label(CAD_AMBER, format!("{val:.3} {} (Entwurf)", p.unit));
+                        ui.colored_label(
+                            tk.accent_warning,
+                            format!("{val:.3} {} (Entwurf)", p.unit),
+                        );
                     } else {
-                        ui.colored_label(CAD_GREEN, format!("{val:.3} {}", p.unit));
+                        ui.colored_label(tk.accent_success, format!("{val:.3} {}", p.unit));
                     }
                 } else {
-                    ui.colored_label(HAINBUCH_RED, "Fehler");
+                    ui.colored_label(tk.accent_primary, "Fehler");
                 }
 
                 ui.label(&p.comment);
@@ -710,7 +714,7 @@ pub fn ui_parameters(
                 "Waehle links ein Feature aus, um eines seiner Felder an eine Gleichung zu binden.",
             )
             .small()
-            .color(CAD_MUTED),
+            .color(tk.text_muted),
         );
     }
 

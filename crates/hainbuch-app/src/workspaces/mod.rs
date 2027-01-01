@@ -12,7 +12,7 @@ pub mod parameters;
 pub mod sketch_2d;
 
 use crate::commands::SketchEditorState;
-use crate::ui::theme::{CAD_BLUE, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_SURFACE_WHITE};
+use crate::ui::theme::{active_theme_tokens, ThemeMode};
 use crate::ui::CenterMode;
 use assembly::AssemblyWorkspaceState;
 use calculix_lab::CalculixLabState;
@@ -136,23 +136,40 @@ pub fn draw_studio_header(
     cross_link: Option<(&str, CenterMode)>,
 ) -> StudioNavAction {
     let mut nav = StudioNavAction::None;
+    let tk = active_theme_tokens();
+    let border_w = if tk.mode == ThemeMode::HighContrast {
+        1.5_f32
+    } else {
+        1.0_f32
+    };
+    let back_fill = if tk.mode == ThemeMode::Light {
+        Color32::from_rgb(244, 246, 249)
+    } else {
+        ui.style().visuals.widgets.inactive.bg_fill
+    };
     Frame::NONE
-        .fill(SW_SURFACE_WHITE)
-        .stroke(Stroke::new(1.0_f32, SW_BORDER))
+        .fill(tk.surface_bg)
+        .stroke(Stroke::new(border_w, tk.border))
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.vertical(|ui| {
-                    ui.label(RichText::new(title).size(16.0).strong().color(HAINBUCH_RED));
-                    ui.label(RichText::new(subtitle).small().color(CAD_MUTED));
+                    ui.label(
+                        RichText::new(title)
+                            .size(16.0)
+                            .strong()
+                            .color(tk.accent_primary),
+                    );
+                    ui.label(RichText::new(subtitle).small().color(tk.text_muted));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some((lbl, target)) = cross_link {
-                        let btn = egui::Button::new(RichText::new(lbl).strong().color(CAD_BLUE))
-                            .fill(Color32::from_rgb(236, 243, 254))
-                            .stroke(Stroke::new(1.0_f32, CAD_BLUE))
-                            .corner_radius(CornerRadius::same(4));
+                        let btn =
+                            egui::Button::new(RichText::new(lbl).strong().color(tk.accent_info))
+                                .fill(tk.info_bg)
+                                .stroke(Stroke::new(border_w, tk.accent_info))
+                                .corner_radius(CornerRadius::same(4));
                         if ui.add(btn).clicked() {
                             nav = StudioNavAction::SwitchMode(target);
                         }
@@ -160,10 +177,10 @@ pub fn draw_studio_header(
                     let back_btn = egui::Button::new(
                         RichText::new("<- Zurueck zum 3D-Modell")
                             .strong()
-                            .color(CAD_NAVY),
+                            .color(tk.text_primary),
                     )
-                    .fill(Color32::from_rgb(244, 246, 249))
-                    .stroke(Stroke::new(1.0_f32, SW_BORDER))
+                    .fill(back_fill)
+                    .stroke(Stroke::new(border_w, tk.border))
                     .corner_radius(CornerRadius::same(4));
                     if ui.add(back_btn).clicked() {
                         nav = StudioNavAction::BackTo3D;
@@ -174,16 +191,27 @@ pub fn draw_studio_header(
     nav
 }
 
-/// Renders a clean, airy white card with consistent border, padding, and navy title.
+/// Renders a clean, airy themed card with consistent border, padding, and primary title.
 pub fn studio_card(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let tk = active_theme_tokens();
+    let border_w = if tk.mode == ThemeMode::HighContrast {
+        1.5_f32
+    } else {
+        1.0_f32
+    };
     Frame::NONE
-        .fill(SW_SURFACE_WHITE)
-        .stroke(Stroke::new(1.0_f32, SW_BORDER))
+        .fill(tk.surface_bg)
+        .stroke(Stroke::new(border_w, tk.border))
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(title).size(13.5).strong().color(CAD_NAVY));
+            ui.label(
+                RichText::new(title)
+                    .size(13.5)
+                    .strong()
+                    .color(tk.text_primary),
+            );
             ui.add_space(3.0);
             ui.separator();
             ui.add_space(4.0);
@@ -198,21 +226,29 @@ pub fn draw_subtab_pill<T: Copy + PartialEq>(
     value: T,
     label: &str,
 ) -> bool {
+    let tk = active_theme_tokens();
     let active = *current == value;
     let text = if active {
-        RichText::new(label).strong().color(HAINBUCH_RED)
+        RichText::new(label).strong().color(tk.accent_primary)
     } else {
-        RichText::new(label).color(CAD_NAVY)
+        RichText::new(label).color(tk.text_primary)
     };
     let fill = if active {
-        Color32::from_rgb(253, 238, 239)
+        tk.active_bg
+    } else if tk.mode == ThemeMode::Light {
+        tk.surface_bg
     } else {
-        SW_SURFACE_WHITE
+        ui.style().visuals.widgets.inactive.bg_fill
+    };
+    let border_w = if tk.mode == ThemeMode::HighContrast {
+        1.5_f32
+    } else {
+        1.0_f32
     };
     let stroke = if active {
-        Stroke::new(1.5_f32, HAINBUCH_RED)
+        Stroke::new(1.5_f32, tk.accent_primary)
     } else {
-        Stroke::new(1.0_f32, SW_BORDER)
+        Stroke::new(border_w, tk.border)
     };
     let resp = ui.add(
         egui::Button::new(text)

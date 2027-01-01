@@ -196,6 +196,7 @@ pub fn draw_property_manager_contents(
         );
         ui.add_space(4.0);
 
+        let sheet_metal_err_pre = cmd.validate_sheet_metal_for_doc(&ctrl.doc).err();
         let missing_face_tip: Option<String> = match cmd.hole_pick_stage {
             Some(HolePickStage::SelectFace) => Some(
                 "Schritt 1/2: Bitte zuerst eine ebene Ziel-Flaeche im 3D-Viewport anklicken."
@@ -232,7 +233,13 @@ pub fn draw_property_manager_contents(
                 FeatureKind::EditRecognizedHole { .. } => {
                     cmd.edit_recognized_hole_ok_block_reason()
                 }
-                _ => None,
+                FeatureKind::SheetMetal { .. }
+                | FeatureKind::SheetBaseFlange { .. }
+                | FeatureKind::SheetEdgeFlange { .. }
+                | FeatureKind::SheetUnfold { .. } => {
+                    sheet_metal_err_pre.or_else(|| cmd.preview_error.clone())
+                }
+                _ => cmd.preview_error.clone(),
             },
         };
         let ok_label = if matches!(cmd.kind, FeatureKind::DeepHeal) {
@@ -442,6 +449,7 @@ pub fn draw_property_manager_contents(
                         let preview_stale_or_computing = cmd.preview_is_stale_or_computing();
                         let preview_error_snapshot = cmd.preview_error.clone();
                         let hole_remaining_wall = cmd.recognized_hole_remaining_wall_mm;
+                        let empty_bound_params = BoundParamHints::default();
                         if draw_feature_kind_editor(
                             ui,
                             &mut cmd.kind,
@@ -461,6 +469,7 @@ pub fn draw_property_manager_contents(
                             Some(&mut cmd.show_surface_zebra_diagnostic),
                             hole_remaining_wall,
                             Some(&mut cmd.pending_pattern_thread),
+                            &empty_bound_params,
                         ) {
                             if let (
                                 Some((old_plane, old_x, old_y)),
@@ -492,6 +501,11 @@ pub fn draw_property_manager_contents(
                             cmd.mark_dirty();
                         }
 
+                        let sheet_metal_err_after = cmd.validate_sheet_metal_for_doc(&ctrl.doc).err();
+                        let active_preview_err = cmd
+                            .preview_error
+                            .as_deref()
+                            .or(sheet_metal_err_after.as_deref());
                         if matches!(cmd.kind, FeatureKind::RefPlane { .. }) {
                             ui.separator();
                             if cmd.cached_ref_plane_frame().is_some() {
@@ -531,33 +545,35 @@ pub fn draw_property_manager_contents(
                                     .small(),
                                 );
                             }
-                        } else if let Some(ref err) = cmd.preview_error {
+                        } else if let Some(err) = active_preview_err {
                             ui.separator();
-                            if matches!(
+                            let err_msg = if matches!(
                                 cmd.kind,
                                 FeatureKind::DeleteFace { .. } | FeatureKind::MoveFace { .. }
                             ) {
-                                Frame::NONE
-                                    .fill(tk.error_bg)
-                                    .stroke(Stroke::new(1.3_f32, tk.accent_primary))
-                                    .corner_radius(egui::CornerRadius::same(4))
-                                    .inner_margin(Margin::symmetric(8, 5))
-                                    .show(ui, |ui| {
-                                        ui.colored_label(
-                                            tk.accent_primary,
-                                            RichText::new(format!(
-                                                "[!] Direct-Edit fehlgeschlagen (atomar blockiert): {err}"
-                                            ))
-                                            .small()
-                                            .strong(),
-                                        );
-                                    });
+                                format!(
+                                    "[!] Direct-Edit fehlgeschlagen (atomar blockiert): {err}"
+                                )
+                            } else if PendingFeatureCmd::is_sheet_metal_kind(&cmd.kind) {
+                                if err.starts_with("Blech") {
+                                    format!("[!] {err}")
+                                } else {
+                                    format!("[!] Blech ungültig: {err}")
+                                }
                             } else {
-                                ui.colored_label(
-                                    tk.accent_primary,
-                                    RichText::new(format!("[!] Vorschau-Fehler: {err}")).small(),
-                                );
-                            }
+                                format!("[!] Vorschau-Fehler: {err}")
+                            };
+                            Frame::NONE
+                                .fill(tk.error_bg)
+                                .stroke(Stroke::new(1.3_f32, tk.accent_primary))
+                                .corner_radius(egui::CornerRadius::same(4))
+                                .inner_margin(Margin::symmetric(8, 5))
+                                .show(ui, |ui| {
+                                    ui.colored_label(
+                                        tk.accent_primary,
+                                        RichText::new(err_msg).small().strong(),
+                                    );
+                                });
                         } else if cmd.preview_is_stale_or_computing() {
                             ui.separator();
                             ui.colored_label(
@@ -1219,9 +1235,25 @@ pub fn draw_property_manager_contents(
             .show(ui, |ui| {
                 ui.push_id(("existing_feat_edit", fid), |ui| {
                     let mut refs_changed = false;
+                    // Guarantee an atomic Undo snapshot exists BEFORE both `node.kind` mutation
+                    // and `sync_direct_feature_edit` (even if an inline TNP/Fit repair command
+                    // cleared `active_tx` earlier in this same frame).
+                    if ctrl
+                        .active_tx
+                        .as_ref()
+                        .map(|t| t.feature_id != Some(fid))
+                        .unwrap_or(true)
+                    {
+                        ctrl.begin_transaction(
+                            format!("Bearbeiten: {feat_name_for_tx}"),
+                            Some(fid),
+                        );
+                    }
+                    let bound_params = BoundParamHints::for_feature(&ctrl.doc, fid);
                     let solid_ref = ctrl.solid.as_ref();
                     let prev_pattern_thread = ctrl.doc.circular_hole_pattern_thread(fid).cloned();
                     let mut edited_pattern_thread = prev_pattern_thread.clone();
+                    let mut prev_kind_for_sync: Option<FeatureKind> = None;
                     if let Some(node) = ctrl.doc.feature_mut(fid) {
                         ui.horizontal(|ui| {
                             ui.label("Name:");
@@ -1236,6 +1268,7 @@ pub fn draw_property_manager_contents(
                             }
                         });
                         ui.add_space(4.0);
+                        let prev_kind = node.kind.clone();
                         let prev_refs = node.kind.explicit_topo_ref_ids();
                         if draw_feature_kind_editor(
                             ui,
@@ -1256,27 +1289,46 @@ pub fn draw_property_manager_contents(
                             None,
                             None,
                             Some(&mut edited_pattern_thread),
+                            &bound_params,
                         ) {
                             mutated = true;
+                            prev_kind_for_sync = Some(prev_kind);
                             if node.kind.explicit_topo_ref_ids() != prev_refs {
                                 refs_changed = true;
                             }
                         }
-                        if matches!(node.kind, FeatureKind::SheetMetal { .. }) {
+                        if let FeatureKind::SheetMetal { ref part } = node.kind {
                             ui.add_space(4.0);
-                            if draw_icon_button(
+                            let fp_err = compute_flat_pattern(part).err();
+                            let export_enabled = fp_err.is_none();
+                            let dxf_btn = draw_icon_button(
                                 ui,
                                 CadIcon::FlatPattern,
                                 "Abwicklung DXF exportieren...",
                                 false,
-                                true,
-                                true,
-                            )
-                            .on_hover_text("DIN 6935 Blechabwicklung als Laser-DXF exportieren")
-                            .clicked()
-                            {
-                                action = PropertyAction::ExportSheetMetalDxf(fid);
+                                export_enabled,
+                                export_enabled,
+                            );
+                            if export_enabled {
+                                if dxf_btn
+                                    .on_hover_text(
+                                        "DIN 6935 Blechabwicklung als Laser-DXF exportieren",
+                                    )
+                                    .clicked()
+                                {
+                                    action = PropertyAction::ExportSheetMetalDxf(fid);
+                                }
+                            } else if let Some(err) = fp_err {
+                                dxf_btn.on_hover_text(format!(
+                                    "DXF-Export gesperrt — Blech ungültig: {err}"
+                                ));
                             }
+                        }
+                    }
+                    if let Some(prev_kind) = prev_kind_for_sync {
+                        let sync_notices = ctrl.doc.sync_direct_feature_edit(fid, &prev_kind);
+                        if !sync_notices.is_empty() && matches!(action, PropertyAction::None) {
+                            action = PropertyAction::Toast(sync_notices.join(" | "));
                         }
                     }
                     if edited_pattern_thread != prev_pattern_thread {
@@ -1549,6 +1601,64 @@ fn draw_sketch_3d_selector(
     changed
 }
 
+#[derive(Default)]
+struct BoundParamHints {
+    depth_mm: Option<String>,
+    radius_mm: Option<String>,
+    distance_mm: Option<String>,
+    thickness_mm: Option<String>,
+    bolt_circle_dia_mm: Option<String>,
+    hole_dia_mm: Option<String>,
+}
+
+impl BoundParamHints {
+    fn for_feature(doc: &PartDocument, fid: FeatureId) -> Self {
+        Self {
+            depth_mm: doc
+                .bound_parameter_for_field(fid, "depth_mm")
+                .map(str::to_string),
+            radius_mm: doc
+                .bound_parameter_for_field(fid, "radius_mm")
+                .map(str::to_string),
+            distance_mm: doc
+                .bound_parameter_for_field(fid, "distance_mm")
+                .map(str::to_string),
+            thickness_mm: doc
+                .bound_parameter_for_field(fid, "thickness_mm")
+                .map(str::to_string),
+            bolt_circle_dia_mm: doc
+                .bound_parameter_for_field(fid, "bolt_circle_dia_mm")
+                .map(str::to_string),
+            hole_dia_mm: doc
+                .bound_parameter_for_field(fid, "hole_dia_mm")
+                .map(str::to_string),
+        }
+    }
+}
+
+fn draw_bound_param_chip(ui: &mut egui::Ui, expr: Option<&str>) {
+    let Some(expr) = expr else {
+        return;
+    };
+    let tk = active_theme_tokens();
+    let chip_resp = Frame::NONE
+        .fill(tk.info_bg)
+        .stroke(Stroke::new(1.0_f32, tk.accent_info))
+        .corner_radius(egui::CornerRadius::same(3))
+        .inner_margin(Margin::symmetric(4, 1))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(format!("= {expr}"))
+                    .small()
+                    .color(tk.accent_info),
+            )
+        })
+        .response;
+    chip_resp.on_hover_text(format!(
+        "Parametrisch gebunden an '{expr}'. Direkte Aenderung aktualisiert den globalen Parameter und alle abhaengigen Features automatisch."
+    ));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_feature_kind_editor(
     ui: &mut egui::Ui,
@@ -1569,6 +1679,7 @@ fn draw_feature_kind_editor(
     show_surface_zebra_diagnostic: Option<&mut bool>,
     recognized_hole_remaining_wall_mm: Option<f64>,
     pattern_thread_edit: Option<&mut Option<PatternThreadSpec>>,
+    bound_params: &BoundParamHints,
 ) -> bool {
     let mut changed = false;
     let tk = active_theme_tokens();
@@ -1767,6 +1878,7 @@ fn draw_feature_kind_editor(
             ui.horizontal(|ui| {
                 ui.label(t("Tiefe:", "Depth:"));
                 changed |= drag_length_mm(ui, depth_mm, 0.5, 0.5..=1000.0).changed();
+                draw_bound_param_chip(ui, bound_params.depth_mm.as_deref());
             });
             changed |= ui
                 .checkbox(
@@ -1793,6 +1905,7 @@ fn draw_feature_kind_editor(
                 ui.horizontal(|ui| {
                     ui.label(t("Tiefe:", "Depth:"));
                     changed |= drag_length_mm(ui, depth_mm, 0.5, 0.5..=1000.0).changed();
+                    draw_bound_param_chip(ui, bound_params.depth_mm.as_deref());
                 });
                 changed |= ui
                     .checkbox(symmetric, t("Mittelebene", "Mid-Plane"))
@@ -1991,6 +2104,7 @@ fn draw_feature_kind_editor(
                 ui.horizontal(|ui| {
                     ui.label(t("Tiefe:", "Depth:"));
                     changed |= drag_length_mm(ui, depth_mm, 0.5, 1.0..=500.0).changed();
+                    draw_bound_param_chip(ui, bound_params.depth_mm.as_deref());
                 });
             }
             ui.horizontal(|ui| {
@@ -2044,10 +2158,12 @@ fn draw_feature_kind_editor(
             ui.horizontal(|ui| {
                 ui.label(t("Teilkreis Ø:", "Bolt Circle Ø:"));
                 changed |= drag_length_mm(ui, bolt_circle_dia_mm, 0.5, 5.0..=1000.0).changed();
+                draw_bound_param_chip(ui, bound_params.bolt_circle_dia_mm.as_deref());
             });
             ui.horizontal(|ui| {
                 ui.label(t("Bohrung Ø:", "Hole Ø:"));
                 changed |= drag_length_mm(ui, hole_dia_mm, 0.2, 1.0..=100.0).changed();
+                draw_bound_param_chip(ui, bound_params.hole_dia_mm.as_deref());
             });
             ui.horizontal(|ui| {
                 changed |= ui
@@ -2073,6 +2189,7 @@ fn draw_feature_kind_editor(
                 ui.horizontal(|ui| {
                     ui.label(t("Tiefe:", "Depth:"));
                     changed |= drag_length_mm(ui, depth_mm, 0.5, 1.0..=500.0).changed();
+                    draw_bound_param_chip(ui, bound_params.depth_mm.as_deref());
                 });
             }
             if let Some(thread_opt) = pattern_thread_edit {
@@ -2158,6 +2275,7 @@ fn draw_feature_kind_editor(
             ui.horizontal(|ui| {
                 ui.label(t("Radius R1:", "Radius R1:"));
                 changed |= drag_length_mm(ui, radius_mm, 0.1, 0.1..=25.0).changed();
+                draw_bound_param_chip(ui, bound_params.radius_mm.as_deref());
             });
             let mut is_variable = radius_end_mm.is_some();
             if ui
@@ -2193,6 +2311,7 @@ fn draw_feature_kind_editor(
             ui.horizontal(|ui| {
                 ui.label(t("Abstand (45°):", "Distance (45°):"));
                 changed |= drag_length_mm(ui, distance_mm, 0.1, 0.1..=25.0).changed();
+                draw_bound_param_chip(ui, bound_params.distance_mm.as_deref());
             });
             if draw_edge_selection_box(ui, edge_ids, selected_edges) {
                 edge_signatures.clear();
@@ -2227,6 +2346,7 @@ fn draw_feature_kind_editor(
             ui.horizontal(|ui| {
                 ui.label(t("Wandstaerke:", "Wall Thickness:"));
                 changed |= drag_length_mm(ui, thickness_mm, 0.2, 0.5..=25.0).changed();
+                draw_bound_param_chip(ui, bound_params.thickness_mm.as_deref());
             });
             if remove_face_ids.is_empty() {
                 ui.colored_label(
@@ -3872,10 +3992,19 @@ fn draw_feature_kind_editor(
                     );
                 }
                 Err(err) => {
-                    ui.colored_label(
-                        tk.accent_primary,
-                        RichText::new(format!("[!] {err}")).small(),
-                    );
+                    Frame::NONE
+                        .fill(tk.error_bg)
+                        .stroke(Stroke::new(1.3_f32, tk.accent_primary))
+                        .corner_radius(egui::CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.colored_label(
+                                tk.accent_primary,
+                                RichText::new(format!("Blech ungültig: {err}"))
+                                    .small()
+                                    .strong(),
+                            );
+                        });
                 }
             }
 
@@ -4949,6 +5078,47 @@ fn draw_feature_kind_editor(
                     )
                     .changed();
             });
+            let base_sm = hainbuch_core::SheetMetalPart {
+                name: "Basisflansch".to_string(),
+                params: *params,
+                base_width_mm: *base_width_mm,
+                base_depth_mm: *base_depth_mm,
+                flanges: Vec::new(),
+                hems: Vec::new(),
+                jogs: Vec::new(),
+                holes: Vec::new(),
+            };
+            ui.add_space(4.0);
+            match compute_flat_pattern(&base_sm) {
+                Ok(fp) => {
+                    ui.colored_label(
+                        tk.accent_info,
+                        RichText::new(format!(
+                            "Platine: {:.1} x {:.1} mm ({:.1} cm²)",
+                            fp.flat_width_mm,
+                            fp.flat_height_mm,
+                            fp.blank_area_mm2 / 100.0,
+                        ))
+                        .small()
+                        .strong(),
+                    );
+                }
+                Err(err) => {
+                    Frame::NONE
+                        .fill(tk.error_bg)
+                        .stroke(Stroke::new(1.3_f32, tk.accent_primary))
+                        .corner_radius(egui::CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.colored_label(
+                                tk.accent_primary,
+                                RichText::new(format!("Blech ungültig: {err}"))
+                                    .small()
+                                    .strong(),
+                            );
+                        });
+                }
+            }
         }
         FeatureKind::SheetEdgeFlange { flange } => {
             ui.horizontal(|ui| {
@@ -8433,5 +8603,774 @@ mod tests {
             (depth_after_neg - 60.0).abs() < 1e-6,
             "Negative '-5' must NEVER silently clamp to 0.5 mm; expected 60.0 mm, got {depth_after_neg}"
         );
+    }
+
+    #[test]
+    fn c19c9_bug1_bound_depth_18_to_24_updates_param_mass_name_and_undo() {
+        use egui::{Pos2, Rect, Vec2};
+
+        fn collect_texts_and_rects(out: &egui::FullOutput) -> Vec<(String, Rect)> {
+            fn walk(shape: &egui::Shape, acc: &mut Vec<(String, Rect)>) {
+                match shape {
+                    egui::Shape::Text(ts) => {
+                        let rect = Rect::from_min_size(ts.pos, ts.galley.size());
+                        acc.push((ts.galley.text().to_string(), rect));
+                    }
+                    egui::Shape::Vec(list) => {
+                        for s in list {
+                            walk(s, acc);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut acc = Vec::new();
+            for clipped in &out.shapes {
+                walk(&clipped.shape, &mut acc);
+            }
+            acc
+        }
+
+        fn base_input(time_s: f64) -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 960.0))),
+                time: Some(time_s),
+                ..Default::default()
+            }
+        }
+
+        fn click_input(pos: Pos2, time_s: f64) -> egui::RawInput {
+            let mut raw = base_input(time_s);
+            raw.events.push(egui::Event::PointerMoved(pos));
+            raw.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            raw.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            raw
+        }
+
+        let mut ctrl = DocumentController::new(PartDocument::sample_hainbuch_flange());
+        assert!(
+            ctrl.diagnostics.is_empty(),
+            "baseline diagnostics: {:?}",
+            ctrl.diagnostics
+        );
+        let base_mass_g = ctrl.mass_grams;
+        let base_height = ctrl.mass_props.bbox_max[1] - ctrl.mass_props.bbox_min[1];
+        assert!(
+            (base_height - 46.0).abs() < 0.05,
+            "expected baseline height 46.0 mm, got {base_height:.3}"
+        );
+        assert!(
+            (base_mass_g - 1635.0).abs() < 40.0,
+            "expected baseline mass ~1635 g, got {base_mass_g:.2} g"
+        );
+
+        let boss_fid = ctrl
+            .doc
+            .features
+            .iter()
+            .find(|f| f.name == "Austragen1 (Flansch 18 mm)")
+            .expect("Austragen1 (Flansch 18 mm)")
+            .id;
+
+        let mut pending: Option<PendingFeatureCmd> = None;
+        let selection = SelectionEngine::default();
+        let mut section = SectionViewManager::default();
+        let ctx = egui::Context::default();
+
+        // Layout frames -> verify bound-parameter chip `= Flansch_H` and initial `18.00` depth
+        let mut out = Default::default();
+        for f in 0..2 {
+            out = ctx.run(base_input(f as f64 * 0.05), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = draw_property_manager_contents(
+                        ui,
+                        &mut ctrl,
+                        &mut pending,
+                        Some(boss_fid),
+                        &selection,
+                        &mut section,
+                    );
+                });
+            });
+        }
+        let texts = collect_texts_and_rects(&out);
+        assert!(
+            texts.iter().any(|(t, _)| t.contains("= Flansch_H")),
+            "PropertyManager must display bound-parameter chip '= Flansch_H', rendered: {texts:?}"
+        );
+        let depth_rect = texts
+            .iter()
+            .find(|(t, _)| t.contains("18.00"))
+            .unwrap_or_else(|| panic!("Expected '18.00' depth widget in {texts:?}"))
+            .1;
+
+        // Click depth field
+        let _ = ctx.run(click_input(depth_rect.center(), 0.20), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = draw_property_manager_contents(
+                    ui,
+                    &mut ctrl,
+                    &mut pending,
+                    Some(boss_fid),
+                    &selection,
+                    &mut section,
+                );
+            });
+        });
+
+        // Type '2' then '4' across real separate frames
+        for (i, ch) in ["2", "4"].iter().enumerate() {
+            let mut type_raw = base_input(0.30 + i as f64 * 0.05);
+            type_raw.events.push(egui::Event::Text((*ch).to_string()));
+            let _ = ctx.run(type_raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = draw_property_manager_contents(
+                        ui,
+                        &mut ctrl,
+                        &mut pending,
+                        Some(boss_fid),
+                        &selection,
+                        &mut section,
+                    );
+                });
+            });
+        }
+
+        // Press Enter -> atomically updates depth_mm, Flansch_H, feature name, dependent sketches, 3D solid & mass!
+        let mut enter_raw = base_input(0.45);
+        enter_raw.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut enter_action = PropertyAction::None;
+        let _ = ctx.run(enter_raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                enter_action = draw_property_manager_contents(
+                    ui,
+                    &mut ctrl,
+                    &mut pending,
+                    Some(boss_fid),
+                    &selection,
+                    &mut section,
+                );
+            });
+        });
+
+        match enter_action {
+            PropertyAction::Toast(ref msg) => {
+                assert!(
+                    msg.contains("Flansch_H") && msg.contains("24"),
+                    "Expected sync toast mentioning Flansch_H and 24, got: {msg}"
+                );
+            }
+            _ => panic!("Expected PropertyAction::Toast after bound depth edit"),
+        }
+
+        let depth_24 = match ctrl.doc.feature(boss_fid).expect("boss").kind {
+            FeatureKind::ExtrudeBoss { depth_mm, .. } => depth_mm,
+            _ => panic!("expected ExtrudeBoss"),
+        };
+        assert!(
+            (depth_24 - 24.0).abs() < 1e-6,
+            "expected depth_mm == 24.0, got {depth_24}"
+        );
+        assert_eq!(
+            ctrl.doc
+                .parameters
+                .iter()
+                .find(|p| p.name == "Flansch_H")
+                .map(|p| p.expr.as_str()),
+            Some("24"),
+            "Flansch_H parameter must be updated to '24'"
+        );
+        assert_eq!(
+            ctrl.doc.feature(boss_fid).expect("boss").name,
+            "Austragen1 (Flansch 24 mm)",
+            "Feature name must live-update from 18 mm to 24 mm"
+        );
+        let height_24 = ctrl.mass_props.bbox_max[1] - ctrl.mass_props.bbox_min[1];
+        assert!(
+            (height_24 - 52.0).abs() < 0.05,
+            "Rebuilt solid height must jump 46 -> 52 mm, got {height_24:.3}"
+        );
+        let mass_24_g = ctrl.mass_grams;
+        assert!(
+            mass_24_g > 2000.0 && (mass_24_g - base_mass_g) > 350.0,
+            "Mass must jump from ~1,635 g to > 2,000 g (got base={base_mass_g:.2} g, new={mass_24_g:.2} g)"
+        );
+
+        // Verify FeatureManager tree immediately paints live updated name "Austragen1 (Flansch 24 mm)"
+        let mut fm_state = crate::ui::feature_manager::FeatureManagerState::default();
+        let fm_ctx = egui::Context::default();
+        let fm_out_24 = fm_ctx.run(base_input(0.50), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = crate::ui::feature_manager::draw_feature_manager_contents(
+                    ui,
+                    &mut ctrl,
+                    &mut fm_state,
+                    false,
+                    &[],
+                );
+            });
+        });
+        let fm_texts_24 = collect_texts_and_rects(&fm_out_24);
+        assert!(
+            fm_texts_24
+                .iter()
+                .any(|(t, _)| t == "Austragen1 (Flansch 24 mm)"),
+            "FeatureManager must render live name 'Austragen1 (Flansch 24 mm)', got: {fm_texts_24:?}"
+        );
+        assert!(
+            !fm_texts_24
+                .iter()
+                .any(|(t, _)| t == "Austragen1 (Flansch 18 mm)"),
+            "FeatureManager must NOT keep stale 'Austragen1 (Flansch 18 mm)'"
+        );
+
+        // Render next PropertyManager frame and click "Uebernehmen" to commit 1 atomic Undo step
+        let out_dirty = ctx.run(base_input(0.55), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = draw_property_manager_contents(
+                    ui,
+                    &mut ctrl,
+                    &mut pending,
+                    Some(boss_fid),
+                    &selection,
+                    &mut section,
+                );
+            });
+        });
+        let dirty_texts = collect_texts_and_rects(&out_dirty);
+        let commit_rect = dirty_texts
+            .iter()
+            .find(|(t, _)| t == "Uebernehmen")
+            .unwrap_or_else(|| panic!("Expected 'Uebernehmen' button in {dirty_texts:?}"))
+            .1;
+        let _ = ctx.run(click_input(commit_rect.center(), 0.60), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = draw_property_manager_contents(
+                    ui,
+                    &mut ctrl,
+                    &mut pending,
+                    Some(boss_fid),
+                    &selection,
+                    &mut section,
+                );
+            });
+        });
+        assert!(
+            !ctrl.has_modified_transaction(),
+            "Clicking Uebernehmen must commit active transaction"
+        );
+        assert!(ctrl.undo.can_undo(), "Committed edit must push 1 Undo step");
+
+        // 1 Undo step MUST atomically restore depth_mm=18.0, Flansch_H="18", old name, height 46 mm & baseline mass!
+        assert!(ctrl.undo_step(), "1 Undo step must succeed");
+        let depth_undo = match ctrl.doc.feature(boss_fid).expect("boss").kind {
+            FeatureKind::ExtrudeBoss { depth_mm, .. } => depth_mm,
+            _ => panic!("expected ExtrudeBoss"),
+        };
+        assert!(
+            (depth_undo - 18.0).abs() < 1e-6,
+            "1 Undo must restore depth_mm == 18.0, got {depth_undo}"
+        );
+        assert_eq!(
+            ctrl.doc
+                .parameters
+                .iter()
+                .find(|p| p.name == "Flansch_H")
+                .map(|p| p.expr.as_str()),
+            Some("18"),
+            "1 Undo must restore Flansch_H == '18'"
+        );
+        assert_eq!(
+            ctrl.doc.feature(boss_fid).expect("boss").name,
+            "Austragen1 (Flansch 18 mm)",
+            "1 Undo must restore 'Austragen1 (Flansch 18 mm)'"
+        );
+        let height_undo = ctrl.mass_props.bbox_max[1] - ctrl.mass_props.bbox_min[1];
+        assert!(
+            (height_undo - 46.0).abs() < 0.05,
+            "1 Undo must restore height 46.0 mm, got {height_undo:.3}"
+        );
+        assert!(
+            (ctrl.mass_grams - base_mass_g).abs() < 0.5,
+            "1 Undo must restore exact baseline mass {base_mass_g:.2} g, got {:.2} g",
+            ctrl.mass_grams
+        );
+
+        // 1 Redo step MUST atomically restore 24 mm, Flansch_H="24", updated name & > 2,000 g mass!
+        assert!(ctrl.redo_step(), "1 Redo step must succeed");
+        let depth_redo = match ctrl.doc.feature(boss_fid).expect("boss").kind {
+            FeatureKind::ExtrudeBoss { depth_mm, .. } => depth_mm,
+            _ => panic!("expected ExtrudeBoss"),
+        };
+        assert!(
+            (depth_redo - 24.0).abs() < 1e-6,
+            "1 Redo must restore depth_mm == 24.0, got {depth_redo}"
+        );
+        assert_eq!(
+            ctrl.doc
+                .parameters
+                .iter()
+                .find(|p| p.name == "Flansch_H")
+                .map(|p| p.expr.as_str()),
+            Some("24"),
+            "1 Redo must restore Flansch_H == '24'"
+        );
+        assert_eq!(
+            ctrl.doc.feature(boss_fid).expect("boss").name,
+            "Austragen1 (Flansch 24 mm)",
+            "1 Redo must restore 'Austragen1 (Flansch 24 mm)'"
+        );
+        assert!(
+            (ctrl.mass_grams - mass_24_g).abs() < 0.5 && ctrl.mass_grams > 2000.0,
+            "1 Redo must restore exact 24 mm mass {mass_24_g:.2} g, got {:.2} g",
+            ctrl.mass_grams
+        );
+    }
+
+    #[test]
+    fn c19c9_bug4_invalid_sheet_metal_never_shows_green_valid_and_blocks_commit() {
+        use crate::commands::PendingFeatureType;
+        use crate::ui::theme::{set_active_theme_mode, ThemeMode, ThemeTokens};
+        use egui::{Color32, Pos2, Rect, Vec2};
+
+        fn collect_colored_texts_and_rects(out: &egui::FullOutput) -> Vec<(String, Color32, Rect)> {
+            fn walk(shape: &egui::Shape, acc: &mut Vec<(String, Color32, Rect)>) {
+                match shape {
+                    egui::Shape::Text(ts) => {
+                        let col = ts
+                            .galley
+                            .job
+                            .sections
+                            .first()
+                            .map(|s| s.format.color)
+                            .filter(|c| *c != Color32::PLACEHOLDER)
+                            .unwrap_or(ts.fallback_color);
+                        let rect = Rect::from_min_size(ts.pos, ts.galley.size());
+                        acc.push((ts.galley.text().to_string(), col, rect));
+                    }
+                    egui::Shape::Vec(list) => {
+                        for s in list {
+                            walk(s, acc);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut acc = Vec::new();
+            for clipped in &out.shapes {
+                walk(&clipped.shape, &mut acc);
+            }
+            acc
+        }
+
+        fn base_input(time_s: f64) -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 1400.0))),
+                time: Some(time_s),
+                ..Default::default()
+            }
+        }
+
+        fn click_input(pos: Pos2, time_s: f64) -> egui::RawInput {
+            let mut raw = base_input(time_s);
+            raw.events.push(egui::Event::PointerMoved(pos));
+            raw.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            raw.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            raw
+        }
+
+        fn assert_no_green_valid(
+            rendered: &[(String, Color32, Rect)],
+            tk: &ThemeTokens,
+            case_label: &str,
+        ) {
+            assert!(
+                !rendered.iter().any(|(t, c, _)| {
+                    let l = t.to_lowercase();
+                    *c == tk.accent_success && (l.contains("gueltig") || l.contains("gültig"))
+                }),
+                "{case_label}: green 'gueltig'/'gültig' must NEVER be painted! Rendered: {rendered:?}"
+            );
+            assert!(
+                !rendered
+                    .iter()
+                    .any(|(t, _, _)| t.contains("OK: 3D-Vorschau gueltig")),
+                "{case_label}: 'OK: 3D-Vorschau gueltig' must NEVER appear! Rendered: {rendered:?}"
+            );
+        }
+
+        set_active_theme_mode(ThemeMode::Light);
+        let tk = ThemeTokens::for_mode(ThemeMode::Light);
+        let selection = SelectionEngine::default();
+        let mut section = SectionViewManager::default();
+
+        // -----------------------------------------------------------------
+        // Case A: PendingFeatureCmd::SheetMetal with invalid thickness=0.0
+        //         AND colliding flanges (compute_flat_pattern Err)
+        // -----------------------------------------------------------------
+        {
+            let mut ctrl = DocumentController::new(PartDocument::sample_hainbuch_flange());
+            let prev_feat_count = ctrl.doc.features.len();
+            let mut cmd = PendingFeatureCmd::start(PendingFeatureType::SheetMetal, None, &[], &[]);
+            if let FeatureKind::SheetMetal { ref mut part } = cmd.kind {
+                part.params.thickness_mm = 0.0;
+            }
+            cmd.mark_dirty();
+            let _ = cmd.update_preview_if_needed(
+                &ctrl.doc,
+                &ctrl.resolved_planes,
+                ctrl.solid.as_ref(),
+                Some(&ctrl.mesh),
+            );
+            assert!(
+                cmd.preview_error.is_some(),
+                "Invalid thickness=0.0 SheetMetal must populate preview_error"
+            );
+            assert!(
+                cmd.current_preview_mesh_if_fresh().is_none(),
+                "Invalid SheetMetal must clear fresh preview mesh"
+            );
+
+            let mut pending = Some(cmd);
+            let ctx = egui::Context::default();
+            let out = ctx.run(base_input(0.0), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = draw_property_manager_contents(
+                        ui,
+                        &mut ctrl,
+                        &mut pending,
+                        None,
+                        &selection,
+                        &mut section,
+                    );
+                });
+            });
+            let rendered = collect_colored_texts_and_rects(&out);
+            assert!(
+                rendered
+                    .iter()
+                    .any(|(t, c, _)| *c == tk.accent_primary && t.contains("Blech ungültig")),
+                "Case A (thickness=0): red 'Blech ungültig' error must be painted: {rendered:?}"
+            );
+            assert_no_green_valid(&rendered, &tk, "Case A (thickness=0)");
+
+            // Clicking disabled OK button must emit PropertyAction::None
+            let ok_rect = rendered
+                .iter()
+                .find(|(t, _, _)| t == "OK")
+                .expect("OK button rendered")
+                .2;
+            let mut click_act = PropertyAction::None;
+            let _ = ctx.run(click_input(ok_rect.center(), 0.1), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    click_act = draw_property_manager_contents(
+                        ui,
+                        &mut ctrl,
+                        &mut pending,
+                        None,
+                        &selection,
+                        &mut section,
+                    );
+                });
+            });
+            assert!(
+                matches!(click_act, PropertyAction::None),
+                "Clicking disabled OK on invalid SheetMetal must NOT commit"
+            );
+
+            let cmd_back = pending.take().expect("pending cmd still active");
+            assert!(
+                cmd_back.commit(&mut ctrl).is_err(),
+                "commit() on invalid SheetMetal (thickness=0) must return Err"
+            );
+            assert_eq!(ctrl.doc.features.len(), prev_feat_count);
+            assert!(!ctrl.undo.can_undo());
+        }
+
+        // Case A2: Valid preview first, THEN mutated into colliding flanges even BEFORE update_preview
+        {
+            let mut ctrl = DocumentController::new(PartDocument::empty("SheetCollide"));
+            let mut cmd = PendingFeatureCmd::start(PendingFeatureType::SheetMetal, None, &[], &[]);
+            let _ = cmd.update_preview_if_needed(&ctrl.doc, &ctrl.resolved_planes, None, None);
+            assert!(cmd.current_preview_mesh_if_fresh().is_some());
+
+            // Invalidate via colliding opposite inward-leaning flanges (> 90 deg)
+            if let FeatureKind::SheetMetal { ref mut part } = cmd.kind {
+                for fl in &mut part.flanges {
+                    fl.angle_deg = 150.0;
+                    fl.length_mm = 90.0;
+                }
+            }
+            assert!(
+                match &cmd.kind {
+                    FeatureKind::SheetMetal { part } => compute_flat_pattern(part).is_err(),
+                    _ => false,
+                },
+                "colliding flanges must fail compute_flat_pattern"
+            );
+
+            let mut pending = Some(cmd);
+            let ctx = egui::Context::default();
+            let out = ctx.run(base_input(0.0), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = draw_property_manager_contents(
+                        ui,
+                        &mut ctrl,
+                        &mut pending,
+                        None,
+                        &selection,
+                        &mut section,
+                    );
+                });
+            });
+            let rendered = collect_colored_texts_and_rects(&out);
+            assert!(
+                rendered
+                    .iter()
+                    .any(|(t, c, _)| *c == tk.accent_primary && t.contains("Blech ungültig")),
+                "Case A2 (colliding flanges): red 'Blech ungültig' error must be painted even before update_preview: {rendered:?}"
+            );
+            assert_no_green_valid(&rendered, &tk, "Case A2 (colliding flanges)");
+
+            let cmd_back = pending.take().expect("pending cmd");
+            assert!(
+                cmd_back.commit(&mut ctrl).is_err(),
+                "commit() on colliding-flange SheetMetal must return Err"
+            );
+        }
+
+        // Case A3: Existing SheetMetal feature mutated invalid -> DXF export button disabled & red error shown
+        {
+            let mut doc = PartDocument::empty("ExistingInvalidSheet");
+            let mut bad_part = hainbuch_core::SheetMetalPart::sample_bracket();
+            bad_part.params.thickness_mm = 0.0;
+            let sm_fid = doc.add_sheet_metal("UngueltigesBlech", bad_part);
+            let mut ctrl = DocumentController::new(doc);
+            let mut pending: Option<PendingFeatureCmd> = None;
+            let ctx = egui::Context::default();
+            let out = ctx.run(base_input(0.0), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = draw_property_manager_contents(
+                        ui,
+                        &mut ctrl,
+                        &mut pending,
+                        Some(sm_fid),
+                        &selection,
+                        &mut section,
+                    );
+                });
+            });
+            let rendered = collect_colored_texts_and_rects(&out);
+            assert!(
+                rendered
+                    .iter()
+                    .any(|(t, c, _)| *c == tk.accent_primary && t.contains("Blech ungültig")),
+                "Case A3 (existing invalid SheetMetal): red 'Blech ungültig' frame must be painted"
+            );
+            assert_no_green_valid(&rendered, &tk, "Case A3 (existing invalid SheetMetal)");
+            let dxf_rect = rendered
+                .iter()
+                .find(|(t, _, _)| t == "Abwicklung DXF exportieren...")
+                .expect("DXF export button rendered")
+                .2;
+            let mut dxf_act = PropertyAction::None;
+            let _ = ctx.run(click_input(dxf_rect.center(), 0.1), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    dxf_act = draw_property_manager_contents(
+                        ui,
+                        &mut ctrl,
+                        &mut pending,
+                        Some(sm_fid),
+                        &selection,
+                        &mut section,
+                    );
+                });
+            });
+            assert!(
+                matches!(dxf_act, PropertyAction::None),
+                "Clicking disabled DXF export button on invalid SheetMetal must NOT trigger export"
+            );
+        }
+
+        // -----------------------------------------------------------------
+        // Case B: SheetEdgeFlange & SheetUnfold on sample_hainbuch_flange()
+        //         (solid clamping flange with NO prior sheet-metal base!)
+        // -----------------------------------------------------------------
+        for (case_name, kind) in [
+            (
+                "Case B1 (SheetEdgeFlange on solid flange)",
+                FeatureKind::SheetEdgeFlange {
+                    flange: EdgeFlangeSpec {
+                        edge: FlangeEdge::PosX,
+                        length_mm: 25.0,
+                        angle_deg: 90.0,
+                        direction: BendDirection::Up,
+                        bend_radius_mm: None,
+                        relief_width_mm: None,
+                        relief_depth_mm: None,
+                    },
+                },
+            ),
+            (
+                "Case B2 (SheetUnfold on solid flange)",
+                FeatureKind::SheetUnfold { unfolded: true },
+            ),
+        ] {
+            let mut ctrl = DocumentController::new(PartDocument::sample_hainbuch_flange());
+            let prev_feat_count = ctrl.doc.features.len();
+            let mut cmd = PendingFeatureCmd::start(PendingFeatureType::SheetMetal, None, &[], &[]);
+            cmd.name = case_name.to_string();
+            cmd.kind = kind;
+            cmd.mark_dirty();
+
+            let _ = cmd.update_preview_if_needed(
+                &ctrl.doc,
+                &ctrl.resolved_planes,
+                ctrl.solid.as_ref(),
+                Some(&ctrl.mesh),
+            );
+            assert!(
+                cmd.preview_error.is_some(),
+                "{case_name}: preview_error must be Some when no prior sheet-metal base exists"
+            );
+            assert!(
+                cmd.current_preview_mesh_if_fresh().is_none(),
+                "{case_name}: preview_mesh must be None (never reuse solid flange mesh as valid preview!)"
+            );
+
+            let mut pending = Some(cmd);
+            let ctx = egui::Context::default();
+            let out = ctx.run(base_input(0.0), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = draw_property_manager_contents(
+                        ui,
+                        &mut ctrl,
+                        &mut pending,
+                        None,
+                        &selection,
+                        &mut section,
+                    );
+                });
+            });
+            let rendered = collect_colored_texts_and_rects(&out);
+            assert!(
+                rendered
+                    .iter()
+                    .any(|(t, c, _)| *c == tk.accent_primary && t.contains("Blech ungültig")),
+                "{case_name}: red 'Blech ungültig' error must be painted: {rendered:?}"
+            );
+            assert_no_green_valid(&rendered, &tk, case_name);
+
+            let ok_rect = rendered
+                .iter()
+                .find(|(t, _, _)| t == "OK")
+                .expect("OK button rendered")
+                .2;
+            let mut ok_act = PropertyAction::None;
+            let _ = ctx.run(click_input(ok_rect.center(), 0.1), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ok_act = draw_property_manager_contents(
+                        ui,
+                        &mut ctrl,
+                        &mut pending,
+                        None,
+                        &selection,
+                        &mut section,
+                    );
+                });
+            });
+            assert!(
+                matches!(ok_act, PropertyAction::None),
+                "{case_name}: clicking disabled OK must NOT emit CommitPendingFeature"
+            );
+
+            let cmd_back = pending.take().expect("pending cmd");
+            assert!(
+                cmd_back.commit(&mut ctrl).is_err(),
+                "{case_name}: commit() must return Err"
+            );
+            assert_eq!(ctrl.doc.features.len(), prev_feat_count);
+            assert!(!ctrl.undo.can_undo());
+        }
+
+        // -----------------------------------------------------------------
+        // Case C (Positive Control): Valid SheetMetalPart::sample_bracket()
+        // -----------------------------------------------------------------
+        {
+            let mut ctrl = DocumentController::new(PartDocument::empty("ValidSheetControl"));
+            let mut cmd = PendingFeatureCmd::start(PendingFeatureType::SheetMetal, None, &[], &[]);
+            assert!(
+                match &cmd.kind {
+                    FeatureKind::SheetMetal { part } => compute_flat_pattern(part).is_ok(),
+                    _ => false,
+                },
+                "sample_bracket() must produce Ok flat pattern"
+            );
+            let _ = cmd.update_preview_if_needed(&ctrl.doc, &ctrl.resolved_planes, None, None);
+            assert!(
+                cmd.preview_error.is_none(),
+                "Valid sample_bracket must have no preview_error: {:?}",
+                cmd.preview_error
+            );
+            assert!(
+                cmd.current_preview_mesh_if_fresh().is_some(),
+                "Valid sample_bracket must produce fresh 3D preview mesh"
+            );
+
+            let mut pending = Some(cmd);
+            let ctx = egui::Context::default();
+            let out = ctx.run(base_input(0.0), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = draw_property_manager_contents(
+                        ui,
+                        &mut ctrl,
+                        &mut pending,
+                        None,
+                        &selection,
+                        &mut section,
+                    );
+                });
+            });
+            let rendered = collect_colored_texts_and_rects(&out);
+            assert!(
+                rendered.iter().any(|(t, c, _)| {
+                    *c == tk.accent_success && t == "OK: 3D-Vorschau gueltig - bereit fuer OK"
+                }),
+                "Case C (valid sample_bracket): green 'OK: 3D-Vorschau gueltig - bereit fuer OK' must be painted: {rendered:?}"
+            );
+
+            let cmd_back = pending.take().expect("pending cmd");
+            let fid = cmd_back
+                .commit(&mut ctrl)
+                .expect("valid sample_bracket commit must succeed");
+            assert!(ctrl.doc.feature(fid).is_some());
+            assert!(ctrl.solid.is_some());
+        }
     }
 }

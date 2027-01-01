@@ -4,19 +4,21 @@
 //! - Interactive 1-click placement of ISO Datum tags (A, B, C...)
 //! - Editable Title Block + Auto-Update on 3D changes + SHA-256 chained manufacturing sign-off + SVG/PDF/DXF export
 
-use crate::ui::theme::{active_theme_tokens, CAD_BLUE, CAD_MUTED, CAD_NAVY, HAINBUCH_RED};
+use crate::ui::theme::{
+    active_theme_tokens, ThemeTokens, CAD_BLUE, CAD_MUTED, CAD_NAVY, HAINBUCH_RED,
+};
 use crate::workspaces::sanitize_ui_text;
 use egui::{Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use hainbuch_core::assembly::{AssemblyBuildOutput, AssemblyDocument};
 use hainbuch_core::drawing::{
     compute_assembly_drawing_state_identity, compute_drawing_state_identity,
-    evaluate_drawing_freshness, generate_assembly_drawing, generate_drawing_with_tnp,
-    partition_model_vs_drawing_pmi, AssociativeDimTarget, AuxiliaryViewSpec, BrokenViewSpec,
-    DatumTag, DetailViewSpec, DrawingApprovalChecklist, DrawingDocument, DrawingExportFormat,
-    DrawingExportPolicy, DrawingExportReceipt, DrawingFreshnessReport, DrawingOutput,
-    DrawingSheetSpec, DrawingStateIdentity, GdtCallout, GdtSymbol, ManualDimension,
-    ManualDimensionKind, OffsetSectionSpec, SheetOrientation, SheetSize, WeldSymbolCallout,
-    WeldSymbolKind, STALE_DRAFT_BANNER_TEXT,
+    current_local_date_iso, evaluate_drawing_freshness, generate_assembly_drawing,
+    generate_drawing_with_tnp, partition_model_vs_drawing_pmi, AssociativeDimTarget,
+    AuxiliaryViewSpec, BrokenViewSpec, DatumTag, DetailViewSpec, DrawingApprovalChecklist,
+    DrawingDocument, DrawingExportFormat, DrawingExportPolicy, DrawingExportReceipt,
+    DrawingFreshnessReport, DrawingOutput, DrawingSheetSpec, DrawingStateIdentity, GdtCallout,
+    GdtSymbol, ManualDimension, ManualDimensionKind, OffsetSectionSpec, SheetOrientation,
+    SheetSize, WeldSymbolCallout, WeldSymbolKind, STALE_DRAFT_BANNER_TEXT,
 };
 use hainbuch_core::metrology::{BrepMetrologyReport, MetrologyStatus};
 use hainbuch_core::tnp::TnpRegistry;
@@ -96,8 +98,9 @@ pub struct DrawingWorkspaceState {
     pub dim_first_pt_mm: Option<[f64; 2]>,
     pub datum_letter: String,
     pub sheet_zoom: f32,
-    /// Toggle for the right-hand Drawing Inspector side panel (default `true` so controls remain
-    /// immediately accessible; collapsing yields maximum ISO sheet viewport area).
+    /// Toggle for the right-hand Drawing Inspector side panel (default `false` so opening the
+    /// Drawing workspace gives the 2D ISO sheet 100% of the central pane width immediately;
+    /// toggled via the `"Inspektor"` button in the top bar).
     pub show_inspector: bool,
     /// Last rendered ISO paper sheet rect in screen pixels (for auto-fit verification & tests).
     #[allow(dead_code)]
@@ -119,6 +122,11 @@ pub struct DrawingWorkspaceState {
     pub drw_date_iso: String,
     pub drw_note: String,
     pub drw_checklist: DrawingApprovalChecklist,
+    /// `true` once the user explicitly edits the date or loads a saved `.hcdrw`/`.hcproj` with
+    /// a non-empty date; when `false`, fresh drawings automatically refresh to today's local date.
+    pub date_iso_custom: bool,
+    /// Snapshot of the last auto-assigned local calendar date (`YYYY-MM-DD`) for midnight rollover.
+    auto_date_iso_snapshot: String,
 
     pub last_freshness: Option<DrawingFreshnessReport>,
     pub last_live_identity: Option<DrawingStateIdentity>,
@@ -139,8 +147,13 @@ pub struct DrawingWorkspaceState {
 
 impl Default for DrawingWorkspaceState {
     fn default() -> Self {
-        let drawing_cfg = DrawingDocument::default();
-        let drw_date_iso = drawing_cfg.date_iso.clone();
+        let today = current_local_date_iso();
+        let drawing_cfg = DrawingDocument {
+            sheet_size: SheetSize::A3Landscape,
+            date_iso: today.clone(),
+            ..DrawingDocument::default()
+        };
+        let drw_date_iso = today.clone();
         Self {
             source_mode: DrawingSourceMode::ActivePart,
             drawing_cfg,
@@ -155,7 +168,7 @@ impl Default for DrawingWorkspaceState {
             dim_first_pt_mm: None,
             datum_letter: "A".into(),
             sheet_zoom: 1.0,
-            show_inspector: true,
+            show_inspector: false,
             last_rendered_sheet_rect: None,
             last_viewport_rect: None,
             new_gdt_sym: GdtSymbol::Flatness,
@@ -171,6 +184,8 @@ impl Default for DrawingWorkspaceState {
             drw_date_iso,
             drw_note: "Erstfreigabe".into(),
             drw_checklist: DrawingApprovalChecklist::default(),
+            date_iso_custom: false,
+            auto_date_iso_snapshot: today,
             last_freshness: None,
             last_live_identity: None,
             last_export_error: None,
@@ -181,6 +196,48 @@ impl Default for DrawingWorkspaceState {
             pmi_verification_scope: PmiVerificationScope::default(),
             engineering_verify_report: None,
         }
+    }
+}
+
+impl DrawingWorkspaceState {
+    /// Refreshes `drawing_cfg.date_iso` and `drw_date_iso` to today's local calendar date
+    /// whenever no saved/custom date was set (or when empty), so crossing midnight never leaves
+    /// yesterday's date in a fresh Title Block while preserving explicit user edits & saved `.hcdrw` dates.
+    pub fn refresh_auto_local_date_if_unmodified(&mut self) {
+        if self.drawing_cfg.approval.is_some() {
+            return;
+        }
+        let today = current_local_date_iso();
+        let cfg_empty = self.drawing_cfg.date_iso.trim().is_empty();
+        let cfg_auto =
+            !self.date_iso_custom && self.drawing_cfg.date_iso == self.auto_date_iso_snapshot;
+        if cfg_empty || cfg_auto {
+            self.drawing_cfg.date_iso = today.clone();
+        }
+        let drw_empty = self.drw_date_iso.trim().is_empty();
+        let drw_auto = !self.date_iso_custom && self.drw_date_iso == self.auto_date_iso_snapshot;
+        if drw_empty || drw_auto {
+            self.drw_date_iso = today.clone();
+        }
+        if !self.date_iso_custom {
+            self.auto_date_iso_snapshot = today;
+        }
+    }
+
+    /// Installs a saved `.hcdrw`/`.hcproj` drawing configuration, preserving any non-empty saved
+    /// `date_iso` and populating today's local calendar date when empty.
+    pub fn load_saved_drawing_cfg(&mut self, mut cfg: DrawingDocument) {
+        if !cfg.date_iso.trim().is_empty() {
+            self.drw_date_iso = cfg.date_iso.clone();
+            self.date_iso_custom = true;
+        } else {
+            let today = current_local_date_iso();
+            cfg.date_iso = today.clone();
+            self.drw_date_iso = today.clone();
+            self.auto_date_iso_snapshot = today;
+            self.date_iso_custom = false;
+        }
+        self.drawing_cfg = cfg;
     }
 }
 
@@ -333,6 +390,47 @@ fn fit_sheet_text_px(
     }
 }
 
+/// Scales a proportional font cleanly down to `min_px` before resorting to ellipsis truncation
+/// so Title Block rows (`line1`, `line2` with `date_iso`, `line3` with material/mass) NEVER
+/// clip or truncate off the right/bottom edge at `1280×800`, `1024×768`, or `900×700`.
+fn fit_sheet_font_and_text_px(
+    painter: &egui::Painter,
+    text: &str,
+    preferred_px: f32,
+    min_px: f32,
+    color: Color32,
+    max_width_px: f32,
+    max_height_px: f32,
+) -> (FontId, String) {
+    let limit_w = max_width_px.max(12.0);
+    let limit_h = max_height_px.max(5.0);
+    let min_sz = min_px.min(limit_h * 0.85).max(4.0);
+    let mut sz = preferred_px.min(limit_h * 0.82).max(min_sz);
+    let mut font = FontId::proportional(sz);
+    let mut w = painter
+        .layout_no_wrap(text.to_string(), font.clone(), color)
+        .size()
+        .x;
+    if w > limit_w && sz > min_sz {
+        sz = (sz * (limit_w / w) * 0.96).clamp(min_sz, sz);
+        font = FontId::proportional(sz);
+        w = painter
+            .layout_no_wrap(text.to_string(), font.clone(), color)
+            .size()
+            .x;
+        while w > limit_w && sz > min_sz + 0.2 {
+            sz = (sz - 0.35).max(min_sz);
+            font = FontId::proportional(sz);
+            w = painter
+                .layout_no_wrap(text.to_string(), font.clone(), color)
+                .size()
+                .x;
+        }
+    }
+    let fitted = fit_sheet_text_px(painter, text, &font, color, limit_w);
+    (font, fitted)
+}
+
 /// Synchronously regenerates `state.drawing_out` against the authoritative live `PartDocument`,
 /// `BrepSolid`, `RenderMesh`, `MassProperties`, `TnpRegistry`, and `state.drawing_cfg`, updating
 /// `last_mesh_revision`, `last_live_identity`, and `last_freshness` atomically.
@@ -350,6 +448,7 @@ pub fn regenerate_drawing_for_state(
     let Some(s) = solid else {
         return Err("Kein gueltiger 3D-Volumenkoerper fuer HLR-Ableitung vorhanden".into());
     };
+    state.refresh_auto_local_date_if_unmodified();
     if state.drawing_cfg.title.trim().is_empty() {
         state.drawing_cfg.title = doc.name.clone();
     }
@@ -407,6 +506,7 @@ pub fn regenerate_assembly_drawing_for_state(
     asm: &AssemblyDocument,
     asm_out: &AssemblyBuildOutput,
 ) -> Result<DrawingFreshnessReport, String> {
+    state.refresh_auto_local_date_if_unmodified();
     state.drawing_cfg.title = asm.name.clone();
     state.drawing_cfg.bom_items = asm_out.bom.clone();
     let Some(out) = generate_assembly_drawing(&asm.name, asm_out, Some(&state.drawing_cfg)) else {
@@ -433,6 +533,52 @@ pub fn regenerate_assembly_drawing_for_state(
     state.last_freshness = Some(freshness.clone());
     state.last_export_error = None;
     Ok(freshness)
+}
+
+fn engineering_verify_banner_style(
+    ver_rep: &EngineeringVerificationReport,
+    tk: &ThemeTokens,
+) -> (Color32, Color32, &'static str) {
+    let release_ok = ver_rep.overall_verdict.is_pass()
+        && ver_rep.drawing_release_allowed
+        && ver_rep.unverified_drawing_only_gdt_count == 0
+        && ver_rep.material_status.is_verified();
+    if release_ok {
+        (
+            tk.success_bg,
+            tk.accent_success,
+            "ENGINEERING-VERIFIKATION: PASS | drawing_release_allowed=true",
+        )
+    } else if !ver_rep.material_status.is_verified() {
+        (
+            tk.error_bg,
+            tk.accent_primary,
+            "ENGINEERING-VERIFIKATION: NOT_VERIFIED — Material: UNBEKANNT / nicht zugeordnet (drawing_release_allowed=false)",
+        )
+    } else if matches!(
+        ver_rep.overall_verdict,
+        OverallEngineeringVerdict::Fail | OverallEngineeringVerdict::ReleaseBlocked
+    ) {
+        (
+            tk.error_bg,
+            tk.accent_primary,
+            "ENGINEERING-VERIFIKATION: FAIL | drawing_release_allowed=false",
+        )
+    } else if ver_rep.pmi_verification_scope == PmiVerificationScope::ModelPmiOnlyConcept
+        && ver_rep.unverified_drawing_only_gdt_count > 0
+    {
+        (
+            tk.warning_bg,
+            tk.accent_warning,
+            "ENGINEERING-VERIFIKATION (KONZEPT / ModelPmiOnlyConcept): Zeichnungsfreigabe BLOCKIERT (drawing_release_allowed=false)",
+        )
+    } else {
+        (
+            tk.warning_bg,
+            tk.accent_warning,
+            "ENGINEERING-VERIFIKATION: NOT_VERIFIED | drawing_release_allowed=false",
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -477,6 +623,9 @@ pub fn ui_drawing(
         }
     } else if state.drawing_cfg.title.trim().is_empty() {
         state.drawing_cfg.title = doc.name.clone();
+    }
+    if state.drawing_out.is_none() || state.drawing_cfg.date_iso.trim().is_empty() {
+        state.refresh_auto_local_date_if_unmodified();
     }
 
     let compute_active_identity =
@@ -696,6 +845,28 @@ pub fn ui_drawing(
                     .small()
                     .strong(),
                 );
+                if !state.show_inspector && state.drawing_cfg.approval.is_none() {
+                    ui.colored_label(
+                        tk.accent_primary,
+                        RichText::new("Freigabe gesperrt: Werkstoff/Masse UNBEKANNT / N/A")
+                            .small()
+                            .strong(),
+                    );
+                }
+            }
+            if !state.show_inspector {
+                if let Some(ref reason) = state
+                    .drawing_out
+                    .as_ref()
+                    .and_then(|d| d.approval_invalidation_reason.as_ref())
+                {
+                    ui.colored_label(
+                        tk.accent_primary,
+                        RichText::new(format!("UNGUELTIG: {reason}"))
+                            .small()
+                            .strong(),
+                    );
+                }
             }
         } else if state.drawing_out.is_some() {
             ui.colored_label(
@@ -709,6 +880,13 @@ pub fn ui_drawing(
                 tk.text_muted,
                 RichText::new("Noch keine 2D-Zeichnung abgeleitet").small(),
             );
+        }
+        if !state.show_inspector {
+            if let Some(ref ver_rep) = state.engineering_verify_report {
+                let (_v_bg, v_col, v_title) = engineering_verify_banner_style(ver_rep, &tk);
+                ui.separator();
+                ui.colored_label(v_col, RichText::new(v_title).small().strong());
+            }
         }
     });
 
@@ -892,7 +1070,10 @@ pub fn ui_drawing(
             .changed();
         ui.separator();
         if ui
-            .selectable_label(state.show_inspector, "Inspektor")
+            .add(
+                egui::Button::new(RichText::new("Inspektor").small().strong())
+                    .selected(state.show_inspector),
+            )
             .on_hover_text(
                 "Rechten Zeichnungs-Inspektor (Freigabe, GD&T, Werkzeuge) ein-/ausblenden",
             )
@@ -935,7 +1116,7 @@ pub fn ui_drawing(
                                     .strong()
                                     .color(Color32::WHITE),
                             )
-                            .fill(HAINBUCH_RED),
+                            .fill(tk.selection_fill),
                         )
                         .clicked()
                 {
@@ -1234,13 +1415,18 @@ pub fn ui_drawing(
                                                         .hint_text("Pruefer")
                                                         .desired_width(110.0),
                                                     );
-                                                    ui.add(
-                                                        egui::TextEdit::singleline(
-                                                            &mut state.drw_date_iso,
+                                                    if ui
+                                                        .add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut state.drw_date_iso,
+                                                            )
+                                                            .hint_text("YYYY-MM-DD")
+                                                            .desired_width(82.0),
                                                         )
-                                                        .hint_text("YYYY-MM-DD")
-                                                        .desired_width(82.0),
-                                                    );
+                                                        .changed()
+                                                    {
+                                                        state.date_iso_custom = true;
+                                                    }
                                                 });
                                                 if !is_valid_now_pre {
                                                     if ui
@@ -1644,53 +1830,10 @@ pub fn ui_drawing(
                                                             true,
                                                         );
                                                     }
-                                                    let release_ok = ver_rep
-                                                        .overall_verdict
-                                                        .is_pass()
-                                                        && ver_rep.drawing_release_allowed
-                                                        && ver_rep
-                                                            .unverified_drawing_only_gdt_count
-                                                            == 0
-                                                        && ver_rep.material_status.is_verified();
-                                                    let (v_bg, v_col, v_title) = if release_ok {
-                                                        (
-                                                            tk.success_bg,
-                                                            tk.accent_success,
-                                                            "ENGINEERING-VERIFIKATION: PASS | drawing_release_allowed=true",
-                                                        )
-                                                    } else if !ver_rep.material_status.is_verified() {
-                                                        (
-                                                            tk.error_bg,
-                                                            tk.accent_primary,
-                                                            "ENGINEERING-VERIFIKATION: NOT_VERIFIED — Material: UNBEKANNT / nicht zugeordnet (drawing_release_allowed=false)",
-                                                        )
-                                                    } else if matches!(
-                                                        ver_rep.overall_verdict,
-                                                        OverallEngineeringVerdict::Fail
-                                                            | OverallEngineeringVerdict::ReleaseBlocked
-                                                    ) {
-                                                        (
-                                                            tk.error_bg,
-                                                            tk.accent_primary,
-                                                            "ENGINEERING-VERIFIKATION: FAIL | drawing_release_allowed=false",
-                                                        )
-                                                    } else if ver_rep.pmi_verification_scope
-                                                        == PmiVerificationScope::ModelPmiOnlyConcept
-                                                        && ver_rep.unverified_drawing_only_gdt_count
-                                                            > 0
-                                                    {
-                                                        (
-                                                            tk.warning_bg,
-                                                            tk.accent_warning,
-                                                            "ENGINEERING-VERIFIKATION (KONZEPT / ModelPmiOnlyConcept): Zeichnungsfreigabe BLOCKIERT (drawing_release_allowed=false)",
-                                                        )
-                                                    } else {
-                                                        (
-                                                            tk.warning_bg,
-                                                            tk.accent_warning,
-                                                            "ENGINEERING-VERIFIKATION: NOT_VERIFIED | drawing_release_allowed=false",
-                                                        )
-                                                    };
+                                                    let (v_bg, v_col, v_title) =
+                                                        engineering_verify_banner_style(
+                                                            ver_rep, &tk,
+                                                        );
                                                     let model_eval = ver_rep
                                                         .gdt_metrology
                                                         .as_ref()
@@ -3817,19 +3960,26 @@ pub fn ui_drawing(
                                             tb_div,
                                         );
 
-                                        let tb_max_w = (tb.width() - 10.0).max(20.0);
-                                        let tb_font_title = sheet_font(2.9, 7.5, 9.8);
-                                        let tb_font_meta = sheet_font(2.5, 7.0, 8.8);
-                                        let line1 = fit_sheet_text_px(
+                                        let tb_max_w = (tb.width() - 8.0).max(20.0);
+                                        let row1_h = (row1_y - tb.top()).max(6.0);
+                                        let row2_h = (row2_y - row1_y).max(6.0);
+                                        let row3_h = (tb.bottom() - row2_y).max(6.0);
+                                        let title_pref_px = (2.9 * px_per_mm).clamp(7.0, 9.8);
+                                        let meta_pref_px = (2.5 * px_per_mm).clamp(6.4, 8.8);
+
+                                        let raw_line1 = format!("HAINBUCH | {}", drw.config.title);
+                                        let (tb_font_title, line1) = fit_sheet_font_and_text_px(
                                             &tb_painter,
-                                            &format!("HAINBUCH | {}", drw.config.title),
-                                            &tb_font_title,
+                                            &raw_line1,
+                                            title_pref_px,
+                                            4.5,
                                             HAINBUCH_RED,
                                             tb_max_w,
+                                            row1_h - 1.5,
                                         );
                                         tb_painter.text(
                                             Pos2::new(
-                                                tb.left() + 5.0,
+                                                tb.left() + 4.0,
                                                 0.5 * (tb.top() + row1_y),
                                             ),
                                             egui::Align2::LEFT_CENTER,
@@ -3838,26 +3988,34 @@ pub fn ui_drawing(
                                             HAINBUCH_RED,
                                         );
 
-                                        let line2 = fit_sheet_text_px(
+                                        let tb_date_iso = if drw.config.date_iso.trim().is_empty() {
+                                            current_local_date_iso()
+                                        } else {
+                                            drw.config.date_iso.trim().to_string()
+                                        };
+                                        let raw_line2 = format!(
+                                            "{} | Rev. {} | M {} | {} | {} | {}",
+                                            drw.config.part_number,
+                                            drw.config.revision,
+                                            drw.scale_label,
+                                            drw.config.general_tolerance,
+                                            drw.config.surface_finish,
+                                            tb_date_iso,
+                                        );
+                                        let (tb_font_meta2, line2) = fit_sheet_font_and_text_px(
                                             &tb_painter,
-                                            &format!(
-                                                "{} | Rev. {} | M {} | {} | {} | {}",
-                                                drw.config.part_number,
-                                                drw.config.revision,
-                                                drw.scale_label,
-                                                drw.config.general_tolerance,
-                                                drw.config.surface_finish,
-                                                drw.config.date_iso,
-                                            ),
-                                            &tb_font_meta,
+                                            &raw_line2,
+                                            meta_pref_px,
+                                            4.2,
                                             CAD_NAVY,
                                             tb_max_w,
+                                            row2_h - 1.5,
                                         );
                                         tb_painter.text(
-                                            Pos2::new(tb.left() + 5.0, 0.5 * (row1_y + row2_y)),
+                                            Pos2::new(tb.left() + 4.0, 0.5 * (row1_y + row2_y)),
                                             egui::Align2::LEFT_CENTER,
                                             line2,
-                                            tb_font_meta.clone(),
+                                            tb_font_meta2,
                                             CAD_NAVY,
                                         );
 
@@ -3884,23 +4042,26 @@ pub fn ui_drawing(
                                                     },
                                                 )
                                             };
-                                        let line3 = fit_sheet_text_px(
+                                        let raw_line3 = format!(
+                                            "Werkstoff: {tb_mat_txt} | Masse: {tb_mass_txt}"
+                                        );
+                                        let (tb_font_meta3, line3) = fit_sheet_font_and_text_px(
                                             &tb_painter,
-                                            &format!(
-                                                "Werkstoff: {tb_mat_txt} | Masse: {tb_mass_txt}"
-                                            ),
-                                            &tb_font_meta,
+                                            &raw_line3,
+                                            meta_pref_px,
+                                            4.2,
                                             tb_mass_col,
                                             tb_max_w,
+                                            row3_h - 1.5,
                                         );
                                         tb_painter.text(
                                             Pos2::new(
-                                                tb.left() + 5.0,
+                                                tb.left() + 4.0,
                                                 0.5 * (row2_y + tb.bottom()),
                                             ),
                                             egui::Align2::LEFT_CENTER,
                                             line3,
-                                            tb_font_meta,
+                                            tb_font_meta3,
                                             tb_mass_col,
                                         );
                                     };
@@ -3908,6 +4069,7 @@ pub fn ui_drawing(
                                 if fits_without_scroll {
                                     let (outer_rect, _) =
                                         ui.allocate_exact_size(vp_avail, Sense::hover());
+                                    state.last_viewport_rect = Some(outer_rect);
                                     let sheet_rect = Rect::from_center_size(
                                         outer_rect.center(),
                                         Vec2::new(draw_w, draw_h),
@@ -5518,5 +5680,209 @@ mod tests {
                 .any(|(t, _)| t.contains("M12×") || t.contains("M12x")),
             "Smooth flange sheet must NEVER fabricate M12 thread labels: {sheet_texts_s:?}"
         );
+    }
+
+    #[test]
+    fn c19c9_bug5_drawing_defaults_a3_large_unclipped_and_uses_local_date() {
+        use crate::ui::theme::{apply_hainbuch_theme_mode, ThemeMode};
+
+        fn collect_texts_and_rects(out: &egui::FullOutput) -> Vec<(String, Rect, Color32)> {
+            fn walk(shape: &egui::Shape, acc: &mut Vec<(String, Rect, Color32)>) {
+                match shape {
+                    egui::Shape::Text(ts) => {
+                        let rect = ts.galley.rect.translate(ts.pos.to_vec2());
+                        let col = ts
+                            .galley
+                            .job
+                            .sections
+                            .first()
+                            .map(|s| s.format.color)
+                            .unwrap_or(ts.fallback_color);
+                        acc.push((ts.galley.text().to_string(), rect, col));
+                    }
+                    egui::Shape::Vec(list) => {
+                        for s in list {
+                            walk(s, acc);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut acc = Vec::new();
+            for clipped in &out.shapes {
+                walk(&clipped.shape, &mut acc);
+            }
+            acc
+        }
+
+        let today = current_local_date_iso();
+
+        // 1. Default DrawingWorkspaceState uses A3Landscape, show_inspector == false, and local date
+        let def_state = DrawingWorkspaceState::default();
+        assert_eq!(def_state.drawing_cfg.sheet_size, SheetSize::A3Landscape);
+        assert!(
+            !def_state.show_inspector,
+            "DrawingWorkspaceState::default() must collapse inspector by default for full sheet width"
+        );
+        assert_eq!(def_state.drawing_cfg.date_iso, today);
+        assert_eq!(def_state.drw_date_iso, today);
+
+        // 2. Midnight rollover refreshes untouched auto date, while preserving custom & saved dates
+        let mut rollover_state = DrawingWorkspaceState {
+            auto_date_iso_snapshot: "2026-12-31".into(),
+            drw_date_iso: "2026-12-31".into(),
+            ..DrawingWorkspaceState::default()
+        };
+        rollover_state.drawing_cfg.date_iso = "2026-12-31".into();
+        rollover_state.refresh_auto_local_date_if_unmodified();
+        assert_eq!(
+            rollover_state.drawing_cfg.date_iso, today,
+            "Fresh drawing must refresh untouched auto date across midnight"
+        );
+        assert_eq!(rollover_state.drw_date_iso, today);
+
+        // Saved .hcdrw custom date is preserved verbatim
+        let saved_cfg = DrawingDocument {
+            date_iso: "2025-07-14".into(),
+            ..DrawingDocument::default()
+        };
+        rollover_state.load_saved_drawing_cfg(saved_cfg);
+        rollover_state.refresh_auto_local_date_if_unmodified();
+        assert_eq!(
+            rollover_state.drawing_cfg.date_iso, "2025-07-14",
+            "Saved .hcdrw custom date must be preserved"
+        );
+        assert_eq!(rollover_state.drw_date_iso, "2025-07-14");
+
+        // 3. Render real DN110 flange at 1280x800, 1024x768, and 900x700 (both Light & Dark!)
+        let flange_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/spannflansch_dn110.hcad");
+        let doc = if flange_path.is_file() {
+            let raw = std::fs::read_to_string(&flange_path).expect("read dn110");
+            serde_json::from_str::<PartDocument>(&raw).expect("parse dn110")
+        } else {
+            PartDocument::sample_hainbuch_flange()
+        };
+        let out_part = doc.rebuild(0.35);
+        assert!(out_part.solid.is_some());
+
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            for (w, h) in [
+                (1280.0_f32, 800.0_f32),
+                (1024.0_f32, 768.0_f32),
+                (900.0_f32, 700.0_f32),
+            ] {
+                let ctx = egui::Context::default();
+                apply_hainbuch_theme_mode(&ctx, mode);
+                let mut state = DrawingWorkspaceState::default();
+                let mut toast = String::new();
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                    ..Default::default()
+                };
+                let mut frame_out = Default::default();
+                for _ in 0..2 {
+                    frame_out = ctx.run(raw.clone(), |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let _ = ui_drawing(
+                                &mut state,
+                                ui,
+                                &doc,
+                                out_part.solid.as_ref(),
+                                false,
+                                &out_part.mesh,
+                                1,
+                                &out_part.mass_props,
+                                out_part.mass_grams,
+                                None,
+                                None,
+                                None,
+                                false,
+                                None,
+                                &mut toast,
+                            );
+                        });
+                    });
+                }
+
+                let drw = state.drawing_out.as_ref().expect("drawing_out");
+                assert_eq!(
+                    drw.scale_label, "1:1",
+                    "DN110 on default A3Landscape with BOHRUNGSTABELLE must render at crisp 1:1 scale (got {})",
+                    drw.scale_label
+                );
+
+                let vp = state.last_viewport_rect.expect("vp_rect");
+                let rect = state.last_rendered_sheet_rect.expect("sheet_rect");
+                assert!(
+                    rect.min.x >= vp.min.x - 0.5
+                        && rect.max.x <= vp.max.x + 0.5
+                        && rect.min.y >= vp.min.y - 0.5
+                        && rect.max.y <= vp.max.y + 0.5,
+                    "Sheet clipped at {w}x{h} ({mode:?}): rect={rect:?}, vp={vp:?}"
+                );
+                let fill_x = rect.width() / vp.width().max(1.0);
+                let fill_y = rect.height() / vp.height().max(1.0);
+                let limiting_fill = fill_x.max(fill_y);
+                assert!(
+                    limiting_fill >= 0.88,
+                    "Sheet must fill >= 88% of limiting viewport axis at {w}x{h} ({mode:?}): fill_x={fill_x:.3}, fill_y={fill_y:.3}"
+                );
+
+                // Compute Title Block pixel rect and verify line1, line2 (with exact local date),
+                // and line3 are painted inside the title block box without clipping or truncation!
+                let bounds = hainbuch_core::drawing::compute_drawing_layout_bounds(drw);
+                let tb_sr = bounds.title_block;
+                let tb_px = Rect::from_min_max(
+                    Pos2::new(
+                        rect.min.x + (tb_sr.x_min / drw.sheet_width_mm) as f32 * rect.width(),
+                        rect.min.y + (tb_sr.y_min / drw.sheet_height_mm) as f32 * rect.height(),
+                    ),
+                    Pos2::new(
+                        rect.min.x + (tb_sr.x_max / drw.sheet_width_mm) as f32 * rect.width(),
+                        rect.min.y + (tb_sr.y_max / drw.sheet_height_mm) as f32 * rect.height(),
+                    ),
+                );
+                let texts = collect_texts_and_rects(&frame_out);
+                assert!(
+                    texts.iter().any(|(t, _, _)| t == "Inspektor"),
+                    "Top bar must display clear 'Inspektor' toggle button at {w}x{h}"
+                );
+                let mut saw_line1 = false;
+                let mut saw_line2_date = false;
+                let mut saw_line3_mat = false;
+                for (t, r, col) in &texts {
+                    let on_sheet = r.center().x >= rect.min.x
+                        && r.center().x <= rect.max.x
+                        && r.center().y >= rect.min.y
+                        && r.center().y <= rect.max.y;
+                    if mode == ThemeMode::Dark && !on_sheet {
+                        assert_ne!(
+                            *col, CAD_NAVY,
+                            "Dark mode Drawing chrome must NEVER paint CAD_NAVY text: '{t}'"
+                        );
+                    }
+                    if on_sheet && tb_px.contains(r.center()) {
+                        assert!(
+                            r.right() <= tb_px.right() + 0.5 && r.bottom() <= tb_px.bottom() + 0.5,
+                            "Title block text '{t}' clipped at {w}x{h} ({mode:?}): r={r:?}, tb={tb_px:?}"
+                        );
+                        if t.contains("HAINBUCH |") {
+                            saw_line1 = true;
+                        }
+                        if t.contains(&today) && t.contains("M 1:1") {
+                            saw_line2_date = true;
+                        }
+                        if t.contains("Werkstoff:") && t.contains("Masse:") {
+                            saw_line3_mat = true;
+                        }
+                    }
+                }
+                assert!(
+                    saw_line1 && saw_line2_date && saw_line3_mat,
+                    "Title block missing unclipped line1/line2(date={today})/line3 at {w}x{h} ({mode:?}): tb={tb_px:?}, texts={texts:?}"
+                );
+            }
+        }
     }
 }

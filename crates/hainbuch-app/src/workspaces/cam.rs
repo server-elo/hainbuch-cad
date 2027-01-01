@@ -3,7 +3,7 @@
 //! - Toolpath Operations Tree, Tool Library overview & 3D Interactive Toolpath Preview
 //! - Continuous Swept-Capsule Cutter/Holder/Fixture Safety Diagnostics + Unverified Draft Guard
 
-use crate::ui::theme::{CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_NAVY, HAINBUCH_RED};
+use crate::ui::theme::{active_theme_tokens, ThemeMode};
 use crate::viewport::OrbitCamera;
 use crate::workspaces::sanitize_ui_text;
 use egui::{Color32, FontId, Pos2, RichText, Sense, Stroke, Vec2};
@@ -326,11 +326,12 @@ pub fn ui_cam(
     let mut verdict = state.sync_freshness(live_identity.as_ref());
     let mut cfg_mutated = false;
 
+    let tk = active_theme_tokens();
     ui.heading(
         RichText::new(
             "CAM / CNC-Fertigung, Spannmittel & Werkzeugweg-Vorschau (Offline-Vorpruefung)",
         )
-        .color(HAINBUCH_RED),
+        .color(tk.accent_primary),
     );
 
     // Row 1: Postprocessor, Stock, Operations, Generate & Fail-Closed Export Controls
@@ -467,7 +468,7 @@ pub fn ui_cam(
                 .button(
                     RichText::new("Im 3D-Viewport anzeigen")
                         .strong()
-                        .color(CAD_BLUE),
+                        .color(tk.accent_info),
                 )
                 .clicked()
             {
@@ -527,12 +528,12 @@ pub fn ui_cam(
     // Fail-Closed Export Safety & Freshness Banner (red whenever blocked, never falsely green!)
     if solid.is_none() || geometry_stale {
         let frame = egui::Frame::NONE
-            .fill(Color32::from_rgb(254, 242, 242))
-            .stroke(Stroke::new(1.5_f32, HAINBUCH_RED))
+            .fill(tk.error_bg)
+            .stroke(Stroke::new(1.5_f32, tk.accent_primary))
             .inner_margin(egui::Margin::symmetric(8, 6));
         frame.show(ui, |ui| {
             ui.colored_label(
-                HAINBUCH_RED,
+                tk.accent_primary,
                 RichText::new("KEIN GUELTIGER 3D-KOERPER - CAM-EXPORT GESPERRT").strong(),
             );
         });
@@ -547,39 +548,44 @@ pub fn ui_cam(
                 })
                 .unwrap_or_default();
             let frame = egui::Frame::NONE
-                .fill(Color32::from_rgb(240, 253, 244))
-                .stroke(Stroke::new(1.2_f32, CAD_GREEN))
+                .fill(tk.success_bg)
+                .stroke(Stroke::new(1.2_f32, tk.accent_success))
                 .inner_margin(egui::Margin::symmetric(8, 5));
             frame.show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(
-                        CAD_GREEN,
+                        tk.accent_success,
                         RichText::new(cam_export_status_heading_de(v.status)).strong(),
                     );
                     if !id_tag.is_empty() {
-                        ui.label(RichText::new(id_tag).small().color(CAD_NAVY));
+                        ui.label(RichText::new(id_tag).small().color(tk.text_primary));
                     }
                 });
             });
         } else {
+            let reason_col = if tk.mode == ThemeMode::Light {
+                Color32::from_rgb(127, 29, 29)
+            } else {
+                tk.text_primary
+            };
             let frame = egui::Frame::NONE
-                .fill(Color32::from_rgb(254, 242, 242))
-                .stroke(Stroke::new(1.5_f32, HAINBUCH_RED))
+                .fill(tk.error_bg)
+                .stroke(Stroke::new(1.5_f32, tk.accent_primary))
                 .inner_margin(egui::Margin::symmetric(8, 6));
             frame.show(ui, |ui| {
                 ui.colored_label(
-                    HAINBUCH_RED,
+                    tk.accent_primary,
                     RichText::new(cam_export_status_heading_de(v.status)).strong(),
                 );
                 for reason in v.blocking_reasons.iter().take(6) {
                     ui.colored_label(
-                        Color32::from_rgb(127, 29, 29),
+                        reason_col,
                         RichText::new(format!("- {}", sanitize_ui_text(reason))).small(),
                     );
                 }
                 if v.blocking_reasons.len() > 6 {
                     ui.colored_label(
-                        Color32::from_rgb(127, 29, 29),
+                        reason_col,
                         RichText::new(format!(
                             "... +{} weitere Blockiergruende",
                             v.blocking_reasons.len() - 6
@@ -592,7 +598,7 @@ pub fn ui_cam(
                         "Diagnose-Werkzeugwege & Spannmittel bleiben zur Fehlersuche im 3D-Viewport sichtbar. 0 Bytes exportierbar.",
                     )
                     .small()
-                    .color(CAD_NAVY),
+                    .color(tk.text_primary),
                 );
             });
         }
@@ -602,13 +608,13 @@ pub fn ui_cam(
     if let Some(err) = state.last_export_error.clone() {
         let mut dismiss = false;
         let err_frame = egui::Frame::NONE
-            .fill(Color32::from_rgb(254, 236, 236))
-            .stroke(Stroke::new(1.2_f32, HAINBUCH_RED))
+            .fill(tk.error_bg)
+            .stroke(Stroke::new(1.2_f32, tk.accent_primary))
             .inner_margin(egui::Margin::symmetric(8, 4));
         err_frame.show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(
-                    HAINBUCH_RED,
+                    tk.accent_primary,
                     RichText::new(format!("Export-Fehler: {}", sanitize_ui_text(&err)))
                         .small()
                         .strong(),
@@ -628,7 +634,7 @@ pub fn ui_cam(
                 p.display()
             ))
             .small()
-            .color(CAD_GREEN),
+            .color(tk.accent_success),
         );
     }
 
@@ -743,7 +749,7 @@ pub fn ui_cam(
     if let Some(ref cam) = state.cam_out {
         let unit = crate::ui::i18n::active_unit_system();
         ui.colored_label(
-            CAD_AMBER,
+            tk.accent_warning,
             RichText::new(sanitize_ui_text(&cam.safety.disclaimer)).strong(),
         );
         ui.horizontal_wrapped(|ui| {
@@ -774,7 +780,7 @@ pub fn ui_cam(
                 .is_some_and(CamExportSafetyVerdict::is_safe_to_export)
             {
                 ui.colored_label(
-                    CAD_GREEN,
+                    tk.accent_success,
                     format!(
                         "Offline-Vorpruefung OK | NC-Syntax: {} Verfahrsaetze geprueft{}",
                         cam.safety.nc_syntax_verified_blocks,
@@ -787,7 +793,7 @@ pub fn ui_cam(
                 );
             } else {
                 ui.colored_label(
-                    HAINBUCH_RED,
+                    tk.accent_primary,
                     format!(
                         "[!] {} Verfahrweg / {} Eilgang / {} Halter / {} Spannmittel / {} Rohmaterial / {} Modal / {} Syntax / {} Kinematik-Konflikte!",
                         cam.safety.travel_violations.len(),
@@ -808,9 +814,9 @@ pub fn ui_cam(
             if let Some(ref tri) = cam.safety.tridexel_verification {
                 ui.separator();
                 let tcol = if tri.safe_for_simulation {
-                    CAD_GREEN
+                    tk.accent_success
                 } else {
-                    HAINBUCH_RED
+                    tk.accent_primary
                 };
                 ui.colored_label(
                     tcol,
@@ -866,7 +872,7 @@ pub fn ui_cam(
                 }
                 Err(blocked) => {
                     cols[1].colored_label(
-                        HAINBUCH_RED,
+                        tk.accent_primary,
                         RichText::new("NC-Programm-Ausgabe GESPERRT (0 Bytes exportierbar)")
                             .strong(),
                     );
@@ -915,12 +921,18 @@ fn draw_cam_toolpath_preview(
         camera.zoom(scroll);
     }
 
+    let tk = active_theme_tokens();
+    let canvas_bg = if tk.mode == ThemeMode::Light {
+        Color32::from_rgb(245, 248, 252)
+    } else {
+        tk.faint_bg
+    };
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0_f32, Color32::from_rgb(245, 248, 252));
+    painter.rect_filled(rect, 4.0_f32, canvas_bg);
     painter.rect_stroke(
         rect,
         4.0_f32,
-        Stroke::new(1.0_f32, Color32::from_rgb(205, 212, 224)),
+        Stroke::new(1.0_f32, tk.border),
         egui::StrokeKind::Inside,
     );
 
@@ -952,7 +964,7 @@ fn draw_cam_toolpath_preview(
             cam.stock_max[1] as f32,
             cam.stock_max[2] as f32,
         ],
-        Stroke::new(1.0_f32, Color32::from_rgb(130, 140, 155)),
+        Stroke::new(1.0_f32, tk.text_muted),
     );
 
     // Draw Fixture Clamps (Alert Red)
@@ -970,7 +982,7 @@ fn draw_cam_toolpath_preview(
                 f.max_cad[1] as f32,
                 f.max_cad[2] as f32,
             ],
-            Stroke::new(1.5_f32, HAINBUCH_RED),
+            Stroke::new(1.5_f32, tk.accent_primary),
         );
     }
 
@@ -978,9 +990,9 @@ fn draw_cam_toolpath_preview(
     for seg in &cam.segments {
         if let (Some(a), Some(b)) = (project(seg.from_cad), project(seg.to_cad)) {
             let stroke = if seg.rapid {
-                Stroke::new(0.8_f32, CAD_AMBER)
+                Stroke::new(0.8_f32, tk.accent_warning)
             } else {
-                Stroke::new(1.3_f32, CAD_BLUE)
+                Stroke::new(1.3_f32, tk.accent_info)
             };
             painter.line_segment([a, b], stroke);
         }
@@ -991,7 +1003,7 @@ fn draw_cam_toolpath_preview(
         egui::Align2::LEFT_BOTTOM,
         "3D Werkzeugweg-Vorschau: Blau = Schnitt G1 | Gelb = Eilgang G0 | Rot = Spannmittel | Ziehen = Orbit",
         FontId::proportional(10.0),
-        CAD_NAVY,
+        tk.text_primary,
     );
 }
 

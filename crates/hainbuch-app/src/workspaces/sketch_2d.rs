@@ -14,7 +14,9 @@ use crate::ui::i18n::{
     active_language, active_unit_system, parse_length_to_mm, parse_positive_length_strict_mm, t, tr,
 };
 use crate::ui::icons::{cad_icon_for_sketch_tool, draw_icon_button, CadIcon};
-use crate::ui::theme::{CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED};
+use crate::ui::theme::{
+    active_theme_tokens, CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED,
+};
 use egui::{Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use hainbuch_core::{FeatureId, FeatureKind, PartDocument, ResolvedRefPlane};
 use hainbuch_kernel::{BrepSolid, PlaneFrame, ProjectedCurve2D, RenderMesh};
@@ -167,26 +169,34 @@ pub fn ui_sketch_canvas(
     let report = state.cached_or_solve(sk).clone();
     let active_unit = active_unit_system();
     let active_lang = active_language();
+    let tk = active_theme_tokens();
 
     // Row 1: Status & Interactive Tool Bar
     ui.horizontal_wrapped(|ui| {
-        ui.strong(RichText::new(format!("2D-Skizze: {sketch_name}")).color(CAD_NAVY));
+        ui.strong(RichText::new(format!("2D-Skizze: {sketch_name}")).color(tk.text_primary));
         if !plane_badge.is_empty() {
             ui.label(
                 RichText::new(format!("[{plane_badge}]"))
                     .small()
-                    .color(CAD_MUTED),
+                    .color(tk.text_muted),
             );
         }
         let (st_lbl, st_col) = match report.status {
-            SolveStatus::FullyDefined => (t("Voll bestimmt (0 DOF)", "Fully Defined (0 DOF)"), CAD_GREEN),
-            SolveStatus::UnderDefined => (t("Unterbestimmt", "Under-Defined"), CAD_BLUE),
+            SolveStatus::FullyDefined => (
+                t("Voll bestimmt (0 DOF)", "Fully Defined (0 DOF)"),
+                tk.accent_success,
+            ),
+            SolveStatus::UnderDefined => (t("Unterbestimmt", "Under-Defined"), tk.accent_info),
             SolveStatus::OverDefined => (
                 t("Ueberbestimmt (redundant)", "Over-Defined (redundant)"),
-                CAD_AMBER,
+                tk.accent_warning,
             ),
-            SolveStatus::Inconsistent => (t("Widerspruechlich!", "Contradictory!"), HAINBUCH_RED),
-            SolveStatus::NotConverged => (t("Nicht konvergiert", "Not Converged"), HAINBUCH_RED),
+            SolveStatus::Inconsistent => {
+                (t("Widerspruechlich!", "Contradictory!"), tk.accent_primary)
+            }
+            SolveStatus::NotConverged => {
+                (t("Nicht konvergiert", "Not Converged"), tk.accent_primary)
+            }
         };
         ui.colored_label(
             st_col,
@@ -206,11 +216,11 @@ pub fn ui_sketch_canvas(
         } else {
             "Spiegeln erlauben"
         };
-        let pol_btn = egui::Button::new(
-            RichText::new(pol_lbl)
-                .small()
-                .color(if preserve_on { CAD_GREEN } else { CAD_AMBER }),
-        );
+        let pol_btn = egui::Button::new(RichText::new(pol_lbl).small().color(if preserve_on {
+            tk.accent_success
+        } else {
+            tk.accent_warning
+        }));
         if ui
             .add(pol_btn)
             .on_hover_text(
@@ -227,7 +237,7 @@ pub fn ui_sketch_canvas(
         }
         if !report.branch_preserved || report.branch_flips_detected > 0 {
             ui.colored_label(
-                CAD_AMBER,
+                tk.accent_warning,
                 RichText::new(format!(
                     "[!] Zweig-Umkehrung ({})",
                     report.branch_flips_detected.max(1)
@@ -236,7 +246,7 @@ pub fn ui_sketch_canvas(
                 .strong(),
             );
         } else if let Some(ref warn_msg) = state.last_branch_flip_warning {
-            ui.colored_label(CAD_AMBER, RichText::new(warn_msg).small().strong());
+            ui.colored_label(tk.accent_warning, RichText::new(warn_msg).small().strong());
         }
         ui.separator();
         if draw_icon_button(ui, CadIcon::Undo, "Rueckg.", false, false, state.can_undo())
@@ -306,7 +316,7 @@ pub fn ui_sketch_canvas(
             ui.label(
                 RichText::new(format!("Spline: {n_pts} Pkt."))
                     .small()
-                    .color(CAD_BLUE),
+                    .color(tk.accent_info),
             );
             if ui
                 .add_enabled(n_pts >= 3, egui::Button::new("Spline schliessen").small())
@@ -619,9 +629,9 @@ pub fn ui_sketch_canvas(
     // Transaction / Validation Feedback Banner (validation rejection, conflict rollback with IDs, or redundancy notice)
     if let Some(fb) = state.last_feedback.clone() {
         let (bg, accent) = match fb.kind {
-            SketchFeedbackKind::Error => (Color32::from_rgb(254, 242, 242), HAINBUCH_RED),
-            SketchFeedbackKind::Warning => (Color32::from_rgb(255, 251, 235), CAD_AMBER),
-            SketchFeedbackKind::Notice => (Color32::from_rgb(239, 246, 255), CAD_BLUE),
+            SketchFeedbackKind::Error => (tk.error_bg, tk.accent_primary),
+            SketchFeedbackKind::Warning => (tk.warning_bg, tk.accent_warning),
+            SketchFeedbackKind::Notice => (tk.info_bg, tk.accent_info),
         };
         let mut dismiss_fb = false;
         egui::Frame::group(ui.style())
@@ -652,11 +662,15 @@ pub fn ui_sketch_canvas(
             SolveStatus::Inconsistent | SolveStatus::NotConverged
         );
         let bg = if is_conflict {
-            Color32::from_rgb(254, 242, 242)
+            tk.error_bg
         } else {
-            Color32::from_rgb(255, 251, 235)
+            tk.warning_bg
         };
-        let accent = if is_conflict { HAINBUCH_RED } else { CAD_AMBER };
+        let accent = if is_conflict {
+            tk.accent_primary
+        } else {
+            tk.accent_warning
+        };
         let conflict_analysis = state.cached_conflict_analysis().cloned();
         let suggestions = state.cached_repair_suggestions().to_vec();
         let redundant_dim_ids: Vec<ConstraintId> = if !is_conflict {
@@ -707,7 +721,7 @@ pub fn ui_sketch_canvas(
                         .button(
                             RichText::new("[Automatisch reparieren]")
                                 .strong()
-                                .color(CAD_GREEN),
+                                .color(tk.accent_success),
                         )
                         .clicked()
                     {
@@ -723,7 +737,7 @@ pub fn ui_sketch_canvas(
                                 "Convert redundant dimension to non-driving reference:",
                             ))
                             .small()
-                            .color(CAD_NAVY),
+                            .color(tk.text_primary),
                         );
                         for &rcid in &redundant_dim_ids {
                             if ui
@@ -756,7 +770,7 @@ pub fn ui_sketch_canvas(
                             "System bei erneuter Analyse konsistent.".into()
                         }
                     };
-                    ui.label(RichText::new(msg).small().color(CAD_NAVY));
+                    ui.label(RichText::new(msg).small().color(tk.text_primary));
                 }
                 for (idx, s) in suggestions.iter().enumerate() {
                     let clean_reason = s.reason_de.replace('\u{2192}', "->");
@@ -764,7 +778,7 @@ pub fn ui_sketch_canvas(
                         ui.label(
                             RichText::new(format!("{}. {}", idx + 1, clean_reason))
                                 .small()
-                                .color(CAD_NAVY),
+                                .color(tk.text_primary),
                         );
                         if ui.small_button("Anwenden").clicked() {
                             apply_cids = Some(s.remove_constraint_ids.clone());
@@ -794,7 +808,8 @@ pub fn ui_sketch_canvas(
         let mut cancel_dim = false;
         let dec_mm = state.dim_decimals_mm;
         egui::Frame::group(ui.style())
-            .fill(Color32::from_rgb(240, 247, 255))
+            .fill(tk.info_bg)
+            .stroke(Stroke::new(1.0_f32, tk.border))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     if let Some(ref mut p) = state.dim_prompt {
@@ -828,7 +843,7 @@ pub fn ui_sketch_canvas(
                         ui.label(
                             RichText::new(active_unit.length_suffix())
                                 .small()
-                                .color(CAD_MUTED),
+                                .color(tk.text_muted),
                         );
                         ui.checkbox(&mut p.as_reference, t("Referenzmass", "Reference"))
                             .on_hover_text(t(
@@ -837,7 +852,10 @@ pub fn ui_sketch_canvas(
                             ));
                     }
                     if ui
-                        .button(RichText::new(t("[OK] Uebernehmen", "[OK] Apply")).color(CAD_GREEN))
+                        .button(
+                            RichText::new(t("[OK] Uebernehmen", "[OK] Apply"))
+                                .color(tk.accent_success),
+                        )
                         .clicked()
                         || ui.input(|i| i.key_pressed(egui::Key::Enter))
                     {
@@ -851,7 +869,12 @@ pub fn ui_sketch_canvas(
                 });
                 if let Some(ref p) = state.dim_prompt {
                     if let Some(ref err_msg) = p.error_msg {
-                        ui.label(RichText::new(err_msg).small().strong().color(HAINBUCH_RED));
+                        ui.label(
+                            RichText::new(err_msg)
+                                .small()
+                                .strong()
+                                .color(tk.accent_primary),
+                        );
                     }
                 }
             });
@@ -930,7 +953,7 @@ pub fn ui_sketch_canvas(
 
             let dec_mm = state.dim_decimals_mm;
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Masse/Rel.:").small().color(CAD_MUTED));
+                ui.label(RichText::new("Masse/Rel.:").small().color(tk.text_muted));
                 for (cid, sym, disp_mm, is_dia, is_signed) in visible_dims {
                     let is_driven = sk.is_constraint_driven(cid);
                     let is_conflicting = report.conflicting_constraints.contains(&cid);
@@ -942,7 +965,7 @@ pub fn ui_sketch_canvas(
                                 "({sym}#{cid}={}) [REF]",
                                 active_unit.format_sketch_length_with_decimals(disp_mm, dec_mm)
                             );
-                            ui.label(RichText::new(lbl).small().color(CAD_MUTED));
+                            ui.label(RichText::new(lbl).small().color(tk.text_muted));
                             if ui
                                 .push_id("dim_drive_btn", |ui| {
                                     ui.small_button(t("Treibend", "Drive")).on_hover_text(t(
@@ -1004,7 +1027,7 @@ pub fn ui_sketch_canvas(
                             ui.label(
                                 RichText::new(active_unit.length_suffix())
                                     .small()
-                                    .color(CAD_MUTED),
+                                    .color(tk.text_muted),
                             );
                         } else {
                             let chip_txt = format!(
@@ -1012,11 +1035,11 @@ pub fn ui_sketch_canvas(
                                 active_unit.format_sketch_length_with_decimals(disp_mm, dec_mm)
                             );
                             let chip_col = if is_conflicting {
-                                HAINBUCH_RED
+                                tk.accent_primary
                             } else if is_redundant {
-                                CAD_AMBER
+                                tk.accent_warning
                             } else {
-                                CAD_NAVY
+                                tk.text_primary
                             };
                             let chip_resp = ui
                                 .push_id("dim_chip_btn", |ui| {

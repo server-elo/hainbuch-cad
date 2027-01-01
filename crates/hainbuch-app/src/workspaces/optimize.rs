@@ -17,9 +17,7 @@
 
 use crate::document::DocumentController;
 use crate::ui::dialogs::ALL_ISO1940_GRADES;
-use crate::ui::theme::{
-    CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_SURFACE_WHITE,
-};
+use crate::ui::theme::{active_theme_tokens, ThemeMode, CAD_GREEN, CAD_MUTED, CAD_NAVY};
 use crate::ui::CenterMode;
 use crate::workspaces::calculix_lab::{
     tolerance_provenance_badge, tolerance_target_validation_badge,
@@ -1476,18 +1474,19 @@ pub fn ui_optimize_lab(
     ui.add_space(8.0);
 
     // Top Live Status Bar: Current PartEngineeringSnapshot + Refresh + Undo
+    let tk = active_theme_tokens();
     Frame::NONE
-        .fill(SW_SURFACE_WHITE)
-        .stroke(Stroke::new(1.0_f32, SW_BORDER))
+        .fill(tk.surface_bg)
+        .stroke(Stroke::new(1.0_f32, tk.border))
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                ui.strong(RichText::new("Aktueller Bauteil-Status:").color(CAD_NAVY));
+                ui.strong(RichText::new("Aktueller Bauteil-Status:").color(tk.text_primary));
                 if let Some(ref snap) = state.current_snapshot {
                     if state.snapshot_mesh_rev != ctrl.mesh_revision {
-                        ui.colored_label(CAD_AMBER, RichText::new("(veraltet)").small());
+                        ui.colored_label(tk.accent_warning, RichText::new("(veraltet)").small());
                     }
                     ui.label(format!("Masse: {:.3} kg", snap.mass_kg));
                     ui.separator();
@@ -1495,9 +1494,9 @@ pub fn ui_optimize_lab(
                     ui.separator();
                     let eff_g = snap.balancing_g_mm_s.max(snap.dynamic_g_mm_s);
                     let g_col = if eff_g <= state.balance_cfg.target_grade.max_mm_s() {
-                        CAD_GREEN
+                        tk.accent_success
                     } else {
-                        HAINBUCH_RED
+                        tk.accent_primary
                     };
                     ui.colored_label(
                         g_col,
@@ -1519,7 +1518,7 @@ pub fn ui_optimize_lab(
                             "Noch kein Snapshot erfasst - klicke 'Zustand aktualisieren'",
                         )
                         .small()
-                        .color(CAD_MUTED),
+                        .color(tk.text_muted),
                     );
                 }
 
@@ -1527,11 +1526,19 @@ pub fn ui_optimize_lab(
                     let undo_btn = egui::Button::new(
                         RichText::new("Letzte Optimierung rueckgaengig (Undo)")
                             .strong()
-                            .color(if can_undo { HAINBUCH_RED } else { CAD_MUTED }),
+                            .color(if can_undo {
+                                tk.accent_primary
+                            } else {
+                                tk.disabled_text
+                            }),
                     )
                     .stroke(Stroke::new(
                         1.0_f32,
-                        if can_undo { HAINBUCH_RED } else { SW_BORDER },
+                        if can_undo {
+                            tk.accent_primary
+                        } else {
+                            tk.border
+                        },
                     ))
                     .corner_radius(CornerRadius::same(4));
                     if ui.add_enabled(can_undo, undo_btn).clicked() {
@@ -1543,7 +1550,7 @@ pub fn ui_optimize_lab(
                             egui::Button::new(
                                 RichText::new("Zustand aktualisieren")
                                     .strong()
-                                    .color(CAD_BLUE),
+                                    .color(tk.accent_info),
                             ),
                         )
                         .clicked()
@@ -1623,7 +1630,7 @@ pub fn ui_optimize_lab(
                     .strong()
                     .color(Color32::WHITE),
             )
-            .fill(HAINBUCH_RED)
+            .fill(tk.selection_fill)
             .corner_radius(CornerRadius::same(4));
             if ui.add_enabled(has_solid, btn).clicked() {
                 action = OptimizeAction::RunAutoBalance;
@@ -1640,13 +1647,13 @@ pub fn ui_optimize_lab(
                 let scan_is_stale = latest_scan.is_some() && !latest_scan_stale_reasons.is_empty();
                 if scan_is_stale {
                     Frame::NONE
-                        .fill(Color32::from_rgb(254, 240, 240))
-                        .stroke(Stroke::new(1.3_f32, HAINBUCH_RED))
+                        .fill(tk.error_bg)
+                        .stroke(Stroke::new(1.3_f32, tk.accent_primary))
                         .corner_radius(CornerRadius::same(4))
                         .inner_margin(Margin::symmetric(8, 5))
                         .show(ui, |ui| {
                             ui.colored_label(
-                                HAINBUCH_RED,
+                                tk.accent_primary,
                                 RichText::new(
                                     "VERALTET / STALE - 360-Grad Scan ist veraltet und wird NICHT wiederverwendet!",
                                 )
@@ -1657,7 +1664,7 @@ pub fn ui_optimize_lab(
                                 ui.label(
                                     RichText::new(format!("- {}", sanitize_ui_text(r)))
                                         .small()
-                                        .color(CAD_NAVY),
+                                        .color(tk.text_primary),
                                 );
                             }
                         });
@@ -1696,17 +1703,17 @@ pub fn ui_optimize_lab(
                         ))
                         .small()
                         .color(if all_live_bound {
-                            CAD_GREEN
+                            tk.accent_success
                         } else if !failed_bindings.is_empty() {
-                            HAINBUCH_RED
+                            tk.accent_primary
                         } else {
-                            CAD_AMBER
+                            tk.accent_warning
                         }),
                     );
                     if !failed_bindings.is_empty() {
                         Frame::NONE
-                            .fill(Color32::from_rgb(254, 240, 240))
-                            .stroke(Stroke::new(1.1_f32, HAINBUCH_RED))
+                            .fill(tk.error_bg)
+                            .stroke(Stroke::new(1.1_f32, tk.accent_primary))
                             .corner_radius(CornerRadius::same(4))
                             .inner_margin(Margin::symmetric(8, 4))
                             .show(ui, |ui| {
@@ -1736,7 +1743,7 @@ pub fn ui_optimize_lab(
                             "Kein aktiver Scan-Bericht vorhanden - 'Vorschlag pruefen (Dry-Run)' fuehrt zunaechst einen schreibgeschuetzten Scan aus (0 Mutation, 0 Undo).",
                         )
                         .small()
-                        .color(CAD_MUTED),
+                        .color(tk.text_muted),
                     );
                 }
 
@@ -1748,7 +1755,7 @@ pub fn ui_optimize_lab(
                                 .strong()
                                 .color(Color32::WHITE),
                         )
-                        .fill(CAD_BLUE)
+                        .fill(tk.info_button_fill)
                         .corner_radius(CornerRadius::same(4));
                         if ui.add_enabled(has_solid, rescan_btn).clicked() {
                             action = OptimizeAction::RunFreshScanAndPreviewTolerancePlan;
@@ -1759,7 +1766,7 @@ pub fn ui_optimize_lab(
                                 .strong()
                                 .color(Color32::WHITE),
                         )
-                        .fill(CAD_BLUE)
+                        .fill(tk.info_button_fill)
                         .corner_radius(CornerRadius::same(4));
                         if ui.add_enabled(has_solid, preview_btn).clicked() {
                             action = OptimizeAction::PreviewTolerancePlan;
@@ -1769,13 +1776,13 @@ pub fn ui_optimize_lab(
 
                 ui.add_space(6.0);
                 Frame::NONE
-                    .fill(Color32::from_rgb(255, 248, 232))
-                    .stroke(Stroke::new(1.0_f32, CAD_AMBER))
+                    .fill(tk.warning_bg)
+                    .stroke(Stroke::new(1.0_f32, tk.accent_warning))
                     .corner_radius(CornerRadius::same(4))
                     .inner_margin(Margin::symmetric(8, 5))
                     .show(ui, |ui| {
                         ui.colored_label(
-                            CAD_AMBER,
+                            tk.accent_warning,
                             RichText::new(sanitize_ui_text(TOLERANCE_OPT_DISCLAIMER_DE))
                                 .small()
                                 .strong(),
@@ -1793,13 +1800,13 @@ pub fn ui_optimize_lab(
                             .as_deref()
                             .unwrap_or("Dokument oder Scan geaendert");
                         Frame::NONE
-                            .fill(Color32::from_rgb(254, 240, 240))
-                            .stroke(Stroke::new(1.3_f32, HAINBUCH_RED))
+                            .fill(tk.error_bg)
+                            .stroke(Stroke::new(1.3_f32, tk.accent_primary))
                             .corner_radius(CornerRadius::same(4))
                             .inner_margin(Margin::symmetric(8, 5))
                             .show(ui, |ui| {
                                 ui.colored_label(
-                                    HAINBUCH_RED,
+                                    tk.accent_primary,
                                     RichText::new(format!(
                                         "PLAN VERALTET / STALE - Uebernahme gesperrt ({})",
                                         sanitize_ui_text(reason_txt)
@@ -1819,7 +1826,7 @@ pub fn ui_optimize_lab(
                             plan.blocked_ambiguous_items.len()
                         ))
                         .small()
-                        .color(CAD_NAVY),
+                        .color(tk.text_primary),
                     );
                     let short_fp = if plan.plan_fingerprint_sha256.len() >= 16 {
                         &plan.plan_fingerprint_sha256[..16]
@@ -1844,15 +1851,15 @@ pub fn ui_optimize_lab(
                         plan.unit_system.as_str()
                     };
                     Frame::NONE
-                        .fill(Color32::from_rgb(245, 248, 253))
-                        .stroke(Stroke::new(1.0_f32, SW_BORDER))
+                        .fill(tk.faint_bg)
+                        .stroke(Stroke::new(1.0_f32, tk.border))
                         .corner_radius(CornerRadius::same(4))
                         .inner_margin(Margin::symmetric(8, 4))
                         .show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 if plan.read_only_preview {
                                     ui.colored_label(
-                                        CAD_BLUE,
+                                        tk.accent_info,
                                         RichText::new("[READ-ONLY VORSCHAU | 0 Mutation]")
                                             .small()
                                             .strong(),
@@ -1868,7 +1875,7 @@ pub fn ui_optimize_lab(
                                     ))
                                     .small()
                                     .monospace()
-                                    .color(CAD_NAVY),
+                                    .color(tk.text_primary),
                                 )
                                 .on_hover_text(format!(
                                     "plan_fingerprint_sha256: {}",
@@ -1940,20 +1947,20 @@ pub fn ui_optimize_lab(
                                 "Keine direkt anwendbaren gebundenen Aenderungen im Plan (0 Mutation).",
                             )
                             .small()
-                            .color(CAD_MUTED),
+                            .color(tk.text_muted),
                         );
                     }
 
                     if !plan.recommendations_without_target.is_empty() {
                         ui.add_space(4.0);
                         Frame::NONE
-                            .fill(Color32::from_rgb(255, 248, 232))
-                            .stroke(Stroke::new(1.0_f32, CAD_AMBER))
+                            .fill(tk.warning_bg)
+                            .stroke(Stroke::new(1.0_f32, tk.accent_warning))
                             .corner_radius(CornerRadius::same(4))
                             .inner_margin(Margin::symmetric(8, 5))
                             .show(ui, |ui| {
                                 ui.colored_label(
-                                    CAD_AMBER,
+                                    tk.accent_warning,
                                     RichText::new(format!(
                                         "Ungebundene Empfehlungen ohne Ziel ({} - nur Hinweis, 0 Mutation):",
                                         plan.recommendations_without_target.len()
@@ -1973,7 +1980,7 @@ pub fn ui_optimize_lab(
                                             sanitize_ui_text(&rec.reason_de)
                                         ))
                                         .small()
-                                        .color(CAD_NAVY),
+                                        .color(tk.text_primary),
                                     );
                                 }
                             });
@@ -1982,13 +1989,13 @@ pub fn ui_optimize_lab(
                     if !plan.blocked_ambiguous_items.is_empty() {
                         ui.add_space(4.0);
                         Frame::NONE
-                            .fill(Color32::from_rgb(254, 240, 240))
-                            .stroke(Stroke::new(1.0_f32, HAINBUCH_RED))
+                            .fill(tk.error_bg)
+                            .stroke(Stroke::new(1.0_f32, tk.accent_primary))
                             .corner_radius(CornerRadius::same(4))
                             .inner_margin(Margin::symmetric(8, 5))
                             .show(ui, |ui| {
                                 ui.colored_label(
-                                    HAINBUCH_RED,
+                                    tk.accent_primary,
                                     RichText::new(format!(
                                         "Blockierte / Mehrdeutige Posten ({} - gesperrt, 0 Mutation):",
                                         plan.blocked_ambiguous_items.len()
@@ -2006,7 +2013,7 @@ pub fn ui_optimize_lab(
                                             sanitize_ui_text(&blk.reason_de)
                                         ))
                                         .small()
-                                        .color(CAD_NAVY),
+                                        .color(tk.text_primary),
                                     );
                                 }
                             });
@@ -2021,6 +2028,7 @@ pub fn ui_optimize_lab(
                         .collect();
                     let can_confirm =
                         has_solid && !plan_is_stale && !plan.proposed_changes.is_empty();
+                    let confirm_ready = can_confirm && !selected_ids.is_empty();
                     ui.horizontal_wrapped(|ui| {
                         let confirm_btn = egui::Button::new(
                             RichText::new(format!(
@@ -2028,12 +2036,18 @@ pub fn ui_optimize_lab(
                                 selected_ids.len()
                             ))
                             .strong()
-                            .color(Color32::WHITE),
+                            .color(if confirm_ready || tk.mode == ThemeMode::Light {
+                                Color32::WHITE
+                            } else {
+                                tk.disabled_text
+                            }),
                         )
-                        .fill(if can_confirm && !selected_ids.is_empty() {
+                        .fill(if confirm_ready {
                             CAD_GREEN
-                        } else {
+                        } else if tk.mode == ThemeMode::Light {
                             CAD_MUTED
+                        } else {
+                            tk.faint_bg
                         })
                         .corner_radius(CornerRadius::same(4));
                         if ui.add_enabled(can_confirm, confirm_btn).clicked() {
@@ -2124,7 +2138,7 @@ pub fn ui_optimize_lab(
             |ui| {
                 if !ctrl.doc.has_verified_material() {
                     ui.colored_label(
-                        HAINBUCH_RED,
+                        tk.accent_primary,
                         RichText::new(
                             "Material: UNBEKANNT / nicht zugeordnet — Auswahl unten weist Werkstoff explizit zu.",
                         )
@@ -2152,7 +2166,7 @@ pub fn ui_optimize_lab(
                             "Keine globalen Parameter im Dokument definiert (Werkstoffwechsel ist direkt anwendbar).",
                         )
                         .small()
-                        .color(CAD_MUTED),
+                        .color(tk.text_muted),
                     );
                 } else {
                     egui::Grid::new("opt_params_grid")
@@ -2180,7 +2194,11 @@ pub fn ui_optimize_lab(
                         .strong()
                         .color(Color32::WHITE),
                 )
-                .fill(CAD_NAVY)
+                .fill(if tk.mode == ThemeMode::Light {
+                    CAD_NAVY
+                } else {
+                    tk.info_button_fill
+                })
                 .corner_radius(CornerRadius::same(4));
                 if ui.add_enabled(has_solid, btn).clicked() {
                     action = OptimizeAction::RunMaterialAndParams;
@@ -2195,13 +2213,13 @@ pub fn ui_optimize_lab(
             |ui| {
                 if let Some(ref err) = state.last_error {
                     Frame::NONE
-                        .fill(Color32::from_rgb(254, 240, 240))
-                        .stroke(Stroke::new(1.2_f32, HAINBUCH_RED))
+                        .fill(tk.error_bg)
+                        .stroke(Stroke::new(1.2_f32, tk.accent_primary))
                         .corner_radius(CornerRadius::same(4))
                         .inner_margin(Margin::symmetric(8, 6))
                         .show(ui, |ui| {
                             ui.colored_label(
-                                HAINBUCH_RED,
+                                tk.accent_primary,
                                 RichText::new(sanitize_ui_text(err)).strong().small(),
                             );
                         });
@@ -2210,17 +2228,9 @@ pub fn ui_optimize_lab(
 
                 if let Some(ref res) = state.last_result {
                     let (badge_txt, badge_bg, badge_col) = if res.applied {
-                        (
-                            "ANGEWENDET (OK)",
-                            Color32::from_rgb(235, 249, 240),
-                            CAD_GREEN,
-                        )
+                        ("ANGEWENDET (OK)", tk.success_bg, tk.accent_success)
                     } else {
-                        (
-                            "UNVERAENDERT",
-                            Color32::from_rgb(255, 248, 232),
-                            CAD_AMBER,
-                        )
+                        ("UNVERAENDERT", tk.warning_bg, tk.accent_warning)
                     };
 
                     Frame::NONE
@@ -2241,14 +2251,14 @@ pub fn ui_optimize_lab(
                                     ui.label(
                                         RichText::new(format!("(Feature #{fid})"))
                                             .small()
-                                            .color(CAD_NAVY),
+                                            .color(tk.text_primary),
                                     );
                                 }
                             });
                             ui.label(
                                 RichText::new(sanitize_ui_text(&res.summary_de))
                                     .small()
-                                    .color(CAD_NAVY),
+                                    .color(tk.text_primary),
                             );
                         });
 
@@ -2344,7 +2354,11 @@ pub fn ui_optimize_lab(
                             ui.label(RichText::new(format!("{}", a.pmi_gdt_count)).strong());
                             let d_pmi = a.pmi_gdt_count as isize - b.pmi_gdt_count as isize;
                             ui.colored_label(
-                                if d_pmi > 0 { CAD_GREEN } else { CAD_MUTED },
+                                if d_pmi > 0 {
+                                    tk.accent_success
+                                } else {
+                                    tk.text_muted
+                                },
                                 RichText::new(format!("{d_pmi:+}")).strong(),
                             );
                             ui.end_row();
@@ -2353,9 +2367,9 @@ pub fn ui_optimize_lab(
                             ui.label(if b.mesh_watertight { "OK" } else { "FAIL" });
                             ui.colored_label(
                                 if a.mesh_watertight {
-                                    CAD_GREEN
+                                    tk.accent_success
                                 } else {
-                                    HAINBUCH_RED
+                                    tk.accent_primary
                                 },
                                 RichText::new(if a.mesh_watertight { "OK" } else { "FAIL" })
                                     .strong(),
@@ -2368,7 +2382,7 @@ pub fn ui_optimize_lab(
                         ui.add_space(10.0);
                         ui.separator();
                         ui.add_space(4.0);
-                        ui.strong(RichText::new("Details:").color(CAD_NAVY));
+                        ui.strong(RichText::new("Details:").color(tk.text_primary));
                         for line in &res.details_de {
                             ui.label(
                                 RichText::new(format!("- {}", sanitize_ui_text(line))).small(),
@@ -2381,7 +2395,7 @@ pub fn ui_optimize_lab(
                         .button(
                             RichText::new("Ergebnis im 3D-Modell ansehen ->")
                                 .strong()
-                                .color(CAD_BLUE),
+                                .color(tk.accent_info),
                         )
                         .clicked()
                     {
@@ -2392,7 +2406,7 @@ pub fn ui_optimize_lab(
                         RichText::new(
                             "Waehle links eine der 4 Optimierungs-Aktionen. Jede Aenderung wird zuerst auf einem Klon mit 0 Rebuild-Fehlern verifiziert, mit Undo-Punkt ins 3D-Modell uebernommen und hier im Vorher/Nachher-Vergleich dokumentiert.",
                         )
-                        .color(CAD_MUTED),
+                        .color(tk.text_muted),
                     );
                 }
 
@@ -2403,7 +2417,7 @@ pub fn ui_optimize_lab(
                     RichText::new(
                         "Engineering Evidence Graph & Multi-Fidelity Spannmittel-Optimierung",
                     )
-                    .color(CAD_NAVY),
+                    .color(tk.text_primary),
                 );
                 ui.add_space(4.0);
 
@@ -2452,13 +2466,13 @@ pub fn ui_optimize_lab(
                 if let Some(err) = req_err.as_ref().or(scenario_err.as_ref()) {
                     ui.add_space(4.0);
                     Frame::NONE
-                        .fill(Color32::from_rgb(255, 248, 232))
-                        .stroke(Stroke::new(1.0_f32, CAD_AMBER))
+                        .fill(tk.warning_bg)
+                        .stroke(Stroke::new(1.0_f32, tk.accent_warning))
                         .corner_radius(CornerRadius::same(4))
                         .inner_margin(Margin::symmetric(8, 5))
                         .show(ui, |ui| {
                             ui.colored_label(
-                                CAD_AMBER,
+                                tk.accent_warning,
                                 RichText::new(format!(
                                     "Eingabe-/OEM-Pruefung: {}",
                                     sanitize_ui_text(err)
@@ -2472,13 +2486,13 @@ pub fn ui_optimize_lab(
                 if let Some(ref notice) = state.last_discarded_stale_notice {
                     ui.add_space(4.0);
                     Frame::NONE
-                        .fill(Color32::from_rgb(255, 248, 232))
-                        .stroke(Stroke::new(1.0_f32, CAD_AMBER))
+                        .fill(tk.warning_bg)
+                        .stroke(Stroke::new(1.0_f32, tk.accent_warning))
                         .corner_radius(CornerRadius::same(4))
                         .inner_margin(Margin::symmetric(8, 5))
                         .show(ui, |ui| {
                             ui.colored_label(
-                                CAD_AMBER,
+                                tk.accent_warning,
                                 RichText::new(format!(
                                     "Hintergrund-Hinweis: {}",
                                     sanitize_ui_text(notice)
@@ -2496,7 +2510,8 @@ pub fn ui_optimize_lab(
                 // 4. Active 3D Document: Evidence Graph & Policy-Bound 4-State Banner
                 // ------------------------------------------------------------------
                 ui.strong(
-                    RichText::new("Aktives 3D-Modell: Engineering Evidence Graph").color(CAD_NAVY),
+                    RichText::new("Aktives 3D-Modell: Engineering Evidence Graph")
+                        .color(tk.text_primary),
                 );
                 if let Some(drift) = ctrl.linked_source_drift_info() {
                     let old_sha = drift
@@ -2510,14 +2525,14 @@ pub fn ui_optimize_lab(
                         .map(|s| &s[..s.len().min(12)])
                         .unwrap_or("nicht lesbar");
                     Frame::NONE
-                        .fill(Color32::from_rgb(254, 240, 240))
-                        .stroke(Stroke::new(1.4_f32, HAINBUCH_RED))
+                        .fill(tk.error_bg)
+                        .stroke(Stroke::new(1.4_f32, tk.accent_primary))
                         .corner_radius(CornerRadius::same(5))
                         .inner_margin(Margin::symmetric(10, 6))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.colored_label(
-                                HAINBUCH_RED,
+                                tk.accent_primary,
                                 RichText::new(
                                     "DRIFT: Verknuepfte CAD-Quelle geaendert — MATERIAL_UNASSIGNED_UNKNOWN (NOT_VERIFIED)",
                                 )
@@ -2530,7 +2545,7 @@ pub fn ui_optimize_lab(
                                     sanitize_ui_text(&drift.reason)
                                 ))
                                 .small()
-                                .color(CAD_NAVY),
+                                .color(tk.text_primary),
                             );
                             if ui
                                 .add(
@@ -2540,7 +2555,7 @@ pub fn ui_optimize_lab(
                                             .strong()
                                             .color(Color32::WHITE),
                                     )
-                                    .fill(HAINBUCH_RED),
+                                    .fill(tk.selection_fill),
                                 )
                                 .clicked()
                             {
@@ -2550,13 +2565,13 @@ pub fn ui_optimize_lab(
                     ui.add_space(4.0);
                 } else if !ctrl.doc.has_verified_material() {
                     Frame::NONE
-                        .fill(Color32::from_rgb(254, 240, 240))
-                        .stroke(Stroke::new(1.3_f32, HAINBUCH_RED))
+                        .fill(tk.error_bg)
+                        .stroke(Stroke::new(1.3_f32, tk.accent_primary))
                         .corner_radius(CornerRadius::same(4))
                         .inner_margin(Margin::symmetric(8, 5))
                         .show(ui, |ui| {
                             ui.colored_label(
-                                HAINBUCH_RED,
+                                tk.accent_primary,
                                 RichText::new(
                                     "[MATERIAL_UNASSIGNED_UNKNOWN] Material unbekannt — NODE_MATERIAL=NotVerified, Freigabe blockiert",
                                 )
@@ -2577,15 +2592,15 @@ pub fn ui_optimize_lab(
                     }
                     if state.evidence_job_running {
                         ui.colored_label(
-                            CAD_BLUE,
+                            tk.accent_info,
                             RichText::new("Pruefung laeuft im Hintergrund...").small().strong(),
                         );
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("Abbrechen").small().color(HAINBUCH_RED),
+                                    RichText::new("Abbrechen").small().color(tk.accent_primary),
                                 )
-                                .stroke(Stroke::new(1.0_f32, HAINBUCH_RED)),
+                                .stroke(Stroke::new(1.0_f32, tk.accent_primary)),
                             )
                             .clicked()
                         {
@@ -2621,6 +2636,7 @@ fn render_oem_provenance_controls(
     ui: &mut egui::Ui,
     action: &mut OptimizeAction,
 ) {
+    let tk = active_theme_tokens();
     match state.oem_spec_mode {
         OemSpecMode::None => {
             ui.label(
@@ -2628,19 +2644,19 @@ fn render_oem_provenance_controls(
                     "Keine OEM-Datenblattgrenzen aktiv - nur Konzept-/Analytik-Screening (OEM-gebundene Freigabepolicies bleiben blockiert).",
                 )
                 .small()
-                .color(CAD_MUTED),
+                .color(tk.text_muted),
             );
         }
         OemSpecMode::ManualAssumption => {
             ui.add_space(3.0);
             Frame::NONE
-                .fill(Color32::from_rgb(255, 248, 232))
-                .stroke(Stroke::new(1.2_f32, CAD_AMBER))
+                .fill(tk.warning_bg)
+                .stroke(Stroke::new(1.2_f32, tk.accent_warning))
                 .corner_radius(CornerRadius::same(4))
                 .inner_margin(Margin::symmetric(8, 5))
                 .show(ui, |ui| {
                     ui.colored_label(
-                        CAD_AMBER,
+                        tk.accent_warning,
                         RichText::new(
                             "HINWEIS: Manuelle Hersteller-Annahme (NICHT verifiziert) - erfuellt NIEMALS OEM-gebundene Freigabepolicies (AccreditedProduction / DigitalTwin).",
                         )
@@ -2716,13 +2732,13 @@ fn render_oem_provenance_controls(
 
             if let Some(ref err) = state.oem_verification_error {
                 Frame::NONE
-                    .fill(Color32::from_rgb(254, 240, 240))
-                    .stroke(Stroke::new(1.2_f32, HAINBUCH_RED))
+                    .fill(tk.error_bg)
+                    .stroke(Stroke::new(1.2_f32, tk.accent_primary))
                     .corner_radius(CornerRadius::same(4))
                     .inner_margin(Margin::symmetric(8, 5))
                     .show(ui, |ui| {
                         ui.colored_label(
-                            HAINBUCH_RED,
+                            tk.accent_primary,
                             RichText::new(format!(
                                 "FEHLER OEM-Quelldokument: {}",
                                 sanitize_ui_text(err)
@@ -2739,13 +2755,13 @@ fn render_oem_provenance_controls(
                     {
                         let sha_prefix = short_hash(&doc.source_document_sha256, 16);
                         Frame::NONE
-                            .fill(Color32::from_rgb(235, 249, 240))
-                            .stroke(Stroke::new(1.2_f32, CAD_GREEN))
+                            .fill(tk.success_bg)
+                            .stroke(Stroke::new(1.2_f32, tk.accent_success))
                             .corner_radius(CornerRadius::same(4))
                             .inner_margin(Margin::symmetric(8, 5))
                             .show(ui, |ui| {
                                 ui.colored_label(
-                                    CAD_GREEN,
+                                    tk.accent_success,
                                     RichText::new(format!(
                                         "Verifiziertes Quelldokument: '{}' | Datei-SHA-256: {}... (64-Hex)",
                                         sanitize_ui_text(&doc.source_uri_or_filename),
@@ -2763,19 +2779,19 @@ fn render_oem_provenance_controls(
                                         sanitize_ui_text(&doc.source_units),
                                     ))
                                     .small()
-                                    .color(CAD_NAVY),
+                                    .color(tk.text_primary),
                                 );
                             });
                     }
                 } else {
                     Frame::NONE
-                        .fill(Color32::from_rgb(254, 240, 240))
-                        .stroke(Stroke::new(1.2_f32, HAINBUCH_RED))
+                        .fill(tk.error_bg)
+                        .stroke(Stroke::new(1.2_f32, tk.accent_primary))
                         .corner_radius(CornerRadius::same(4))
                         .inner_margin(Margin::symmetric(8, 5))
                         .show(ui, |ui| {
                             ui.colored_label(
-                                HAINBUCH_RED,
+                                tk.accent_primary,
                                 RichText::new(format!(
                                     "ABWEICHUNG: Eingabefelder stimmen nicht mit verifizierter Datei ueberein ({}) - bitte neu pruefen & binden!",
                                     sanitize_ui_text(&mismatches.join(", "))
@@ -2787,7 +2803,7 @@ fn render_oem_provenance_controls(
                 }
             } else {
                 ui.colored_label(
-                    CAD_AMBER,
+                    tk.accent_warning,
                     RichText::new(
                         "Noch kein lokales Hersteller-Datenblatt gebunden (Nicht verifiziert).",
                     )
@@ -2900,7 +2916,7 @@ fn render_oem_common_fields_grid(
                 ui.label(
                     RichText::new("0 kN / 0 mm = unbegrenzt")
                         .small()
-                        .color(CAD_MUTED),
+                        .color(active_theme_tokens().text_muted),
                 );
             }
             ui.end_row();
@@ -3047,6 +3063,7 @@ fn render_active_evidence_graph_section(
     ctrl: &DocumentController,
     freshness: &OptimizeFreshnessSummary,
 ) {
+    let tk = active_theme_tokens();
     let Some(ref eg) = state.evidence_graph else {
         ui.add_space(4.0);
         ui.label(
@@ -3054,7 +3071,7 @@ fn render_active_evidence_graph_section(
                 "Noch kein Evidence Graph fuer das aktive 3D-Modell berechnet. Klicke 'Evidence Graph pruefen'.",
             )
             .small()
-            .color(CAD_MUTED),
+            .color(tk.text_muted),
         );
         return;
     };
@@ -3072,34 +3089,34 @@ fn render_active_evidence_graph_section(
     // 4-State Policy-Bound Banner (NEVER computed from raw `eg.release_allowed`!)
     let (bg, border, text_col, subtitle_de) = match banner_status {
         EvidenceBannerStatus::CurrentPolicySatisfied => (
-            Color32::from_rgb(235, 249, 240),
-            CAD_GREEN,
-            CAD_GREEN,
+            tk.success_bg,
+            tk.accent_success,
+            tk.accent_success,
             format!(
                 "Aktuell, Zertifikat intakt & Policy '{}' erfuellt.",
                 state.policy_choice.label_de()
             ),
         ),
         EvidenceBannerStatus::ConceptDraftNotReleased => (
-            Color32::from_rgb(255, 248, 232),
-            CAD_AMBER,
-            CAD_AMBER,
+            tk.warning_bg,
+            tk.accent_warning,
+            tk.accent_warning,
             "Konzept-/Analytik-Pruefung unter concept_design aktuell - KEINE Industrie- oder Fertigungsfreigabe."
                 .into(),
         ),
         EvidenceBannerStatus::BlockedPolicyNotSatisfied => (
-            Color32::from_rgb(254, 240, 240),
-            HAINBUCH_RED,
-            HAINBUCH_RED,
+            tk.error_bg,
+            tk.accent_primary,
+            tk.accent_primary,
             format!(
                 "Aktuell berechnet, aber gewaehlte Policy '{}' ist NICHT erfuellt.",
                 state.policy_choice.label_de()
             ),
         ),
         EvidenceBannerStatus::StaleNotReleasable => (
-            Color32::from_rgb(254, 240, 240),
-            HAINBUCH_RED,
-            HAINBUCH_RED,
+            tk.error_bg,
+            tk.accent_primary,
+            tk.accent_primary,
             "Nachweis stimmt nicht mit aktuellem Modell, Szenario, OEM-Bindung oder Policy ueberein - bitte neu pruefen."
                 .into(),
         ),
@@ -3119,14 +3136,14 @@ fn render_active_evidence_graph_section(
             ui.label(
                 RichText::new(sanitize_ui_text(&subtitle_de))
                     .small()
-                    .color(CAD_NAVY),
+                    .color(tk.text_primary),
             );
             if banner_status == EvidenceBannerStatus::StaleNotReleasable {
                 for reason in &state.evidence_stale_reasons {
                     ui.label(
                         RichText::new(format!("- {}", sanitize_ui_text(reason)))
                             .small()
-                            .color(HAINBUCH_RED),
+                            .color(tk.accent_primary),
                     );
                 }
             }
@@ -3145,7 +3162,7 @@ fn render_active_evidence_graph_section(
             if cert_ok { "INTAKT" } else { "MANIPULIERT" },
         ))
         .small()
-        .color(CAD_NAVY),
+        .color(tk.text_primary),
     );
     if ctrl.doc.has_verified_material() && !ctrl.is_linked_source_drifted() {
         ui.label(
@@ -3154,11 +3171,11 @@ fn render_active_evidence_graph_section(
                 ctrl.mass_grams / 1000.0
             ))
             .small()
-            .color(CAD_MUTED),
+            .color(tk.text_muted),
         );
     } else {
         ui.colored_label(
-            HAINBUCH_RED,
+            tk.accent_primary,
             RichText::new(format!(
                 "Bindung: Modell {short_model} | B-Rep {short_brep} | B-Rep-Masse: NOT_VERIFIED (MATERIAL_UNASSIGNED_UNKNOWN)"
             ))
@@ -3169,10 +3186,10 @@ fn render_active_evidence_graph_section(
 
     if let Some(ref rd) = state.release_decision {
         let pcol = match banner_status {
-            EvidenceBannerStatus::CurrentPolicySatisfied => CAD_GREEN,
-            EvidenceBannerStatus::ConceptDraftNotReleased => CAD_AMBER,
+            EvidenceBannerStatus::CurrentPolicySatisfied => tk.accent_success,
+            EvidenceBannerStatus::ConceptDraftNotReleased => tk.accent_warning,
             EvidenceBannerStatus::BlockedPolicyNotSatisfied
-            | EvidenceBannerStatus::StaleNotReleasable => HAINBUCH_RED,
+            | EvidenceBannerStatus::StaleNotReleasable => tk.accent_primary,
         };
         let status_word = match banner_status {
             EvidenceBannerStatus::CurrentPolicySatisfied => "KONFORM",
@@ -3218,7 +3235,7 @@ fn render_active_evidence_graph_section(
                 ))
                 .small()
                 .strong()
-                .color(HAINBUCH_RED),
+                .color(tk.accent_primary),
             );
             shown += 1;
         }
@@ -3237,7 +3254,7 @@ fn render_active_evidence_graph_section(
                     sanitize_ui_text(&v.message_de)
                 ))
                 .small()
-                .color(HAINBUCH_RED),
+                .color(tk.accent_primary),
             );
         }
     }
@@ -3248,14 +3265,18 @@ fn render_active_evidence_graph_section(
         ui.add_space(3.0);
         for gap in &gaps {
             ui.colored_label(
-                CAD_AMBER,
+                tk.accent_warning,
                 RichText::new(format!("Nicht verifiziert: {}", sanitize_ui_text(gap))).small(),
             );
         }
     }
 
     if let Some(tel) = eg.structural_fem_telemetry() {
-        let fem_col = if fem_stale { CAD_AMBER } else { CAD_NAVY };
+        let fem_col = if fem_stale {
+            tk.accent_warning
+        } else {
+            tk.text_primary
+        };
         ui.colored_label(
             fem_col,
             RichText::new(format!(
@@ -3281,15 +3302,15 @@ fn render_active_evidence_graph_section(
                 "FEM-Hashes: BC/Netz {short_bc} | Zertifikat {short_fcert}"
             ))
             .small()
-            .color(CAD_MUTED),
+            .color(tk.text_muted),
         );
         if let Some(ref t10) = tel.tet10_jacobian_cert {
             let t10_col = if t10.all_certified_positive() && !fem_stale {
-                CAD_GREEN
+                tk.accent_success
             } else if t10.all_certified_positive() {
-                CAD_AMBER
+                tk.accent_warning
             } else {
-                HAINBUCH_RED
+                tk.accent_primary
             };
             ui.colored_label(
                 t10_col,
@@ -3316,11 +3337,11 @@ fn render_active_evidence_graph_section(
                     stale_n
                 ))
                 .small()
-                .color(CAD_MUTED),
+                .color(tk.text_muted),
             );
         }
         ui.colored_label(
-            CAD_AMBER,
+            tk.accent_warning,
             RichText::new(
                 "Hinweis: ValidationLevel::NumericalSimulation (keine physische Pruefstand-Validierung; IndustrialRelease bleibt mit VALIDATION_LEVEL_TOO_LOW blockiert).",
             )
@@ -3332,7 +3353,7 @@ fn render_active_evidence_graph_section(
         ui.label(
             RichText::new(sanitize_ui_text(note))
                 .small()
-                .color(CAD_MUTED),
+                .color(tk.text_muted),
         );
     }
 
@@ -3357,7 +3378,7 @@ fn render_active_evidence_graph_section(
                     sanitize_ui_text(&node.summary_de)
                 ))
                 .small()
-                .color(CAD_MUTED),
+                .color(tk.text_muted),
             );
         }
     });
@@ -3366,7 +3387,7 @@ fn render_active_evidence_graph_section(
         ui.label(
             RichText::new(format!("- {}", sanitize_ui_text(lim)))
                 .small()
-                .color(CAD_AMBER),
+                .color(tk.accent_warning),
         );
     }
 }
@@ -3377,9 +3398,10 @@ fn render_workholding_screening_section(
     req_valid: bool,
     action: &mut OptimizeAction,
 ) {
+    let tk = active_theme_tokens();
     ui.strong(
         RichText::new("Spannmittel-Kandidaten-Screening (getrennt vom aktiven 3D-Modell)")
-            .color(CAD_NAVY),
+            .color(tk.text_primary),
     );
     ui.add_space(3.0);
 
@@ -3394,7 +3416,11 @@ fn render_workholding_screening_section(
                 egui::Button::new(
                     RichText::new("Multi-Fidelity Spannmittel optimieren")
                         .strong()
-                        .color(if can_run { CAD_BLUE } else { CAD_MUTED }),
+                        .color(if can_run {
+                            tk.accent_info
+                        } else {
+                            tk.disabled_text
+                        }),
                 ),
             )
             .clicked()
@@ -3404,15 +3430,15 @@ fn render_workholding_screening_section(
 
         if state.workholding_job_running {
             ui.colored_label(
-                CAD_BLUE,
+                tk.accent_info,
                 RichText::new("Optimierung laeuft im Hintergrund...")
                     .small()
                     .strong(),
             );
             if ui
                 .add(
-                    egui::Button::new(RichText::new("Abbrechen").small().color(HAINBUCH_RED))
-                        .stroke(Stroke::new(1.0_f32, HAINBUCH_RED)),
+                    egui::Button::new(RichText::new("Abbrechen").small().color(tk.accent_primary))
+                        .stroke(Stroke::new(1.0_f32, tk.accent_primary)),
                 )
                 .clicked()
             {
@@ -3444,7 +3470,7 @@ fn render_workholding_screening_section(
                 "Noch kein Spannmittel-Screening berechnet. Kandidaten bleiben bis zur expliziten Uebernahme strikt getrennt vom aktiven 3D-Modell.",
             )
             .small()
-            .color(CAD_MUTED),
+            .color(tk.text_muted),
         );
         return;
     };
@@ -3452,14 +3478,14 @@ fn render_workholding_screening_section(
     ui.add_space(4.0);
     if !state.workholding_stale_reasons.is_empty() {
         Frame::NONE
-            .fill(Color32::from_rgb(254, 240, 240))
-            .stroke(Stroke::new(1.5_f32, HAINBUCH_RED))
+            .fill(tk.error_bg)
+            .stroke(Stroke::new(1.5_f32, tk.accent_primary))
             .corner_radius(CornerRadius::same(5))
             .inner_margin(Margin::symmetric(10, 6))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.colored_label(
-                    HAINBUCH_RED,
+                    tk.accent_primary,
                     RichText::new("STALE / VERALTET — KANDIDATENBERICHT NICHT UEBERNEHMBAR")
                         .strong()
                         .size(12.5),
@@ -3468,7 +3494,7 @@ fn render_workholding_screening_section(
                     ui.label(
                         RichText::new(format!("- {}", sanitize_ui_text(reason)))
                             .small()
-                            .color(CAD_NAVY),
+                            .color(tk.text_primary),
                     );
                 }
             });
@@ -3486,7 +3512,7 @@ fn render_workholding_screening_section(
             wr.best_candidate_id.as_deref().unwrap_or("keiner")
         ))
         .small()
-        .color(CAD_MUTED),
+        .color(tk.text_muted),
     );
 
     if !wr.finalists.is_empty() {
@@ -3534,11 +3560,11 @@ fn render_workholding_screening_section(
                         None => "OEM: keine",
                     };
                     let status_col = if !fin.screening_passed {
-                        HAINBUCH_RED
+                        tk.accent_primary
                     } else if fin.release_allowed && wr.policy_name != "concept_design" {
-                        CAD_GREEN
+                        tk.accent_success
                     } else {
-                        CAD_AMBER
+                        tk.accent_warning
                     };
                     let pareto_prefix = if fin.is_pareto_optimal {
                         "Pareto | "
@@ -3573,8 +3599,8 @@ fn render_workholding_screening_section(
         if let Some(fin) = active_sel_id.and_then(|cid| wr.find_finalist(cid)) {
             ui.add_space(4.0);
             Frame::NONE
-                .fill(Color32::from_rgb(246, 248, 252))
-                .stroke(Stroke::new(1.0_f32, SW_BORDER))
+                .fill(tk.faint_bg)
+                .stroke(Stroke::new(1.0_f32, tk.border))
                 .corner_radius(CornerRadius::same(4))
                 .inner_margin(Margin::symmetric(8, 6))
                 .show(ui, |ui| {
@@ -3585,7 +3611,7 @@ fn render_workholding_screening_section(
                             fin.params.candidate_id
                         ))
                         .small()
-                        .color(CAD_NAVY),
+                        .color(tk.text_primary),
                     );
                     ui.label(
                         RichText::new(format!(
@@ -3599,13 +3625,13 @@ fn render_workholding_screening_section(
                             fin.p9973_tir_um,
                         ))
                         .small()
-                        .color(CAD_NAVY),
+                        .color(tk.text_primary),
                     );
                     ui.colored_label(
                         if fin.release_allowed && wr.policy_name != "concept_design" {
-                            CAD_GREEN
+                            tk.accent_success
                         } else {
-                            CAD_AMBER
+                            tk.accent_warning
                         },
                         RichText::new(format!(
                             "Nachweisniveau: {} | {}",
@@ -3622,7 +3648,7 @@ fn render_workholding_screening_section(
                         ui.label(
                             RichText::new(format!("  Policy-Hinweis: {}", sanitize_ui_text(pv)))
                                 .small()
-                                .color(HAINBUCH_RED),
+                                .color(tk.accent_primary),
                         );
                     }
                 });
@@ -3638,25 +3664,26 @@ enum DeltaGoal {
 }
 
 fn delta_color(delta: f64, goal: DeltaGoal) -> Color32 {
+    let tk = active_theme_tokens();
     if delta.abs() < 1.0e-6 {
-        return CAD_MUTED;
+        return tk.text_muted;
     }
     match goal {
         DeltaGoal::LowerIsBetter => {
             if delta < 0.0 {
-                CAD_GREEN
+                tk.accent_success
             } else {
-                HAINBUCH_RED
+                tk.accent_primary
             }
         }
         DeltaGoal::HigherIsBetter => {
             if delta > 0.0 {
-                CAD_GREEN
+                tk.accent_success
             } else {
-                HAINBUCH_RED
+                tk.accent_primary
             }
         }
-        DeltaGoal::Neutral => CAD_BLUE,
+        DeltaGoal::Neutral => tk.accent_info,
     }
 }
 

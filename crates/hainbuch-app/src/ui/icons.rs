@@ -471,22 +471,27 @@ fn button_visuals(
     pressed: bool,
 ) -> (Color32, Color32, f32) {
     let tk = active_theme_tokens();
+    let base_w = if tk.mode == ThemeMode::HighContrast {
+        1.5
+    } else {
+        1.0
+    };
     if !enabled {
-        return (tk.faint_bg, tk.border, 1.0);
+        return (tk.faint_bg, tk.border, base_w);
     }
     if pressed {
-        return (tk.active_bg, tk.accent_primary, 1.25);
+        return (tk.active_bg, tk.accent_primary, base_w.max(1.25));
     }
     if active {
-        return (tk.active_bg, tk.accent_primary, 1.25);
+        return (tk.active_bg, tk.accent_primary, base_w.max(1.25));
     }
     if hovered {
-        return (tk.hover_bg, tk.accent_info, 1.15);
+        return (tk.hover_bg, tk.accent_info, base_w.max(1.15));
     }
     if highlighted {
-        return (tk.info_bg, tk.accent_info, 1.2);
+        return (tk.info_bg, tk.accent_info, base_w.max(1.2));
     }
-    (tk.surface_bg, tk.border, 1.0)
+    (tk.surface_bg, tk.border, base_w)
 }
 
 struct Palette {
@@ -551,17 +556,17 @@ impl Palette {
                 Self {
                     navy: tk.text_primary,
                     blue: tk.accent_info,
-                    blue_fill: tk.info_bg,
+                    blue_fill: Color32::from_rgb(56, 98, 160),
                     gold_top: Color32::from_rgb(252, 224, 128),
                     gold_side: Color32::from_rgb(232, 184, 68),
-                    gold_dark: Color32::from_rgb(176, 124, 28),
+                    gold_dark: Color32::from_rgb(184, 134, 38),
                     red: tk.accent_primary,
-                    red_fill: tk.error_bg,
+                    red_fill: Color32::from_rgb(138, 46, 56),
                     green: tk.accent_success,
-                    green_fill: tk.success_bg,
+                    green_fill: Color32::from_rgb(30, 108, 76),
                     amber: tk.accent_warning,
-                    slate: tk.text_muted,
-                    steel: Color32::from_rgb(92, 108, 130),
+                    slate: tk.text_secondary,
+                    steel: Color32::from_rgb(122, 140, 166),
                     white: tk.surface_bg,
                 }
             }

@@ -10,9 +10,7 @@ use crate::document::{DocumentController, MeshQualityPreset};
 use crate::ui::dialogs::{mesh_quality_grade_badge, ALL_ISO1940_GRADES};
 use crate::ui::i18n::active_unit_system;
 use crate::ui::manager_tabs::default_tolerance_chain_links;
-use crate::ui::theme::{
-    CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_SURFACE_WHITE,
-};
+use crate::ui::theme::{active_theme_tokens, ThemeMode};
 use crate::ui::CenterMode;
 use crate::workspaces::{
     draw_studio_header, draw_subtab_pill, sanitize_ui_text, studio_card, StudioNavAction,
@@ -358,22 +356,23 @@ fn draw_linked_source_drift_banner(
         .as_deref()
         .map(|s| &s[..s.len().min(12)])
         .unwrap_or("nicht lesbar");
+    let tk = active_theme_tokens();
     Frame::NONE
-        .fill(Color32::from_rgb(254, 240, 240))
-        .stroke(Stroke::new(1.5_f32, HAINBUCH_RED))
+        .fill(tk.error_bg)
+        .stroke(Stroke::new(1.5_f32, tk.accent_primary))
         .corner_radius(CornerRadius::same(5))
         .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.colored_label(
-                HAINBUCH_RED,
+                tk.accent_primary,
                 RichText::new("DRIFT: Verknuepfte CAD-Quelle geaendert — NOT_VERIFIED (Masse/Wuchten/Campbell gesperrt)")
                     .strong(),
             );
             ui.label(
                 RichText::new(format!("Ursache: {}", sanitize_ui_text(&drift.reason)))
                     .small()
-                    .color(CAD_NAVY),
+                    .color(tk.text_primary),
             );
             let live_mat = drift
                 .detected_live_material
@@ -384,7 +383,7 @@ fn draw_linked_source_drift_banner(
                     "SHA-256: alt {old_sha} -> live {live_sha} | Erkanntes Live-Material: {live_mat}"
                 ))
                 .small()
-                .color(CAD_MUTED),
+                .color(tk.text_muted),
             );
             if ui
                 .add(
@@ -393,7 +392,7 @@ fn draw_linked_source_drift_banner(
                             .strong()
                             .color(Color32::WHITE),
                     )
-                    .fill(HAINBUCH_RED),
+                    .fill(tk.selection_fill),
                 )
                 .clicked()
             {
@@ -412,6 +411,7 @@ fn draw_balancing_and_inertia_tab(
     let mp = ctrl.mass_props;
     let mat_verified = ctrl.doc.has_verified_material() && !ctrl.is_linked_source_drifted();
     let unit = active_unit_system();
+    let tk = active_theme_tokens();
 
     draw_linked_source_drift_banner(ui, ctrl, action);
 
@@ -477,7 +477,7 @@ fn draw_balancing_and_inertia_tab(
                         .strong()
                         .color(Color32::WHITE),
                 )
-                .fill(HAINBUCH_RED)
+                .fill(tk.selection_fill)
                 .corner_radius(CornerRadius::same(4));
                 if ui
                     .add_enabled(ctrl.solid.is_some() && mat_verified, opt_btn)
@@ -506,13 +506,13 @@ fn draw_balancing_and_inertia_tab(
             |ui| {
                 if !mat_verified {
                     Frame::NONE
-                        .fill(Color32::from_rgb(254, 240, 240))
-                        .stroke(Stroke::new(1.2_f32, HAINBUCH_RED))
+                        .fill(tk.error_bg)
+                        .stroke(Stroke::new(1.2_f32, tk.accent_primary))
                         .corner_radius(CornerRadius::same(4))
                         .inner_margin(Margin::symmetric(8, 5))
                         .show(ui, |ui| {
                             ui.colored_label(
-                                HAINBUCH_RED,
+                                tk.accent_primary,
                                 RichText::new(
                                     "Material: UNBEKANNT / nicht zugeordnet — Masse nicht verifiziert",
                                 )
@@ -528,7 +528,7 @@ fn draw_balancing_and_inertia_tab(
                                     unit.format_length(mp.center_of_mass[2]),
                                 ))
                                 .small()
-                                .color(CAD_NAVY),
+                                .color(tk.text_primary),
                             );
                         });
                 } else {
@@ -540,7 +540,7 @@ fn draw_balancing_and_inertia_tab(
                             density
                         ))
                         .small()
-                        .color(CAD_MUTED),
+                        .color(tk.text_muted),
                     );
                     ui.add_space(4.0);
                     if let Some(ref tensor) = ctrl.inertia_tensor {
@@ -601,12 +601,13 @@ fn draw_balancing_and_inertia_tab(
                                 RichText::new(
                                     "Traegheitstensor nicht verfuegbar (leerer oder ungueltiger Koerper).",
                                 )
-                                .color(CAD_MUTED),
+                                .color(tk.text_muted),
                             );
                         }
                     } else {
                         ui.label(
-                            RichText::new("Kein aktiver 3D-Volumenkoerper vorhanden.").color(CAD_MUTED),
+                            RichText::new("Kein aktiver 3D-Volumenkoerper vorhanden.")
+                                .color(tk.text_muted),
                         );
                     }
                 }
@@ -617,14 +618,14 @@ fn draw_balancing_and_inertia_tab(
         studio_card(&mut cols[1], "ISO 1940-1 Wuchtguete-Scorecard (Live)", |ui| {
             if !mat_verified {
                 Frame::NONE
-                    .fill(Color32::from_rgb(254, 240, 240))
-                    .stroke(Stroke::new(1.3_f32, HAINBUCH_RED))
+                    .fill(tk.error_bg)
+                    .stroke(Stroke::new(1.3_f32, tk.accent_primary))
                     .corner_radius(CornerRadius::same(5))
                     .inner_margin(Margin::symmetric(10, 8))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.colored_label(
-                            HAINBUCH_RED,
+                            tk.accent_primary,
                             RichText::new(
                                 "NOT_VERIFIED — ISO 1940-1 Wuchtguete gesperrt (Material: UNBEKANNT / nicht zugeordnet)",
                             )
@@ -636,7 +637,7 @@ fn draw_balancing_and_inertia_tab(
                                 "Ohne verifizierten Werkstoff (Dichte) darf keine Unwucht oder Wuchtguete als OK ausgewiesen werden. Bitte Werkstoff manuell zuweisen.",
                             )
                             .small()
-                            .color(CAD_NAVY),
+                            .color(tk.text_primary),
                         );
                     });
             } else if let Some(ref tensor) = ctrl.inertia_tensor {
@@ -657,34 +658,34 @@ fn draw_balancing_and_inertia_tab(
 
                 let (bg_col, border_col, status_txt, status_col) = match rep.status {
                     MetrologyStatus::Pass => (
-                        Color32::from_rgb(235, 249, 240),
-                        CAD_GREEN,
+                        tk.success_bg,
+                        tk.accent_success,
                         format!(
                             "OK - Zielguete {} eingehalten ({})",
                             rep.target_grade.label(),
                             sanitize_ui_text(&rep.achieved_grade)
                         ),
-                        CAD_GREEN,
+                        tk.accent_success,
                     ),
                     MetrologyStatus::NotVerified => (
-                        Color32::from_rgb(255, 248, 232),
-                        CAD_AMBER,
+                        tk.warning_bg,
+                        tk.accent_warning,
                         format!(
                             "NOT_VERIFIED - {}",
                             sanitize_ui_text(&rep.achieved_grade)
                         ),
-                        CAD_AMBER,
+                        tk.accent_warning,
                     ),
                     MetrologyStatus::Fail => (
-                        Color32::from_rgb(254, 240, 240),
-                        HAINBUCH_RED,
+                        tk.error_bg,
+                        tk.accent_primary,
                         format!(
                             "FAIL - Unwucht zu hoch: {} (Ziel: {} <= {:.1} mm/s)",
                             sanitize_ui_text(&rep.achieved_grade),
                             rep.target_grade.label(),
                             rep.target_grade.max_mm_s()
                         ),
-                        HAINBUCH_RED,
+                        tk.accent_primary,
                     ),
                 };
 
@@ -705,7 +706,7 @@ fn draw_balancing_and_inertia_tab(
                                 rep.axis.label()
                             ))
                             .small()
-                            .color(CAD_NAVY),
+                            .color(tk.text_primary),
                         );
                     });
 
@@ -740,11 +741,11 @@ fn draw_balancing_and_inertia_tab(
 
                         ui.strong("Fliehkraft-Unwucht Fu:");
                         let fu_col = if rep.centrifugal_unbalance_force_n > 50.0 {
-                            HAINBUCH_RED
+                            tk.accent_primary
                         } else if rep.centrifugal_unbalance_force_n > 10.0 {
-                            CAD_AMBER
+                            tk.accent_warning
                         } else {
-                            CAD_GREEN
+                            tk.accent_success
                         };
                         ui.colored_label(
                             fu_col,
@@ -770,7 +771,7 @@ fn draw_balancing_and_inertia_tab(
                                 rep.correction_angle_deg
                             ))
                             .strong()
-                            .color(CAD_BLUE),
+                            .color(tk.accent_info),
                         );
                         ui.end_row();
 
@@ -791,14 +792,14 @@ fn draw_balancing_and_inertia_tab(
                         "Tipp: Zum Auswuchten durch Materialabtrag (Bohrung) wird auf der schweren Seite (+180 deg) gebohrt. Der Bauteil-Optimierer kalibriert Durchmesser und Tiefe automatisch im Closed-Loop.",
                     )
                     .small()
-                    .color(CAD_MUTED),
+                    .color(tk.text_muted),
                 );
             } else {
                 ui.label(
                     RichText::new(
                         "Bitte zuerst ein 3D-Bauteil laden oder konstruieren, um die Wuchtguete zu berechnen.",
                     )
-                    .color(CAD_MUTED),
+                    .color(tk.text_muted),
                 );
             }
         });
@@ -816,6 +817,7 @@ fn draw_runout_and_gdt_tab(
     status_toast: &mut String,
     action: &mut MetrologyAction,
 ) {
+    let tk = active_theme_tokens();
     ui.columns(2, |cols| {
         // Left Column: Trigger & Datum Summary
         studio_card(&mut cols[0], "3D-B-Rep Vermessung (ISO 1101)", |ui| {
@@ -824,7 +826,7 @@ fn draw_runout_and_gdt_tab(
                     "Analysiert alle B-Rep Zylinder-, Kegel- und Planflaechen gegen die Haupt-Bezugsachse A und prueft alle angehefteten PMI GD&T-Toleranzen.",
                 )
                 .small()
-                .color(CAD_MUTED),
+                .color(tk.text_muted),
             );
             ui.add_space(8.0);
             let run_btn = egui::Button::new(
@@ -832,7 +834,7 @@ fn draw_runout_and_gdt_tab(
                     .strong()
                     .color(Color32::WHITE),
             )
-            .fill(CAD_BLUE)
+            .fill(tk.info_button_fill)
             .corner_radius(CornerRadius::same(4));
             if ui.add_enabled(ctrl.solid.is_some(), run_btn).clicked() {
                 if let Some(ref solid) = ctrl.solid {
@@ -875,7 +877,7 @@ fn draw_runout_and_gdt_tab(
             if let Some(ref rep) = state.brep_report {
                 if state.brep_mesh_rev != ctrl.mesh_revision {
                     ui.colored_label(
-                        CAD_AMBER,
+                        tk.accent_warning,
                         RichText::new("Hinweis: 3D-Modell wurde geaendert - bitte erneut vermessen.")
                             .small()
                             .strong(),
@@ -944,9 +946,9 @@ fn draw_runout_and_gdt_tab(
                             .map(|fid| format!("F#{fid}"))
                             .unwrap_or_else(|| "UNAUFGELOEST".into());
                         let col = match d.status {
-                            MetrologyStatus::Pass => CAD_GREEN,
-                            MetrologyStatus::Fail => HAINBUCH_RED,
-                            MetrologyStatus::NotVerified => CAD_AMBER,
+                            MetrologyStatus::Pass => tk.accent_success,
+                            MetrologyStatus::Fail => tk.accent_primary,
+                            MetrologyStatus::NotVerified => tk.accent_warning,
                         };
                         let st_lbl = match d.status {
                             MetrologyStatus::Pass => "OK",
@@ -967,7 +969,7 @@ fn draw_runout_and_gdt_tab(
                         "Noch keine 3D-Vermessung durchgefuehrt. Klicke oben auf '3D-B-Rep vermessen'.",
                     )
                     .small()
-                    .color(CAD_MUTED),
+                    .color(tk.text_muted),
                 );
             }
         });
@@ -983,7 +985,7 @@ fn draw_runout_and_gdt_tab(
                         ui.label(
                             RichText::new(format!("{:.2} um", rep.max_radial_runout_um))
                                 .strong()
-                                .color(CAD_BLUE),
+                                .color(tk.accent_info),
                         );
                         ui.end_row();
 
@@ -1009,23 +1011,23 @@ fn draw_runout_and_gdt_tab(
                 ui.add_space(4.0);
 
                 let (ov_txt, ov_col) = match rep.overall_status {
-                    MetrologyStatus::Fail => ("PMI GESAMTBEWERTUNG: FAIL", HAINBUCH_RED),
+                    MetrologyStatus::Fail => ("PMI GESAMTBEWERTUNG: FAIL", tk.accent_primary),
                     MetrologyStatus::NotVerified => {
-                        ("PMI GESAMTBEWERTUNG: NOT_VERIFIED", CAD_AMBER)
+                        ("PMI GESAMTBEWERTUNG: NOT_VERIFIED", tk.accent_warning)
                     }
                     MetrologyStatus::Pass if drawing_only_gdt_count > 0 => {
                         match pmi_verification_scope {
                             PmiVerificationScope::ModelAndDrawingAnnotations => (
                                 "PMI GESAMTBEWERTUNG: NOT_VERIFIED (DrawingOnly ungeprueft)",
-                                CAD_AMBER,
+                                tk.accent_warning,
                             ),
                             PmiVerificationScope::ModelPmiOnlyConcept => (
                                 "PMI GESAMTBEWERTUNG (KONZEPT / NUR MODELL-PMI): drawing_release_allowed=false",
-                                CAD_AMBER,
+                                tk.accent_warning,
                             ),
                         }
                     }
-                    MetrologyStatus::Pass => ("PMI GESAMTBEWERTUNG: PASS", CAD_GREEN),
+                    MetrologyStatus::Pass => ("PMI GESAMTBEWERTUNG: PASS", tk.accent_success),
                 };
                 ui.colored_label(ov_col, RichText::new(ov_txt).strong());
                 ui.label(
@@ -1035,20 +1037,20 @@ fn draw_runout_and_gdt_tab(
                     ))
                     .small()
                     .strong()
-                    .color(CAD_NAVY),
+                    .color(tk.text_primary),
                 );
                 if drawing_only_gdt_count > 0 {
                     let total_mfg = rep
                         .annotated_model_pmi_count
                         .saturating_add(drawing_only_gdt_count);
                     Frame::NONE
-                        .fill(Color32::from_rgb(255, 248, 232))
-                        .stroke(Stroke::new(1.2_f32, CAD_AMBER))
+                        .fill(tk.warning_bg)
+                        .stroke(Stroke::new(1.2_f32, tk.accent_warning))
                         .corner_radius(CornerRadius::same(4))
                         .inner_margin(Margin::symmetric(8, 5))
                         .show(ui, |ui| {
                             ui.colored_label(
-                                CAD_AMBER,
+                                tk.accent_warning,
                                 RichText::new(format!(
                                     "Drawing-Only GD&T (ungeprueft): {} | Modell-PMI geprueft: {}/{} | Fertigungs-GD&T gesamt: {} | drawing_release_allowed=false (Scope: {:?})",
                                     drawing_only_gdt_count,
@@ -1066,7 +1068,7 @@ fn draw_runout_and_gdt_tab(
 
                 if rep.gdt_checks.is_empty() {
                     ui.colored_label(
-                        CAD_AMBER,
+                        tk.accent_warning,
                         RichText::new(
                             "0 GD&T-Pruefungen (NOT_VERIFIED) - keine PMI GD&T-Toleranzen im Modell hinterlegt.",
                         )
@@ -1146,7 +1148,7 @@ fn draw_runout_and_gdt_tab(
                                         ui.label(
                                             RichText::new(trace_summary)
                                                 .small()
-                                                .color(CAD_MUTED),
+                                                .color(tk.text_muted),
                                         )
                                         .on_hover_text(&hover_detail);
                                         if chk.status == MetrologyStatus::NotVerified
@@ -1158,20 +1160,20 @@ fn draw_runout_and_gdt_tab(
                                             ));
                                             ui.label(format!("{:.4}", chk.tolerance_mm));
                                             ui.colored_label(
-                                                CAD_AMBER,
+                                                tk.accent_warning,
                                                 format!("{:+.4}", chk.margin_mm),
                                             );
                                             ui.colored_label(
-                                                CAD_AMBER,
+                                                tk.accent_warning,
                                                 RichText::new("NOT_VERIFIED").strong(),
                                             )
                                             .on_hover_text(&hover_detail);
                                         } else if chk.status == MetrologyStatus::NotVerified {
                                             ui.label("N/V");
                                             ui.label(format!("{:.4}", chk.tolerance_mm));
-                                            ui.colored_label(CAD_AMBER, "-");
+                                            ui.colored_label(tk.accent_warning, "-");
                                             ui.colored_label(
-                                                CAD_AMBER,
+                                                tk.accent_warning,
                                                 RichText::new("NOT_VERIFIED").strong(),
                                             )
                                             .on_hover_text(&hover_detail);
@@ -1183,20 +1185,20 @@ fn draw_runout_and_gdt_tab(
                                             ui.label(format!("{:.4}", chk.tolerance_mm));
                                             ui.colored_label(
                                                 if chk.margin_mm >= 0.0 {
-                                                    CAD_GREEN
+                                                    tk.accent_success
                                                 } else {
-                                                    HAINBUCH_RED
+                                                    tk.accent_primary
                                                 },
                                                 format!("{:+.4}", chk.margin_mm),
                                             );
                                             if chk.status == MetrologyStatus::Pass {
                                                 ui.colored_label(
-                                                    CAD_GREEN,
+                                                    tk.accent_success,
                                                     RichText::new("PASS").strong(),
                                                 );
                                             } else {
                                                 ui.colored_label(
-                                                    HAINBUCH_RED,
+                                                    tk.accent_primary,
                                                     RichText::new("FAIL").strong(),
                                                 );
                                             }
@@ -1209,7 +1211,7 @@ fn draw_runout_and_gdt_tab(
             } else {
                 ui.label(
                     RichText::new("Ergebnisse erscheinen nach Klick auf '3D-B-Rep vermessen'.")
-                        .color(CAD_MUTED),
+                        .color(tk.text_muted),
                 );
             }
         });
@@ -1224,6 +1226,12 @@ fn draw_mesh_audit_tab(
     status_toast: &mut String,
     action: &mut MetrologyAction,
 ) {
+    let tk = active_theme_tokens();
+    let inactive_btn_fill = if tk.mode == ThemeMode::Light {
+        tk.surface_bg
+    } else {
+        ui.style().visuals.widgets.inactive.bg_fill
+    };
     ui.columns(2, |cols| {
         // Left Column: Live MeshQualityPreset switcher + Wireframe toggle
         studio_card(&mut cols[0], "Tessellierung & 3D-Netzsteuerung", |ui| {
@@ -1232,7 +1240,7 @@ fn draw_mesh_audit_tab(
                     "Steuert die OCCT Sehnenabweichung (Deflection) fuer 3D-Darstellung, STL-Export und Geometriepruefung.",
                 )
                 .small()
-                .color(CAD_MUTED),
+                .color(tk.text_muted),
             );
             ui.add_space(8.0);
             ui.strong("Qualitaetsstufe (MeshQualityPreset):");
@@ -1241,19 +1249,19 @@ fn draw_mesh_audit_tab(
                 let active = ctrl.mesh_quality_preset == preset;
                 let btn = egui::Button::new(
                     RichText::new(preset.label_de()).strong().color(if active {
-                        HAINBUCH_RED
+                        tk.accent_primary
                     } else {
-                        CAD_NAVY
+                        tk.text_primary
                     }),
                 )
                 .fill(if active {
-                    Color32::from_rgb(253, 238, 239)
+                    tk.active_bg
                 } else {
-                    SW_SURFACE_WHITE
+                    inactive_btn_fill
                 })
                 .stroke(Stroke::new(
                     if active { 1.5_f32 } else { 1.0_f32 },
-                    if active { HAINBUCH_RED } else { SW_BORDER },
+                    if active { tk.accent_primary } else { tk.border },
                 ))
                 .corner_radius(CornerRadius::same(4));
                 if ui.add_sized([220.0, 26.0], btn).clicked() && !active {
@@ -1279,7 +1287,7 @@ fn draw_mesh_audit_tab(
                     ctrl.mesh_revision
                 ))
                 .small()
-                .color(CAD_MUTED),
+                .color(tk.text_muted),
             );
         });
 
@@ -1289,7 +1297,7 @@ fn draw_mesh_audit_tab(
                 let (grade_lbl, grade_col) = mesh_quality_grade_badge(mq.grade);
                 ui.horizontal_wrapped(|ui| {
                     Frame::NONE
-                        .fill(Color32::from_rgb(245, 248, 252))
+                        .fill(tk.faint_bg)
                         .stroke(Stroke::new(1.5_f32, grade_col))
                         .corner_radius(CornerRadius::same(5))
                         .inner_margin(Margin::symmetric(10, 5))
@@ -1303,12 +1311,12 @@ fn draw_mesh_audit_tab(
                         });
                     ui.add_space(8.0);
                     let (wt_txt, wt_col) = if mq.watertight {
-                        ("Watertight: OK", CAD_GREEN)
+                        ("Watertight: OK", tk.accent_success)
                     } else {
-                        ("Watertight: FAIL", HAINBUCH_RED)
+                        ("Watertight: FAIL", tk.accent_primary)
                     };
                     Frame::NONE
-                        .fill(Color32::from_rgb(245, 248, 252))
+                        .fill(tk.faint_bg)
                         .stroke(Stroke::new(1.5_f32, wt_col))
                         .corner_radius(CornerRadius::same(5))
                         .inner_margin(Margin::symmetric(10, 5))
@@ -1332,9 +1340,9 @@ fn draw_mesh_audit_tab(
                         ui.strong("Kanten-Topologie:");
                         let edge_col =
                             if mq.boundary_edge_count == 0 && mq.non_manifold_edge_count == 0 {
-                                CAD_GREEN
+                                tk.accent_success
                             } else {
-                                HAINBUCH_RED
+                                tk.accent_primary
                             };
                         ui.colored_label(
                             edge_col,
@@ -1357,11 +1365,11 @@ fn draw_mesh_audit_tab(
                         ui.strong("B-Rep-Volumenfehler:");
                         if let Some(err_pct) = mq.brep_volume_error_pct {
                             let col = if err_pct <= 0.5 {
-                                CAD_GREEN
+                                tk.accent_success
                             } else if err_pct <= 2.0 {
-                                CAD_AMBER
+                                tk.accent_warning
                             } else {
-                                HAINBUCH_RED
+                                tk.accent_primary
                             };
                             ui.colored_label(col, format!("{err_pct:.3} %"));
                         } else {
@@ -1372,14 +1380,18 @@ fn draw_mesh_audit_tab(
 
                 if !mq.issues.is_empty() {
                     ui.add_space(8.0);
-                    ui.strong(RichText::new("Hinweise:").color(CAD_AMBER));
+                    ui.strong(RichText::new("Hinweise:").color(tk.accent_warning));
                     for issue in &mq.issues {
-                        ui.colored_label(CAD_AMBER, RichText::new(format!("- {issue}")).small());
+                        ui.colored_label(
+                            tk.accent_warning,
+                            RichText::new(format!("- {issue}")).small(),
+                        );
                     }
                 }
             } else {
                 ui.label(
-                    RichText::new("Kein 3D-Netz fuer Qualitaets-Audit vorhanden.").color(CAD_MUTED),
+                    RichText::new("Kein 3D-Netz fuer Qualitaets-Audit vorhanden.")
+                        .color(tk.text_muted),
                 );
             }
         });
@@ -1402,7 +1414,7 @@ fn draw_mesh_audit_tab(
                     .button(
                         RichText::new("3D-Wandstaerke pruefen")
                             .strong()
-                            .color(CAD_NAVY),
+                            .color(tk.text_primary),
                     )
                     .clicked()
                 {
@@ -1425,23 +1437,23 @@ fn draw_mesh_audit_tab(
                 ui.add_space(6.0);
                 let (dfm_bg, dfm_col, dfm_title) = match dfm.overall_verdict {
                     OverallEngineeringVerdict::Pass if dfm.passed && !dfm.blocking_failed => (
-                        Color32::from_rgb(235, 249, 240),
-                        CAD_GREEN,
+                        tk.success_bg,
+                        tk.accent_success,
                         "DFM GESAMT-VERDICT: PASS (0 blockierende Maengel)",
                     ),
                     OverallEngineeringVerdict::Fail => (
-                        Color32::from_rgb(254, 240, 240),
-                        HAINBUCH_RED,
+                        tk.error_bg,
+                        tk.accent_primary,
                         "DFM GESAMT-VERDICT: FAIL (BLOCKIEREND | passed=false)",
                     ),
                     OverallEngineeringVerdict::ReleaseBlocked => (
-                        Color32::from_rgb(254, 240, 240),
-                        HAINBUCH_RED,
+                        tk.error_bg,
+                        tk.accent_primary,
                         "DFM GESAMT-VERDICT: RELEASE_BLOCKED (passed=false)",
                     ),
                     _ => (
-                        Color32::from_rgb(255, 248, 232),
-                        CAD_AMBER,
+                        tk.warning_bg,
+                        tk.accent_warning,
                         "DFM GESAMT-VERDICT: NOT_VERIFIED (passed=false)",
                     ),
                 };
@@ -1462,11 +1474,11 @@ fn draw_mesh_audit_tab(
                                 dfm.advisory_warning_count
                             ))
                             .small()
-                            .color(CAD_NAVY),
+                            .color(tk.text_primary),
                         );
                         for br in &dfm.blocking_reasons {
                             ui.colored_label(
-                                HAINBUCH_RED,
+                                tk.accent_primary,
                                 RichText::new(format!("- [BLOCKING] {}", sanitize_ui_text(br)))
                                     .small()
                                     .strong(),
@@ -1474,7 +1486,7 @@ fn draw_mesh_audit_tab(
                         }
                         for nv in &dfm.not_verified_reasons {
                             ui.colored_label(
-                                CAD_AMBER,
+                                tk.accent_warning,
                                 RichText::new(format!("- [NOT_VERIFIED] {}", sanitize_ui_text(nv)))
                                     .small(),
                             );
@@ -1484,9 +1496,9 @@ fn draw_mesh_audit_tab(
             if let Some(ref wr) = state.wall_report {
                 ui.add_space(6.0);
                 let col = match wr.status {
-                    WallThicknessStatus::Pass => CAD_GREEN,
-                    WallThicknessStatus::Fail => HAINBUCH_RED,
-                    WallThicknessStatus::NotVerified => CAD_AMBER,
+                    WallThicknessStatus::Pass => tk.accent_success,
+                    WallThicknessStatus::Fail => tk.accent_primary,
+                    WallThicknessStatus::NotVerified => tk.accent_warning,
                 };
                 ui.colored_label(
                     col,
@@ -1522,6 +1534,7 @@ fn draw_mesh_audit_tab(
 }
 
 fn draw_iso2768_and_stackup_tab(state: &mut MetrologyLabState, ui: &mut egui::Ui) {
+    let tk = active_theme_tokens();
     ui.columns(2, |cols| {
         // Left Column: ISO 2768-1 / 2768-2 Calculator
         studio_card(
@@ -1594,7 +1607,7 @@ fn draw_iso2768_and_stackup_tab(state: &mut MetrologyLabState, ui: &mut egui::Ui
                     .show(ui, |ui| {
                         ui.strong("Norm-Bezeichnung:");
                         ui.colored_label(
-                            CAD_BLUE,
+                            tk.accent_info,
                             RichText::new(format!("ISO 2768-{}{}", lc.code(), gc.code())).strong(),
                         );
                         ui.end_row();
@@ -1667,7 +1680,7 @@ fn draw_iso2768_and_stackup_tab(state: &mut MetrologyLabState, ui: &mut egui::Ui
                         for (idx, link) in state.stackup_links.iter_mut().enumerate() {
                             let s_lbl = if link.sign < 0 { "-" } else { "+" };
                             if ui
-                                .small_button(RichText::new(s_lbl).strong().color(CAD_BLUE))
+                                .small_button(RichText::new(s_lbl).strong().color(tk.accent_info))
                                 .clicked()
                             {
                                 link.sign = if link.sign < 0 { 1 } else { -1 };
@@ -1702,7 +1715,7 @@ fn draw_iso2768_and_stackup_tab(state: &mut MetrologyLabState, ui: &mut egui::Ui
                             );
                             if link_count > 1
                                 && ui
-                                    .small_button(RichText::new("X").color(HAINBUCH_RED))
+                                    .small_button(RichText::new("X").color(tk.accent_primary))
                                     .clicked()
                             {
                                 remove_idx = Some(idx);
@@ -1719,7 +1732,7 @@ fn draw_iso2768_and_stackup_tab(state: &mut MetrologyLabState, ui: &mut egui::Ui
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     if ui
-                        .small_button(RichText::new("+ Glied hinzufuegen").color(CAD_GREEN))
+                        .small_button(RichText::new("+ Glied hinzufuegen").color(tk.accent_success))
                         .clicked()
                     {
                         let n = state.stackup_links.len() + 1;
@@ -1767,9 +1780,9 @@ fn draw_iso2768_and_stackup_tab(state: &mut MetrologyLabState, ui: &mut egui::Ui
                         ui.strong("Worst-Case (Arithmetisch):");
                         ui.colored_label(
                             if rep.worst_case_passes {
-                                CAD_GREEN
+                                tk.accent_success
                             } else {
-                                HAINBUCH_RED
+                                tk.accent_primary
                             },
                             RichText::new(format!(
                                 "{:.3} .. {:.3} mm (+/- {:.3} mm) [{}]",
@@ -1785,9 +1798,9 @@ fn draw_iso2768_and_stackup_tab(state: &mut MetrologyLabState, ui: &mut egui::Ui
                         ui.strong("Statistisch RSS (3-Sigma):");
                         ui.colored_label(
                             if rep.rss_passes {
-                                CAD_GREEN
+                                tk.accent_success
                             } else {
-                                HAINBUCH_RED
+                                tk.accent_primary
                             },
                             RichText::new(format!(
                                 "{:.3} .. {:.3} mm (+/- {:.3} mm) [{}]",
@@ -1802,11 +1815,11 @@ fn draw_iso2768_and_stackup_tab(state: &mut MetrologyLabState, ui: &mut egui::Ui
 
                         ui.strong("Prozessfaehigkeit Cpk / PPM:");
                         let cpk_col = if rep.cpk >= 1.33 {
-                            CAD_GREEN
+                            tk.accent_success
                         } else if rep.cpk >= 1.0 {
-                            CAD_AMBER
+                            tk.accent_warning
                         } else {
-                            HAINBUCH_RED
+                            tk.accent_primary
                         };
                         ui.colored_label(
                             cpk_col,
@@ -1833,7 +1846,7 @@ fn draw_iso2768_and_stackup_tab(state: &mut MetrologyLabState, ui: &mut egui::Ui
                                 c.half_band_mm
                             ))
                             .small()
-                            .color(CAD_MUTED),
+                            .color(tk.text_muted),
                         );
                     }
                 }
@@ -1850,6 +1863,7 @@ fn draw_rotordynamics_and_cmm_tab(
     status_toast: &mut String,
     action: &mut MetrologyAction,
 ) {
+    let tk = active_theme_tokens();
     draw_linked_source_drift_banner(ui, ctrl, action);
     ui.columns(2, |cols| {
         // Left: Speed-Dependent Gyroscopic Rotordynamics & Campbell Diagram
@@ -1934,13 +1948,13 @@ fn draw_rotordynamics_and_cmm_tab(
                     ctrl.doc.has_verified_material() && !ctrl.is_linked_source_drifted();
                 if !campbell_mat_verified {
                     Frame::NONE
-                        .fill(Color32::from_rgb(254, 240, 240))
-                        .stroke(Stroke::new(1.2_f32, HAINBUCH_RED))
+                        .fill(tk.error_bg)
+                        .stroke(Stroke::new(1.2_f32, tk.accent_primary))
                         .corner_radius(CornerRadius::same(4))
                         .inner_margin(Margin::symmetric(8, 5))
                         .show(ui, |ui| {
                             ui.colored_label(
-                                HAINBUCH_RED,
+                                tk.accent_primary,
                                 RichText::new(
                                     "NOT_VERIFIED — Campbell-Rotordynamik gesperrt (Material: UNBEKANNT / nicht zugeordnet)",
                                 )
@@ -1956,7 +1970,7 @@ fn draw_rotordynamics_and_cmm_tab(
                         egui::Button::new(
                             RichText::new("Campbell-Diagramm berechnen")
                                 .strong()
-                                .color(CAD_NAVY),
+                                .color(tk.text_primary),
                         ),
                     )
                     .clicked()
@@ -2017,13 +2031,13 @@ fn draw_rotordynamics_and_cmm_tab(
                 if let Some(ref val_err) = state.campbell_validation_error {
                     ui.add_space(4.0);
                     Frame::NONE
-                        .fill(Color32::from_rgb(254, 240, 240))
-                        .stroke(Stroke::new(1.3_f32, HAINBUCH_RED))
+                        .fill(tk.error_bg)
+                        .stroke(Stroke::new(1.3_f32, tk.accent_primary))
                         .corner_radius(CornerRadius::same(4))
                         .inner_margin(Margin::symmetric(8, 5))
                         .show(ui, |ui| {
                             ui.colored_label(
-                                HAINBUCH_RED,
+                                tk.accent_primary,
                                 RichText::new(format!(
                                     "CAMPBELL-EINGABEFEHLER (strikte Pruefung): {}",
                                     sanitize_ui_text(val_err)
@@ -2038,8 +2052,8 @@ fn draw_rotordynamics_and_cmm_tab(
                     ui.add_space(6.0);
                     let (ov_bg, ov_col, ov_lbl) = if !campbell_mat_verified {
                         (
-                            Color32::from_rgb(254, 240, 240),
-                            HAINBUCH_RED,
+                            tk.error_bg,
+                            tk.accent_primary,
                             "CAMPBELL GESAMT-VERDICT: NOT_VERIFIED (Werkstoff unbekannt | operational_release_allowed=false)",
                         )
                     } else {
@@ -2050,24 +2064,24 @@ fn draw_rotordynamics_and_cmm_tab(
                                         == CampbellPhysicalValidityVerdict::ValidWithinPhysicalEnvelope =>
                             {
                                 (
-                                    Color32::from_rgb(235, 249, 240),
-                                    CAD_GREEN,
+                                    tk.success_bg,
+                                    tk.accent_success,
                                     "CAMPBELL GESAMT-VERDICT: PASS (operational_release_allowed=true)",
                                 )
                             }
                             OverallEngineeringVerdict::Fail => (
-                                Color32::from_rgb(254, 240, 240),
-                                HAINBUCH_RED,
+                                tk.error_bg,
+                                tk.accent_primary,
                                 "CAMPBELL GESAMT-VERDICT: FAIL (operational_release_allowed=false)",
                             ),
                             OverallEngineeringVerdict::ReleaseBlocked => (
-                                Color32::from_rgb(254, 240, 240),
-                                HAINBUCH_RED,
+                                tk.error_bg,
+                                tk.accent_primary,
                                 "CAMPBELL GESAMT-VERDICT: RELEASE_BLOCKED (operational_release_allowed=false)",
                             ),
                             _ => (
-                                Color32::from_rgb(255, 248, 232),
-                                CAD_AMBER,
+                                tk.warning_bg,
+                                tk.accent_warning,
                                 "CAMPBELL GESAMT-VERDICT: NOT_VERIFIED (operational_release_allowed=false)",
                             ),
                         }
@@ -2081,11 +2095,13 @@ fn draw_rotordynamics_and_cmm_tab(
                             ui.colored_label(ov_col, RichText::new(ov_lbl).small().strong());
                             let pv_col = match rep.physical_validity.verdict {
                                 CampbellPhysicalValidityVerdict::ValidWithinPhysicalEnvelope => {
-                                    CAD_GREEN
+                                    tk.accent_success
                                 }
                                 CampbellPhysicalValidityVerdict::OutOfPhysicalValidity
-                                | CampbellPhysicalValidityVerdict::InvalidInput => HAINBUCH_RED,
-                                CampbellPhysicalValidityVerdict::NotVerified => CAD_AMBER,
+                                | CampbellPhysicalValidityVerdict::InvalidInput => {
+                                    tk.accent_primary
+                                }
+                                CampbellPhysicalValidityVerdict::NotVerified => tk.accent_warning,
                             };
                             ui.colored_label(
                                 pv_col,
@@ -2104,7 +2120,7 @@ fn draw_rotordynamics_and_cmm_tab(
                                 rep.physical_validity.validity_limit_reason
                             {
                                 ui.colored_label(
-                                    HAINBUCH_RED,
+                                    tk.accent_primary,
                                     RichText::new(format!(
                                         "Grenzwert-Verletzung: {}",
                                         sanitize_ui_text(limit_reason)
@@ -2120,7 +2136,7 @@ fn draw_rotordynamics_and_cmm_tab(
                                     rep.model_provenance.not_equivalent_to_3d_continuum_modal
                                 ))
                                 .small()
-                                .color(CAD_NAVY),
+                                .color(tk.text_primary),
                             );
                         });
                     if let Some(mres) = modal_out {
@@ -2130,11 +2146,11 @@ fn draw_rotordynamics_and_cmm_tab(
                                 if combined.overall_passed
                                     && combined.operational_release_allowed =>
                             {
-                                CAD_GREEN
+                                tk.accent_success
                             }
                             OverallEngineeringVerdict::Fail
-                            | OverallEngineeringVerdict::ReleaseBlocked => HAINBUCH_RED,
-                            _ => CAD_AMBER,
+                            | OverallEngineeringVerdict::ReleaseBlocked => tk.accent_primary,
+                            _ => tk.accent_warning,
                         };
                         ui.colored_label(
                             comb_col,
@@ -2147,7 +2163,7 @@ fn draw_rotordynamics_and_cmm_tab(
                         );
                         if let Some(ref disc) = combined.frequency_discrepancy {
                             ui.colored_label(
-                                CAD_AMBER,
+                                tk.accent_warning,
                                 RichText::new(format!(
                                     "Modell-Diskrepanz (models_are_not_equivalent={}): 3D-Modal f1={:.1} Hz vs. 1D-Campbell f1={:.1} Hz ({:.2}x)",
                                     disc.models_are_not_equivalent,
@@ -2163,13 +2179,13 @@ fn draw_rotordynamics_and_cmm_tab(
                     let col = if rep.overall_verdict == OverallEngineeringVerdict::Fail
                         || rep.status == CampbellStatus::Fail
                     {
-                        HAINBUCH_RED
+                        tk.accent_primary
                     } else if rep.overall_verdict == OverallEngineeringVerdict::Pass
                         && rep.operational_release_allowed
                     {
-                        CAD_GREEN
+                        tk.accent_success
                     } else {
-                        CAD_AMBER
+                        tk.accent_warning
                     };
                     ui.colored_label(
                         col,
@@ -2178,9 +2194,9 @@ fn draw_rotordynamics_and_cmm_tab(
                             .small(),
                     );
                     let search_col = if rep.resonance_search_complete {
-                        CAD_GREEN
+                        tk.accent_success
                     } else {
-                        HAINBUCH_RED
+                        tk.accent_primary
                     };
                     ui.colored_label(
                         search_col,
@@ -2206,12 +2222,12 @@ fn draw_rotordynamics_and_cmm_tab(
                                 rep.damped_mode1_forward_hz
                             ))
                             .small()
-                            .color(CAD_MUTED),
+                            .color(tk.text_muted),
                         );
                     }
                     if rep.orbit_singular_resonance {
                         ui.colored_label(
-                            HAINBUCH_RED,
+                            tk.accent_primary,
                             RichText::new("WARNUNG: Ungedaempfte Resonanz-Singularitaet (Amplitude unbeschraenkt)!")
                                 .small()
                                 .strong(),
@@ -2229,7 +2245,7 @@ fn draw_rotordynamics_and_cmm_tab(
                                 }
                             ))
                             .small()
-                            .color(CAD_BLUE),
+                            .color(tk.accent_info),
                         );
                     }
                     for cs in rep.critical_speeds.iter().take(5) {
@@ -2247,12 +2263,12 @@ fn draw_rotordynamics_and_cmm_tab(
                                 cs.separation_from_operating_pct
                             ))
                             .small()
-                            .color(CAD_MUTED),
+                            .color(tk.text_muted),
                         );
                     }
                     for w in &rep.warnings {
                         ui.colored_label(
-                            CAD_AMBER,
+                            tk.accent_warning,
                             RichText::new(format!("Hinweis: {}", sanitize_ui_text(w))).small(),
                         );
                     }
@@ -2281,7 +2297,11 @@ fn draw_rotordynamics_and_cmm_tab(
                             .suffix(" um"),
                     );
                     if ui
-                        .button(RichText::new("3D-Monte-Carlo").strong().color(CAD_BLUE))
+                        .button(
+                            RichText::new("3D-Monte-Carlo")
+                                .strong()
+                                .color(tk.accent_info),
+                        )
                         .clicked()
                     {
                         let rep = run_3d_tolerance_monte_carlo(&state.mc3d_cfg);
@@ -2291,9 +2311,9 @@ fn draw_rotordynamics_and_cmm_tab(
                 });
                 if let Some(ref mc) = state.mc3d_report {
                     let col = match mc.status {
-                        MetrologyStatus::Pass => CAD_GREEN,
-                        MetrologyStatus::Fail => HAINBUCH_RED,
-                        MetrologyStatus::NotVerified => CAD_AMBER,
+                        MetrologyStatus::Pass => tk.accent_success,
+                        MetrologyStatus::Fail => tk.accent_primary,
+                        MetrologyStatus::NotVerified => tk.accent_warning,
                     };
                     ui.colored_label(
                         col,
@@ -2310,7 +2330,7 @@ fn draw_rotordynamics_and_cmm_tab(
                                 s.pearson_correlation
                             ))
                             .small()
-                            .color(CAD_MUTED),
+                            .color(tk.text_muted),
                         );
                     }
                 }
@@ -2359,7 +2379,7 @@ fn draw_rotordynamics_and_cmm_tab(
                         .button(
                             RichText::new("CMM Soll-Ist pruefen")
                                 .strong()
-                                .color(CAD_NAVY),
+                                .color(tk.text_primary),
                         )
                         .clicked()
                     {
@@ -2408,13 +2428,13 @@ fn draw_rotordynamics_and_cmm_tab(
                         .code_editor(),
                 );
                 if let Some(ref err) = state.cmm_error {
-                    ui.colored_label(HAINBUCH_RED, RichText::new(err).small());
+                    ui.colored_label(tk.accent_primary, RichText::new(err).small());
                 }
                 if let Some(ref cr) = state.cmm_report {
                     let col = match cr.status {
-                        MetrologyStatus::Pass => CAD_GREEN,
-                        MetrologyStatus::Fail => HAINBUCH_RED,
-                        MetrologyStatus::NotVerified => CAD_AMBER,
+                        MetrologyStatus::Pass => tk.accent_success,
+                        MetrologyStatus::Fail => tk.accent_primary,
+                        MetrologyStatus::NotVerified => tk.accent_warning,
                     };
                     ui.colored_label(
                         col,
@@ -2425,12 +2445,12 @@ fn draw_rotordynamics_and_cmm_tab(
                     let reg_col = match cr.registration_status {
                         RegistrationStatus::Converged
                         | RegistrationStatus::DatumConstrained
-                        | RegistrationStatus::FixedNominal => CAD_GREEN,
+                        | RegistrationStatus::FixedNominal => tk.accent_success,
                         RegistrationStatus::RankDeficient
                         | RegistrationStatus::IterationLimit
-                        | RegistrationStatus::Stagnated => CAD_AMBER,
+                        | RegistrationStatus::Stagnated => tk.accent_warning,
                         RegistrationStatus::InvalidCorrespondences
-                        | RegistrationStatus::NumericalFailure => HAINBUCH_RED,
+                        | RegistrationStatus::NumericalFailure => tk.accent_primary,
                     };
                     let cond_txt = cr
                         .registration_condition_number
@@ -2461,13 +2481,13 @@ fn draw_rotordynamics_and_cmm_tab(
                             cr.uncertainty_budget.geometry_reference_uncertainty_um
                         ))
                         .small()
-                        .color(CAD_MUTED),
+                        .color(tk.text_muted),
                     );
                     let scope_col = match cr.conformance_scope {
-                        CmmConformanceScope::SurfaceConformant => CAD_GREEN,
+                        CmmConformanceScope::SurfaceConformant => tk.accent_success,
                         CmmConformanceScope::MeasuredPointsOnly
-                        | CmmConformanceScope::NotVerified => CAD_AMBER,
-                        CmmConformanceScope::NonConformant => HAINBUCH_RED,
+                        | CmmConformanceScope::NotVerified => tk.accent_warning,
+                        CmmConformanceScope::NonConformant => tk.accent_primary,
                     };
                     ui.colored_label(
                         scope_col,
@@ -2484,13 +2504,13 @@ fn draw_rotordynamics_and_cmm_tab(
                     );
                     for note in &cr.free_dof_notes {
                         ui.colored_label(
-                            CAD_AMBER,
+                            tk.accent_warning,
                             RichText::new(format!("DOF: {}", sanitize_ui_text(note))).small(),
                         );
                     }
                     for w in &cr.warnings {
                         ui.colored_label(
-                            CAD_AMBER,
+                            tk.accent_warning,
                             RichText::new(format!("Hinweis: {}", sanitize_ui_text(w))).small(),
                         );
                     }

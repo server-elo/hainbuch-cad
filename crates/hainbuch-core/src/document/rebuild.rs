@@ -2009,3 +2009,241 @@ pub(crate) fn apply_feature_field(kind: &mut FeatureKind, field: &str, val: f64)
     }
     true
 }
+
+fn read_sketch_dimension_field(sketch: &Sketch2D, field: &str) -> Option<f64> {
+    if let Some(rest) = field.strip_prefix("circle_radius:") {
+        let eid = rest.parse::<hainbuch_sketch::EntityId>().ok()?;
+        return sketch.entities.iter().find_map(|e| match *e {
+            hainbuch_sketch::SketchEntity::Circle { id, radius, .. } if id == eid => Some(radius),
+            _ => None,
+        });
+    }
+    if let Some(rest) = field.strip_prefix("rect_w:") {
+        let eid = rest.parse::<hainbuch_sketch::EntityId>().ok()?;
+        return sketch.entities.iter().find_map(|e| match *e {
+            hainbuch_sketch::SketchEntity::Rectangle { id, width, .. } if id == eid => Some(width),
+            _ => None,
+        });
+    }
+    if let Some(rest) = field.strip_prefix("rect_h:") {
+        let eid = rest.parse::<hainbuch_sketch::EntityId>().ok()?;
+        return sketch.entities.iter().find_map(|e| match *e {
+            hainbuch_sketch::SketchEntity::Rectangle { id, height, .. } if id == eid => {
+                Some(height)
+            }
+            _ => None,
+        });
+    }
+    if let Some(rest) = field.strip_prefix("ellipse_rx:") {
+        let eid = rest.parse::<hainbuch_sketch::EntityId>().ok()?;
+        return sketch.entities.iter().find_map(|e| match *e {
+            hainbuch_sketch::SketchEntity::Ellipse { id, rx, .. } if id == eid => Some(rx),
+            _ => None,
+        });
+    }
+    if let Some(rest) = field.strip_prefix("ellipse_ry:") {
+        let eid = rest.parse::<hainbuch_sketch::EntityId>().ok()?;
+        return sketch.entities.iter().find_map(|e| match *e {
+            hainbuch_sketch::SketchEntity::Ellipse { id, ry, .. } if id == eid => Some(ry),
+            _ => None,
+        });
+    }
+    if let Some(rest) = field.strip_prefix("constraint:") {
+        let cid = rest.parse::<hainbuch_sketch::ConstraintId>().ok()?;
+        return sketch.constraints.iter().find_map(|c| {
+            if c.id() != cid {
+                return None;
+            }
+            match *c {
+                hainbuch_sketch::SketchConstraint::Distance { value, .. }
+                | hainbuch_sketch::SketchConstraint::HorizontalDistance { value, .. }
+                | hainbuch_sketch::SketchConstraint::VerticalDistance { value, .. }
+                | hainbuch_sketch::SketchConstraint::Radius { value, .. } => Some(value),
+                hainbuch_sketch::SketchConstraint::Angle { angle_deg, .. } => Some(angle_deg),
+                _ => None,
+            }
+        });
+    }
+    if field == "polygon_circumradius" {
+        return sketch.entities.iter().find_map(|ent| match *ent {
+            hainbuch_sketch::SketchEntity::Point { x, y, .. } => {
+                let r = x.hypot(y);
+                (r > 1e-9).then_some(r)
+            }
+            _ => None,
+        });
+    }
+    if let Some(rest) = field.strip_prefix("point_x:") {
+        let pid = rest.parse::<hainbuch_sketch::EntityId>().ok()?;
+        return sketch.entities.iter().find_map(|e| match *e {
+            hainbuch_sketch::SketchEntity::Point { id, x, .. } if id == pid => Some(x),
+            _ => None,
+        });
+    }
+    if let Some(rest) = field.strip_prefix("point_y:") {
+        let pid = rest.parse::<hainbuch_sketch::EntityId>().ok()?;
+        return sketch.entities.iter().find_map(|e| match *e {
+            hainbuch_sketch::SketchEntity::Point { id, y, .. } if id == pid => Some(y),
+            _ => None,
+        });
+    }
+    None
+}
+
+/// Reads the current scalar value of a bindable feature field, mirroring [`apply_feature_field`].
+pub(crate) fn read_feature_field(kind: &FeatureKind, field: &str) -> Option<f64> {
+    match (kind, field) {
+        (FeatureKind::ExtrudeBoss { depth_mm, .. }, "depth_mm") => Some(*depth_mm),
+        (FeatureKind::ExtrudeCut { depth_mm, .. }, "depth_mm") => Some(*depth_mm),
+        (FeatureKind::Fillet { radius_mm, .. }, "radius_mm") => Some(*radius_mm),
+        (FeatureKind::Fillet { radius_end_mm, .. }, "radius_end_mm") => *radius_end_mm,
+        (FeatureKind::Chamfer { distance_mm, .. }, "distance_mm") => Some(*distance_mm),
+        (FeatureKind::AsymmetricChamfer { dist1_mm, .. }, "dist1_mm" | "distance_1_mm") => {
+            Some(*dist1_mm)
+        }
+        (FeatureKind::AsymmetricChamfer { dist2_mm, .. }, "dist2_mm" | "distance_2_mm") => {
+            Some(*dist2_mm)
+        }
+        (FeatureKind::Shell { thickness_mm, .. }, "thickness_mm") => Some(*thickness_mm),
+        (FeatureKind::HoleWizard { diameter_mm, .. }, "diameter_mm") => Some(*diameter_mm),
+        (FeatureKind::HoleWizard { depth_mm, .. }, "depth_mm") => Some(*depth_mm),
+        (FeatureKind::HoleWizard { x_mm, .. }, "x_mm") => Some(*x_mm),
+        (FeatureKind::HoleWizard { y_mm, .. }, "y_mm") => Some(*y_mm),
+        (
+            FeatureKind::HoleWizard {
+                counterbore_dia_mm, ..
+            },
+            "counterbore_dia_mm",
+        ) => Some(*counterbore_dia_mm),
+        (
+            FeatureKind::HoleWizard {
+                counterbore_depth_mm,
+                ..
+            },
+            "counterbore_depth_mm",
+        ) => Some(*counterbore_depth_mm),
+        (
+            FeatureKind::HoleWizard {
+                countersink_dia_mm, ..
+            },
+            "countersink_dia_mm",
+        ) => Some(*countersink_dia_mm),
+        (
+            FeatureKind::HoleWizard {
+                countersink_angle_deg,
+                ..
+            },
+            "countersink_angle_deg",
+        ) => Some(*countersink_angle_deg),
+        (FeatureKind::Thread { nominal_dia_mm, .. }, "nominal_dia_mm") => Some(*nominal_dia_mm),
+        (FeatureKind::Thread { pitch_mm, .. }, "pitch_mm") => Some(*pitch_mm),
+        (FeatureKind::Thread { length_mm, .. }, "length_mm") => Some(*length_mm),
+        (FeatureKind::Thread { x_mm, .. }, "x_mm") => Some(*x_mm),
+        (FeatureKind::Thread { y_mm, .. }, "y_mm") => Some(*y_mm),
+        (FeatureKind::Thread { plane, .. }, "offset_mm") => Some(plane.offset_mm),
+        (FeatureKind::Knurl { pitch_mm, .. }, "pitch_mm") => Some(*pitch_mm),
+        (FeatureKind::Knurl { length_mm, .. }, "length_mm") => Some(*length_mm),
+        (FeatureKind::Knurl { offset_mm, .. }, "offset_mm") => Some(*offset_mm),
+        (FeatureKind::Knurl { depth_mm, .. }, "depth_mm") => Some(*depth_mm),
+        (FeatureKind::Groove { offset_mm, .. }, "offset_mm") => Some(*offset_mm),
+        (FeatureKind::Groove { width_mm, .. }, "width_mm") => Some(*width_mm),
+        (FeatureKind::Groove { depth_mm, .. }, "depth_mm") => Some(*depth_mm),
+        (FeatureKind::MoveFace { offset_mm, .. }, "offset_mm") => Some(*offset_mm),
+        (
+            FeatureKind::EditRecognizedHole {
+                target_diameter_mm, ..
+            },
+            "target_diameter_mm" | "diameter_mm",
+        ) => *target_diameter_mm,
+        (
+            FeatureKind::EditRecognizedHole {
+                target_depth_mm, ..
+            },
+            "target_depth_mm" | "depth_mm",
+        ) => *target_depth_mm,
+        (FeatureKind::SplitFace { plane, .. }, "offset_mm") => Some(plane.offset_mm),
+        (FeatureKind::SplitFace { plane, .. }, "angle_deg") => Some(plane.angle_deg),
+        (FeatureKind::TextEngrave { height_mm, .. }, "height_mm") => Some(*height_mm),
+        (FeatureKind::TextEngrave { depth_mm, .. }, "depth_mm") => Some(*depth_mm),
+        (FeatureKind::TextEngrave { spacing_mm, .. }, "spacing_mm") => Some(*spacing_mm),
+        (FeatureKind::TextEngrave { plane, .. }, "offset_mm") => Some(plane.offset_mm),
+        (FeatureKind::TextEngrave { plane, .. }, "angle_deg") => Some(plane.angle_deg),
+        (FeatureKind::ThickenSurface { thickness_mm, .. }, "thickness_mm") => Some(*thickness_mm),
+        (FeatureKind::FillPatch { thickness_mm, .. }, "thickness_mm") => Some(*thickness_mm),
+        (FeatureKind::SurfaceKnit { tolerance_mm }, "tolerance_mm") => Some(*tolerance_mm),
+        (FeatureKind::RuledSurface { thickness_mm, .. }, "thickness_mm") => Some(*thickness_mm),
+        (FeatureKind::SurfaceExtend { distance_mm, .. }, "distance_mm") => Some(*distance_mm),
+        (FeatureKind::BoundaryPatchG2 { thickness_mm, .. }, "thickness_mm") => Some(*thickness_mm),
+        (FeatureKind::GuideLoft { twist_deg, .. }, "twist_deg") => Some(*twist_deg),
+        (FeatureKind::CurveDrivenPattern { count, .. }, "count") => Some(f64::from(*count)),
+        (FeatureKind::SheetBaseFlange { base_width_mm, .. }, "base_width_mm") => {
+            Some(*base_width_mm)
+        }
+        (FeatureKind::SheetBaseFlange { base_depth_mm, .. }, "base_depth_mm") => {
+            Some(*base_depth_mm)
+        }
+        (FeatureKind::SheetBaseFlange { params, .. }, "thickness_mm") => Some(params.thickness_mm),
+        (FeatureKind::SheetBaseFlange { params, .. }, "bend_radius_mm") => {
+            Some(params.bend_radius_mm)
+        }
+        (FeatureKind::SheetBaseFlange { params, .. }, "k_factor") => Some(params.k_factor),
+        (FeatureKind::SheetEdgeFlange { flange }, "length_mm") => Some(flange.length_mm),
+        (FeatureKind::SheetEdgeFlange { flange }, "angle_deg") => Some(flange.angle_deg),
+        (FeatureKind::SheetMetal { part }, "base_width_mm") => Some(part.base_width_mm),
+        (FeatureKind::SheetMetal { part }, "base_depth_mm") => Some(part.base_depth_mm),
+        (FeatureKind::SheetMetal { part }, "thickness_mm") => Some(part.params.thickness_mm),
+        (FeatureKind::SheetMetal { part }, "bend_radius_mm") => Some(part.params.bend_radius_mm),
+        (FeatureKind::SheetMetal { part }, "k_factor") => Some(part.params.k_factor),
+        (FeatureKind::SheetMetal { part }, "relief_width_mm") => Some(part.params.relief_width_mm),
+        (FeatureKind::SheetMetal { part }, "relief_depth_mm") => Some(part.params.relief_depth_mm),
+        (
+            FeatureKind::CircularHolePattern {
+                bolt_circle_dia_mm, ..
+            },
+            "bolt_circle_dia_mm",
+        ) => Some(*bolt_circle_dia_mm),
+        (FeatureKind::CircularHolePattern { hole_dia_mm, .. }, "hole_dia_mm") => Some(*hole_dia_mm),
+        (FeatureKind::CircularHolePattern { depth_mm, .. }, "depth_mm") => Some(*depth_mm),
+        (FeatureKind::RevolveBoss { angle_deg, .. }, "angle_deg") => Some(*angle_deg),
+        (FeatureKind::RevolveCut { angle_deg, .. }, "angle_deg") => Some(*angle_deg),
+        (FeatureKind::Draft { angle_deg, .. }, "angle_deg" | "draft_angle_deg") => Some(*angle_deg),
+        (FeatureKind::LoftConic { bottom_dia_mm, .. }, "bottom_dia_mm") => Some(*bottom_dia_mm),
+        (FeatureKind::LoftConic { mid_dia_mm, .. }, "mid_dia_mm") => Some(*mid_dia_mm),
+        (FeatureKind::LoftConic { top_dia_mm, .. }, "top_dia_mm") => Some(*top_dia_mm),
+        (FeatureKind::LoftConic { height_mm, .. }, "height_mm") => Some(*height_mm),
+        (FeatureKind::LinearPattern { spacing_x_mm, .. }, "spacing_x_mm") => Some(*spacing_x_mm),
+        (FeatureKind::LinearPattern { spacing_z_mm, .. }, "spacing_z_mm") => Some(*spacing_z_mm),
+        (FeatureKind::RefPlane { plane, .. }, "offset_mm") => Some(plane.offset_mm),
+        (FeatureKind::RefPlane { plane, .. }, "angle_deg") => Some(plane.angle_deg),
+        (
+            FeatureKind::RefPlane {
+                definition: Some(RefPlaneDef::OffsetAngle { angle_v_deg, .. }),
+                ..
+            },
+            "angle_v_deg",
+        ) => Some(*angle_v_deg),
+        (FeatureKind::Sketch { plane, .. }, "offset_mm") => Some(plane.offset_mm),
+        (FeatureKind::Sketch { plane, .. }, "angle_deg") => Some(plane.angle_deg),
+        (FeatureKind::Sketch { sketch, .. }, other)
+        | (FeatureKind::SketchOnFace { sketch, .. }, other) => {
+            read_sketch_dimension_field(sketch, other)
+        }
+        (FeatureKind::HoleWizard { plane, .. }, "offset_mm")
+        | (FeatureKind::LoftConic { plane, .. }, "offset_mm")
+        | (FeatureKind::MirrorBody { plane, .. }, "offset_mm")
+        | (FeatureKind::Rib { plane, .. }, "offset_mm") => Some(plane.offset_mm),
+        (FeatureKind::Draft { neutral_plane, .. }, "offset_mm") => Some(neutral_plane.offset_mm),
+        (FeatureKind::SweepPipe { outer_dia_mm, .. }, "outer_dia_mm") => Some(*outer_dia_mm),
+        (FeatureKind::SweepPipe { wall_mm, .. }, "wall_mm") => Some(*wall_mm),
+        (
+            FeatureKind::CircularBodyPattern {
+                total_angle_deg, ..
+            },
+            "total_angle_deg",
+        ) => Some(*total_angle_deg),
+        (FeatureKind::Rib { thickness_mm, .. }, "thickness_mm") => Some(*thickness_mm),
+        (FeatureKind::Rib { height_mm, .. }, "height_mm") => Some(*height_mm),
+        (FeatureKind::BooleanCombine { depth_mm, .. }, "depth_mm") => Some(*depth_mm),
+        _ => None,
+    }
+}

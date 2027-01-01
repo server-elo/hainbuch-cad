@@ -30,7 +30,9 @@ use crate::ui::manager_tabs::{
 };
 use crate::ui::property_manager::{draw_property_manager_panel, PropertyAction, SketchPlaneTarget};
 use crate::ui::ribbon::{draw_command_ribbon, RibbonAction, RibbonContext};
-use crate::ui::status_bar::{draw_status_bar_with_level, StatusToastLevel};
+use crate::ui::status_bar::{
+    draw_status_bar_with_assembly, StatusBarAssemblySummary, StatusToastLevel,
+};
 use crate::ui::task_pane::{draw_task_pane, TaskPaneAction, TaskPaneState};
 use crate::ui::theme::{
     active_theme_tokens, apply_hainbuch_theme, apply_hainbuch_theme_mode, ThemeMode, CAD_AMBER,
@@ -802,6 +804,8 @@ fn sync_linked_part_in_assembly(
 fn fresh_drawing_doc_for_part(doc: &PartDocument) -> hainbuch_core::drawing::DrawingDocument {
     hainbuch_core::drawing::DrawingDocument {
         title: doc.name.clone(),
+        date_iso: hainbuch_core::drawing::current_local_date_iso(),
+        sheet_size: hainbuch_core::drawing::SheetSize::A3Landscape,
         datum_tags: doc.pmi_datums.clone(),
         gdt_callouts: doc.pmi_gdt.clone(),
         ..hainbuch_core::drawing::DrawingDocument::default()
@@ -1520,7 +1524,7 @@ impl HainbuchCadApp {
                     } else if !pkg.part.pmi_gdt.is_empty() {
                         drw.gdt_callouts = pkg.part.pmi_gdt.clone();
                     }
-                    self.workspaces.drawing.drawing_cfg = drw;
+                    self.workspaces.drawing.load_saved_drawing_cfg(drw);
                 } else {
                     self.workspaces.drawing.drawing_cfg = fresh_drawing_doc_for_part(&pkg.part);
                 }
@@ -1646,7 +1650,7 @@ impl HainbuchCadApp {
                 let title = drawing.title.clone();
                 self.ctrl.doc.pmi_datums = drawing.datum_tags.clone();
                 self.ctrl.doc.pmi_gdt = drawing.gdt_callouts.clone();
-                self.workspaces.drawing.drawing_cfg = drawing;
+                self.workspaces.drawing.load_saved_drawing_cfg(drawing);
                 self.workspaces.drawing.drawing_out = None;
                 self.dimxpert.sync_from_part_doc(&self.ctrl.doc);
                 self.sync_drawing_freshness();
@@ -8934,7 +8938,7 @@ impl HainbuchCadApp {
                             } else if !pkg.part.pmi_gdt.is_empty() {
                                 drw.gdt_callouts = pkg.part.pmi_gdt.clone();
                             }
-                            self.workspaces.drawing.drawing_cfg = drw;
+                            self.workspaces.drawing.load_saved_drawing_cfg(drw);
                         } else {
                             self.workspaces.drawing.drawing_cfg =
                                 fresh_drawing_doc_for_part(&pkg.part);
@@ -9133,7 +9137,7 @@ impl HainbuchCadApp {
                         let title = drw.title.clone();
                         self.ctrl.doc.pmi_datums = drw.datum_tags.clone();
                         self.ctrl.doc.pmi_gdt = drw.gdt_callouts.clone();
-                        self.workspaces.drawing.drawing_cfg = drw;
+                        self.workspaces.drawing.load_saved_drawing_cfg(drw);
                         self.workspaces.drawing.drawing_out = None;
                         self.dimxpert.sync_from_part_doc(&self.ctrl.doc);
                         self.sync_drawing_freshness();
@@ -10224,7 +10228,7 @@ impl HainbuchCadApp {
                         self.last_published_asm_rev = self.workspaces.assembly.revision;
                     }
                     if let Some(drw) = sess.drawing {
-                        self.workspaces.drawing.drawing_cfg = drw;
+                        self.workspaces.drawing.load_saved_drawing_cfg(drw);
                         self.workspaces.drawing.drawing_out = None;
                     }
                     self.sync_drawing_freshness();
@@ -14587,7 +14591,22 @@ impl HainbuchCadApp {
                 .map(|prog| format!("Lade {}", prog.file_name)),
         };
         let toast_level = self.effective_status_toast_level();
-        draw_status_bar_with_level(
+        let asm_summary = if self.center_mode == CenterMode::Assembly {
+            self.workspaces
+                .assembly
+                .assembly_out_arc()
+                .map(|asm_out| StatusBarAssemblySummary {
+                    component_count: asm_out.components.len(),
+                    total_volume_mm3: asm_out.components.iter().map(|c| c.volume_mm3).sum::<f64>(),
+                    verified_total_mass_grams: asm_out.verified_total_mass_grams,
+                    all_materials_verified: asm_out.all_materials_verified,
+                    any_material_drift: asm_out.components.iter().any(|c| c.source_drift_detected),
+                    build_ms: asm_out.elapsed_ms,
+                })
+        } else {
+            None
+        };
+        draw_status_bar_with_assembly(
             ctx,
             &self.ctrl,
             &mut self.panels,
@@ -14604,6 +14623,8 @@ impl HainbuchCadApp {
             &self.gpu_backend_name,
             self.live_sync.sync_count,
             toast_level,
+            self.center_mode,
+            asm_summary.as_ref(),
         );
     }
 
@@ -19685,6 +19706,7 @@ mod tests {
 
         // 1. No-op frames on Drawing panel: ZERO undo entries, ZERO mesh_revision bumps
         app.center_mode = CenterMode::Drawing;
+        app.workspaces.drawing.show_inspector = true;
         let undo_before = app.ctrl.undo_labels.len();
         let rev_before = app.ctrl.mesh_revision;
         let _ = ctx.run(egui::RawInput::default(), |ctx| app.show_drawing_panel(ctx));
@@ -19878,6 +19900,7 @@ mod tests {
             "cold-reopened .hcproj must preserve valid SHA-256 signoff for 20 mm Rev B"
         );
         app_proj.center_mode = CenterMode::Drawing;
+        app_proj.workspaces.drawing.show_inspector = true;
         let out_proj = ctx.run(egui::RawInput::default(), |ctx| {
             app_proj.show_drawing_panel(ctx)
         });
@@ -32450,6 +32473,7 @@ So
 
         // Switch to Drawing workspace & add 1 Drawing-Only annotation via real UI button click
         app.center_mode = CenterMode::Drawing;
+        app.workspaces.drawing.show_inspector = true;
         app.workspaces.drawing.new_gdt_sym = GdtSymbol::Angularity;
         app.workspaces.drawing.new_gdt_tol = 0.05;
         app.workspaces.drawing.new_gdt_datum = "A".into();
@@ -32868,6 +32892,7 @@ So
         let mut app_a = HainbuchCadApp::new_headless_for_test(doc_a);
         let ctx = egui::Context::default();
         app_a.center_mode = CenterMode::Drawing;
+        app_a.workspaces.drawing.show_inspector = true;
         app_a.workspaces.drawing.drawing_cfg.show_hole_table = true;
         app_a.panels.show_feature_manager = true;
         app_a
@@ -33006,6 +33031,7 @@ So
 
         let mut app_b = HainbuchCadApp::new_headless_for_test(doc_b);
         app_b.center_mode = CenterMode::Drawing;
+        app_b.workspaces.drawing.show_inspector = true;
         app_b.workspaces.drawing.drawing_cfg.show_hole_table = true;
         app_b.panels.show_feature_manager = true;
         app_b
@@ -33878,6 +33904,7 @@ So
         );
 
         app.center_mode = CenterMode::Drawing;
+        app.workspaces.drawing.show_inspector = true;
         // 1. Baseline 4 Model-PMI / 0 DrawingOnly -> PASS, drawing_release_allowed=true (GREEN)
         let out_base = c19b2_click_text(&ctx, &mut app, "PMI-Freigabe pruefen", 0, false);
         let rep_base = app
@@ -38667,6 +38694,7 @@ So
             app_a.workspaces.drawing.source_mode,
             DrawingSourceMode::ActiveAssembly
         );
+        app_a.workspaces.drawing.show_inspector = true;
         app_a.workspaces.drawing.drw_approver = "Dr. H. Pruefer".into();
         app_a.workspaces.drawing.drw_date_iso = "2026-12-30".into();
         app_a.workspaces.drawing.drw_note = "C19C4 Case A Steel Freigabe".into();
@@ -39163,6 +39191,7 @@ So
 
         // Generate & approve synthetic Steel assembly drawing on Case B
         let _ = c19c2_click_text(&ctx_b, &mut app_b, "2D-Baugruppenzeichnung", 0);
+        app_b.workspaces.drawing.show_inspector = true;
         app_b.workspaces.drawing.drw_approver = "Dr. H. Pruefer".into();
         app_b.workspaces.drawing.drw_date_iso = "2026-12-30".into();
         app_b.workspaces.drawing.drw_note = "C19C4 Case B Steel Freigabe".into();
@@ -40341,8 +40370,8 @@ So
         let declared = load_live_declared_candidate_from_repo_docs();
         assert_eq!(declared.latest_github_release, "v19.2.1");
         assert_eq!(declared.cargo_version, env!("CARGO_PKG_VERSION"));
-        assert_eq!(declared.cycle_tag, "19C8");
-        assert_eq!(declared.candidate_version, "v19.25.13-Kandidat");
+        assert_eq!(declared.cycle_tag, "19C9");
+        assert_eq!(declared.candidate_version, "v19.25.14-Kandidat");
         assert_ne!(
             declared.latest_github_release,
             format!("v{}", declared.cargo_version),
@@ -40499,11 +40528,12 @@ So
             live_check.unwrap_err()
         );
 
-        // 6. Explicit negative check: stale 19C3, 19C6, AND 19C7 MUST FAIL on ALL 8 surfaces
+        // 6. Explicit negative check: stale 19C3, 19C6, 19C7, AND 19C8 MUST FAIL on ALL 8 surfaces
         for (stale_cycle, stale_candidate) in [
             ("19C3", "v19.25.7-Kandidat"),
             ("19C6", "v19.25.11-Kandidat"),
             ("19C7", "v19.25.12-Kandidat"),
+            ("19C8", "v19.25.13-Kandidat"),
         ] {
             let cli_ver = format!("Hainbuch CAD 19.4.0 (Zyklus {stale_cycle} / {stale_candidate})");
             let cli_help = format!("{cli_ver}\n");
@@ -42242,6 +42272,105 @@ So
                 .count(),
             0,
             "Redo must preserve 0 heuristic thread hints"
+        );
+    }
+
+    #[test]
+    fn c19c9_bug3_app_assembly_mode_status_bar_shows_assembly_mass_not_part_mass() {
+        use hainbuch_core::assembly::AssemblyDocument;
+        use hainbuch_core::{BasePlane, FeatureKind, MaterialKind, PlaneRef};
+        use hainbuch_sketch::Sketch2D;
+
+        // Build a small distinct single-part document (~62.8 g Steel) so single-part mass is
+        // unmistakably different from the multi-component Hainbuch chuck assembly mass!
+        let mut part_doc = PartDocument::empty("SmallSinglePart");
+        part_doc.material = MaterialKind::AlloySteel42CrMo4;
+        let mut sk = Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, 20.0, 20.0, false);
+        let sk_id = part_doc.push_feature(
+            "SkSmall",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        part_doc.push_feature(
+            "ExtSmall",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+
+        let mut app = HainbuchCadApp::new_headless_for_test(part_doc);
+        let single_part_mass_str = app
+            .panels
+            .unit_system
+            .format_mass_grams(app.ctrl.mass_grams);
+
+        // Load & solve multi-component sample assembly with clearly different verified total mass
+        let asm_doc = AssemblyDocument::sample_hainbuch_chuck_assembly();
+        app.workspaces.assembly.load_assembly(asm_doc);
+        app.workspaces.assembly.resolve_and_sync();
+        let asm_out = app
+            .workspaces
+            .assembly
+            .assembly_out()
+            .expect("solved sample assembly");
+        assert!(asm_out.components.len() >= 2);
+        let asm_mass_g = asm_out
+            .verified_total_mass_grams
+            .expect("sample chuck must have verified total mass");
+        assert!(
+            (asm_mass_g - app.ctrl.mass_grams).abs() > 100.0,
+            "Assembly mass ({asm_mass_g} g) must differ clearly from single-part mass ({} g)",
+            app.ctrl.mass_grams
+        );
+        let expected_asm_mass_str = app.panels.unit_system.format_mass_grams(asm_mass_g);
+        let expected_asm_prefix = format!("Baugruppe ({} Komp.):", asm_out.components.len());
+
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(1400.0, 800.0),
+            )),
+            ..Default::default()
+        };
+
+        // 1. Assembly mode -> live status bar displays Assembly total mass, NOT single-part mass!
+        app.center_mode = CenterMode::Assembly;
+        let out_asm = ctx.run(raw.clone(), |ctx| {
+            app.show_status_bar(ctx);
+        });
+        let asm_texts = c18_all_texts(&out_asm);
+        assert!(
+            asm_texts
+                .iter()
+                .any(|t| t.contains(&expected_asm_prefix) && t.contains(&expected_asm_mass_str)),
+            "Assembly mode status bar must display '{expected_asm_prefix}' and assembly mass '{expected_asm_mass_str}': {asm_texts:?}"
+        );
+        assert!(
+            !asm_texts.iter().any(|t| t.contains(&single_part_mass_str)),
+            "Assembly mode status bar must NOT show single-part mass '{single_part_mass_str}': {asm_texts:?}"
+        );
+
+        // 2. Switching back to Viewport3D restores single-part mass in status bar!
+        app.center_mode = CenterMode::Viewport3D;
+        let out_part = ctx.run(raw, |ctx| {
+            app.show_status_bar(ctx);
+        });
+        let part_texts = c18_all_texts(&out_part);
+        assert!(
+            part_texts.iter().any(|t| t.contains(&single_part_mass_str)),
+            "Viewport3D mode status bar must show single-part mass '{single_part_mass_str}': {part_texts:?}"
+        );
+        assert!(
+            !part_texts.iter().any(|t| t.contains(&expected_asm_prefix)),
+            "Viewport3D mode status bar must NOT show assembly prefix: {part_texts:?}"
         );
     }
 }

@@ -886,6 +886,8 @@ mod tests {
         for (stale_cycle, stale_candidate) in [
             ("19C3", "v19.25.7-Kandidat"),
             ("19C6", "v19.25.11-Kandidat"),
+            ("19C7", "v19.25.12-Kandidat"),
+            ("19C8", "v19.25.13-Kandidat"),
         ] {
             let cli_ver = format!("Hainbuch CAD 19.4.0 (Zyklus {stale_cycle} / {stale_candidate})");
             let cli_help = format!("{cli_ver}\n");
@@ -1202,7 +1204,14 @@ mod tests {
             prod.contains("pub use hainbuch_core::version::"),
             "startup.rs must re-export directly from hainbuch_core::version"
         );
-        for forbidden in ["\"19C3\"", "\"19C6\"", "\"19C7\"", "\"19C8\"", "\"v19.25."] {
+        for forbidden in [
+            "\"19C3\"",
+            "\"19C6\"",
+            "\"19C7\"",
+            "\"19C8\"",
+            "\"19C9\"",
+            "\"v19.25.",
+        ] {
             assert!(
                 !prod.contains(forbidden),
                 "startup.rs non-test code must contain ZERO hardcoded {forbidden} literals"
@@ -1219,7 +1228,14 @@ mod tests {
                 } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
                     let content = std::fs::read_to_string(&path).expect("read rs file");
                     let prod_part = content.split("#[cfg(test)]").next().unwrap_or(&content);
-                    for forbidden in ["\"19C3\"", "\"19C6\"", "\"19C7\"", "\"19C8\"", "\"v19.25."] {
+                    for forbidden in [
+                        "\"19C3\"",
+                        "\"19C6\"",
+                        "\"19C7\"",
+                        "\"19C8\"",
+                        "\"19C9\"",
+                        "\"v19.25.",
+                    ] {
                         assert!(
                             !prod_part.contains(forbidden),
                             "Non-test code in {} must NOT hardcode {forbidden}",

@@ -6,9 +6,7 @@
 //! - Layer 3 (`case_suitability`): Confirmed live-geometry passages, B-Rep SHA-256 binding, and blocking reasons
 //! - Layer 4 (`solver_outcome`): `NotRun` / `BlockedBeforeExport` / `SolverNotInstalled` / `Completed` / `Failed`
 
-use crate::ui::theme::{
-    CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER,
-};
+use crate::ui::theme::{active_theme_tokens, ThemeMode, CAD_GREEN, CAD_MUTED};
 use crate::ui::CenterMode;
 use crate::workspaces::{
     draw_studio_header, sanitize_ui_text, studio_card, LabTempDir, StudioNavAction,
@@ -373,16 +371,17 @@ pub enum OpenFoamLabAction {
 }
 
 fn passage_role_badge(role: CoolantPassageRole) -> (&'static str, Color32) {
+    let tk = active_theme_tokens();
     match role {
-        CoolantPassageRole::ExplicitKssFeature => ("[ExplicitKssFeature]", CAD_GREEN),
+        CoolantPassageRole::ExplicitKssFeature => ("[ExplicitKssFeature]", tk.accent_success),
         CoolantPassageRole::UserConfirmedGeometryBound => {
-            ("[UserConfirmedGeometryBound]", CAD_BLUE)
+            ("[UserConfirmedGeometryBound]", tk.accent_info)
         }
         CoolantPassageRole::CandidateThroughHoleUnconfirmed => {
-            ("[CandidateThroughHoleUnconfirmed]", CAD_AMBER)
+            ("[CandidateThroughHoleUnconfirmed]", tk.accent_warning)
         }
         CoolantPassageRole::BoltOrFastenerHoleExcluded => {
-            ("[BoltOrFastenerHoleExcluded]", HAINBUCH_RED)
+            ("[BoltOrFastenerHoleExcluded]", tk.accent_primary)
         }
     }
 }
@@ -436,18 +435,19 @@ pub fn ui_openfoam_lab(
     ui.add_space(8.0);
 
     // Live OpenFOAM binary detection banner (strictly honest — never claims solver ran or passed!)
+    let tk = active_theme_tokens();
     let foam_bin = state.openfoam_binary().map(Path::to_path_buf);
     let (ban_bg, ban_stroke, ban_col, ban_txt) = match foam_bin.as_ref() {
         Some(path) => (
-            Color32::from_rgb(235, 249, 240),
-            CAD_GREEN,
-            CAD_GREEN,
+            tk.success_bg,
+            tk.accent_success,
+            tk.accent_success,
             format!("OpenFOAM Binary erkannt: {}", path.display()),
         ),
         None => (
-            Color32::from_rgb(255, 248, 232),
-            CAD_AMBER,
-            CAD_AMBER,
+            tk.warning_bg,
+            tk.accent_warning,
+            tk.accent_warning,
             "OpenFOAM (simpleFoam/foamRun) nicht lokal installiert — nur 1D-Vorabschaetzung & Offline-Case-Entwurf (kein 3D-CFD-Nachweis)"
                 .to_string(),
         ),
@@ -498,7 +498,7 @@ pub fn ui_openfoam_lab(
                         egui::Button::new(
                             RichText::new("Aus aktuellem Bauteil erkennen")
                                 .strong()
-                                .color(CAD_BLUE),
+                                .color(tk.accent_info),
                         ),
                     )
                     .on_hover_text(
@@ -533,25 +533,25 @@ pub fn ui_openfoam_lab(
                     "Entdeckte Bohrungs-Kandidaten ({}) — explizite Benutzer-Bestaetigung:",
                     live_candidates_snapshot.len()
                 ))
-                .color(CAD_NAVY),
+                .color(tk.text_primary),
             );
             ui.label(
                 RichText::new(
                     "Schrauben-/Befestigungsbohrungen (BoltOrFastenerHoleExcluded) werden niemals automatisch als KSS-Kanal gewertet; unbestaetigte Durchgangsbohrungen erfordern explizite Freigabe.",
                 )
                 .small()
-                .color(CAD_MUTED),
+                .color(tk.text_muted),
             );
 
             if live_candidates_snapshot.is_empty() {
                 Frame::NONE
-                    .fill(Color32::from_rgb(255, 248, 232))
-                    .stroke(Stroke::new(1.0_f32, CAD_AMBER))
+                    .fill(tk.warning_bg)
+                    .stroke(Stroke::new(1.0_f32, tk.accent_warning))
                     .corner_radius(CornerRadius::same(4))
                     .inner_margin(Margin::symmetric(8, 5))
                     .show(ui, |ui| {
                         ui.colored_label(
-                            CAD_AMBER,
+                            tk.accent_warning,
                             RichText::new(
                                 "0 interne Bohrungs-Kandidaten im B-Rep erkannt — keine Phantom-Kanaele erzeugt (flush_bore_count = 0).",
                             )
@@ -587,8 +587,8 @@ pub fn ui_openfoam_lab(
 
                     ui.push_id(("of_cand_row", cand.face_id), |ui| {
                         Frame::NONE
-                            .fill(Color32::from_rgb(248, 250, 252))
-                            .stroke(Stroke::new(0.8_f32, SW_BORDER))
+                            .fill(tk.faint_bg)
+                            .stroke(Stroke::new(0.8_f32, tk.border))
                             .corner_radius(CornerRadius::same(4))
                             .inner_margin(Margin::symmetric(6, 4))
                             .show(ui, |ui| {
@@ -615,7 +615,7 @@ pub fn ui_openfoam_lab(
                                         ui.label(
                                             RichText::new(sanitize_ui_text(&cand.role_reason))
                                                 .small()
-                                                .color(CAD_MUTED),
+                                                .color(tk.text_muted),
                                         );
                                     }
                                 });
@@ -729,9 +729,9 @@ pub fn ui_openfoam_lab(
                         })
                         .strong()
                         .color(if state.cfg.flush_bore_count > 0 {
-                            CAD_BLUE
+                            tk.accent_info
                         } else {
-                            CAD_AMBER
+                            tk.accent_warning
                         }),
                     );
                     ui.end_row();
@@ -842,13 +842,13 @@ pub fn ui_openfoam_lab(
             if !pre_case_export_allowed {
                 ui.add_space(6.0);
                 Frame::NONE
-                    .fill(Color32::from_rgb(254, 240, 240))
-                    .stroke(Stroke::new(1.2_f32, HAINBUCH_RED))
+                    .fill(tk.error_bg)
+                    .stroke(Stroke::new(1.2_f32, tk.accent_primary))
                     .corner_radius(CornerRadius::same(4))
                     .inner_margin(Margin::symmetric(8, 5))
                     .show(ui, |ui| {
                         ui.colored_label(
-                            HAINBUCH_RED,
+                            tk.accent_primary,
                             RichText::new(
                                 "Case-Export & Solver-Start GESPERRT (fail-closed, 0 Dateien):",
                             )
@@ -857,7 +857,7 @@ pub fn ui_openfoam_lab(
                         );
                         for r in pre_blocking_reasons.iter().take(4) {
                             ui.colored_label(
-                                HAINBUCH_RED,
+                                tk.accent_primary,
                                 RichText::new(format!("- {}", sanitize_ui_text(r))).small(),
                             );
                         }
@@ -865,14 +865,32 @@ pub fn ui_openfoam_lab(
             }
 
             ui.add_space(8.0);
+            let disabled_btn_fill = if tk.mode == ThemeMode::Light {
+                CAD_MUTED
+            } else {
+                tk.faint_bg
+            };
+            let disabled_btn_text = if tk.mode == ThemeMode::Light {
+                Color32::WHITE
+            } else {
+                tk.disabled_text
+            };
             ui.horizontal_wrapped(|ui| {
                 let exp_enabled = has_solid && pre_case_export_allowed;
                 let exp_btn = egui::Button::new(
                     RichText::new("OpenFOAM Case-Ordner exportieren...")
                         .strong()
-                        .color(Color32::WHITE),
+                        .color(if exp_enabled {
+                            Color32::WHITE
+                        } else {
+                            disabled_btn_text
+                        }),
                 )
-                .fill(if exp_enabled { CAD_BLUE } else { CAD_MUTED })
+                .fill(if exp_enabled {
+                    tk.info_button_fill
+                } else {
+                    disabled_btn_fill
+                })
                 .corner_radius(CornerRadius::same(4));
                 let exp_resp = ui
                     .add_enabled(exp_enabled, exp_btn)
@@ -904,9 +922,17 @@ pub fn ui_openfoam_lab(
                 let solve_btn = egui::Button::new(
                     RichText::new("Live mit OpenFOAM rechnen")
                         .strong()
-                        .color(Color32::WHITE),
+                        .color(if solve_enabled {
+                            Color32::WHITE
+                        } else {
+                            disabled_btn_text
+                        }),
                 )
-                .fill(if solve_enabled { HAINBUCH_RED } else { CAD_MUTED })
+                .fill(if solve_enabled {
+                    tk.selection_fill
+                } else {
+                    disabled_btn_fill
+                })
                 .corner_radius(CornerRadius::same(4));
                 let solve_tip = if !pre_case_export_allowed {
                     "Solver-Start blockiert (fail-closed): Case-Eignung / Modellgueltigkeit nicht erfuellt."
@@ -982,18 +1008,18 @@ pub fn ui_openfoam_lab(
         // Right Column: 4 Strictly Separated Integrity Layers
         let (ov_bg, ov_col, ov_lbl) = match effective_overall_verdict {
             OpenFoamOverallVerdict::Pass => (
-                Color32::from_rgb(235, 249, 240),
-                CAD_GREEN,
+                tk.success_bg,
+                tk.accent_success,
                 "GESAMT-VERDICT: PASS (konvergierter 3D-OpenFOAM-Lauf mit Massenbilanz)",
             ),
             OpenFoamOverallVerdict::Fail => (
-                Color32::from_rgb(254, 240, 240),
-                HAINBUCH_RED,
+                tk.error_bg,
+                tk.accent_primary,
                 "GESAMT-VERDICT: FAIL (ungueltiges Regime, veraltete Bindung oder Solver-Fehler)",
             ),
             OpenFoamOverallVerdict::NotVerified => (
-                Color32::from_rgb(255, 248, 232),
-                CAD_AMBER,
+                tk.warning_bg,
+                tk.accent_warning,
                 "GESAMT-VERDICT: NOT_VERIFIED (nur 1D-Vorabschaetzung / Offline-Case-Entwurf — kein 3D-CFD-Nachweis)",
             ),
         };
@@ -1014,8 +1040,8 @@ pub fn ui_openfoam_lab(
             "Layer 1: 1D Analytische Vorabschaetzung (estimation)",
             |ui| {
                 Frame::NONE
-                    .fill(Color32::from_rgb(236, 243, 254))
-                    .stroke(Stroke::new(1.0_f32, CAD_BLUE))
+                    .fill(tk.info_bg)
+                    .stroke(Stroke::new(1.0_f32, tk.accent_info))
                     .corner_radius(CornerRadius::same(4))
                     .inner_margin(Margin::symmetric(8, 5))
                     .show(ui, |ui| {
@@ -1026,7 +1052,7 @@ pub fn ui_openfoam_lab(
                             quick.estimation.scope_label.as_str()
                         };
                         ui.colored_label(
-                            CAD_BLUE,
+                            tk.accent_info,
                             RichText::new(sanitize_ui_text(scope_txt)).strong().small(),
                         );
                         ui.label(
@@ -1038,14 +1064,14 @@ pub fn ui_openfoam_lab(
                                 quick.estimation.confirmed_passage_count,
                             ))
                             .small()
-                            .color(CAD_NAVY),
+                            .color(tk.text_primary),
                         );
                     });
                 ui.add_space(6.0);
 
                 if let Some(ref err) = eval_err {
                     ui.colored_label(
-                        HAINBUCH_RED,
+                        tk.accent_primary,
                         RichText::new(format!("Validierungsfehler: {}", sanitize_ui_text(err)))
                             .strong()
                             .small(),
@@ -1054,14 +1080,10 @@ pub fn ui_openfoam_lab(
                 }
 
                 let (v_bg, v_col) = match quick.flushing_verdict {
-                    FlushingVerdict::Fail => (Color32::from_rgb(254, 240, 240), HAINBUCH_RED),
-                    FlushingVerdict::NotVerified => (Color32::from_rgb(255, 248, 232), CAD_AMBER),
-                    FlushingVerdict::ScreeningMarginal => {
-                        (Color32::from_rgb(255, 248, 232), CAD_AMBER)
-                    }
-                    FlushingVerdict::ScreeningAdequate => {
-                        (Color32::from_rgb(236, 243, 254), CAD_BLUE)
-                    }
+                    FlushingVerdict::Fail => (tk.error_bg, tk.accent_primary),
+                    FlushingVerdict::NotVerified => (tk.warning_bg, tk.accent_warning),
+                    FlushingVerdict::ScreeningMarginal => (tk.warning_bg, tk.accent_warning),
+                    FlushingVerdict::ScreeningAdequate => (tk.info_bg, tk.accent_info),
                 };
                 Frame::NONE
                     .fill(v_bg)
@@ -1101,11 +1123,11 @@ pub fn ui_openfoam_lab(
 
                         ui.strong("Strahlgeschwindigkeit:");
                         let vel_col = if !quick.model_validity.incompressible_model_valid {
-                            HAINBUCH_RED
+                            tk.accent_primary
                         } else if quick.jet_velocity_m_s >= 15.0 {
-                            CAD_BLUE
+                            tk.accent_info
                         } else {
-                            CAD_AMBER
+                            tk.accent_warning
                         };
                         ui.colored_label(
                             vel_col,
@@ -1117,7 +1139,7 @@ pub fn ui_openfoam_lab(
                         ui.label(
                             RichText::new(format!("{:.2} l/min", quick.total_flow_l_min))
                                 .strong()
-                                .color(CAD_BLUE),
+                                .color(tk.accent_info),
                         );
                         ui.end_row();
 
@@ -1130,9 +1152,9 @@ pub fn ui_openfoam_lab(
 
                         ui.strong("Spalt-Leckage (h^3-Gesetz):");
                         let leak_col = if quick.chip_ingress_risk {
-                            HAINBUCH_RED
+                            tk.accent_primary
                         } else {
-                            CAD_BLUE
+                            tk.accent_info
                         };
                         ui.colored_label(
                             leak_col,
@@ -1160,7 +1182,9 @@ pub fn ui_openfoam_lab(
                 if !quick.recommendations_de.is_empty() {
                     ui.add_space(6.0);
                     ui.separator();
-                    ui.strong(RichText::new("Ingenieur-Hinweise (1D Screening):").color(CAD_NAVY));
+                    ui.strong(
+                        RichText::new("Ingenieur-Hinweise (1D Screening):").color(tk.text_primary),
+                    );
                     for rec in &quick.recommendations_de {
                         ui.label(RichText::new(format!("- {}", sanitize_ui_text(rec))).small());
                     }
@@ -1178,24 +1202,24 @@ pub fn ui_openfoam_lab(
                 let mv = &quick.model_validity;
                 let (mv_bg, mv_col, mv_hdr) = match mv.status {
                     OpenFoamModelValidityStatus::IncompressibleValid => (
-                        Color32::from_rgb(235, 249, 240),
-                        CAD_GREEN,
+                        tk.success_bg,
+                        tk.accent_success,
                         format!(
                             "IncompressibleValid — Niedrig-Mach-Regime (Ma = {:.4} < {:.2})",
                             mv.mach_number, mv.max_incompressible_mach
                         ),
                     ),
                     OpenFoamModelValidityStatus::IncompressibleModelInvalidCompressibleRegime => (
-                        Color32::from_rgb(254, 240, 240),
-                        HAINBUCH_RED,
+                        tk.error_bg,
+                        tk.accent_primary,
                         format!(
                             "IncompressibleModelInvalidCompressibleRegime — Inkompressibles Modell UNGUELTIG (Ma = {:.2} >= {:.2}, P_abs/P_atm = {:.2})",
                             mv.mach_number, mv.max_incompressible_mach, mv.pressure_ratio
                         ),
                     ),
                     OpenFoamModelValidityStatus::InvalidInputs => (
-                        Color32::from_rgb(254, 240, 240),
-                        HAINBUCH_RED,
+                        tk.error_bg,
+                        tk.accent_primary,
                         "InvalidInputs — Ungueltige physikalische Eingabeparameter".to_string(),
                     ),
                 };
@@ -1211,7 +1235,7 @@ pub fn ui_openfoam_lab(
                             ui.label(
                                 RichText::new(sanitize_ui_text(&mv.reason))
                                     .small()
-                                    .color(CAD_NAVY),
+                                    .color(tk.text_primary),
                             );
                         }
                     });
@@ -1257,20 +1281,20 @@ pub fn ui_openfoam_lab(
 
                 let (cs_bg, cs_col, cs_hdr) = if is_stale_geom {
                     (
-                        Color32::from_rgb(254, 240, 240),
-                        HAINBUCH_RED,
+                        tk.error_bg,
+                        tk.accent_primary,
                         "STALE GEOMETRY BINDING — Live B-Rep SHA-256 weicht von bestaetigter Bindung ab (case_export_allowed=false)",
                     )
                 } else if cs.case_export_allowed {
                     (
-                        Color32::from_rgb(236, 243, 254),
-                        CAD_BLUE,
+                        tk.info_bg,
+                        tk.accent_info,
                         "CASE EXPORT BEREIT (Offline-Entwurf) — case_export_allowed=true | geometry_binding_verified=true",
                     )
                 } else {
                     (
-                        Color32::from_rgb(254, 240, 240),
-                        HAINBUCH_RED,
+                        tk.error_bg,
+                        tk.accent_primary,
                         "CASE EXPORT BLOCKIERT — case_export_allowed=false (0 Dateien erlaubt)",
                     )
                 };
@@ -1308,7 +1332,11 @@ pub fn ui_openfoam_lab(
                         ui.end_row();
                         ui.strong("Live B-Rep SHA-256:");
                         ui.colored_label(
-                            if is_stale_geom { HAINBUCH_RED } else { CAD_NAVY },
+                            if is_stale_geom {
+                                tk.accent_primary
+                            } else {
+                                tk.text_primary
+                            },
                             RichText::new(format!(
                                 "{}{}",
                                 short_sha_opt(cs.live_geometry_brep_sha256.as_deref()),
@@ -1323,12 +1351,12 @@ pub fn ui_openfoam_lab(
                 if !cs.blocking_reasons.is_empty() {
                     ui.add_space(4.0);
                     ui.colored_label(
-                        HAINBUCH_RED,
+                        tk.accent_primary,
                         RichText::new("Blockierungsgruende (blocking_reasons):").strong().small(),
                     );
                     for reason in &cs.blocking_reasons {
                         ui.colored_label(
-                            HAINBUCH_RED,
+                            tk.accent_primary,
                             RichText::new(format!("- {}", sanitize_ui_text(reason))).small(),
                         );
                     }
@@ -1345,27 +1373,27 @@ pub fn ui_openfoam_lab(
             |ui| {
                 let (so_col, so_lbl) = match effective_solver_outcome {
                     OpenFoamSolverOutcome::NotRun => (
-                        CAD_MUTED,
+                        tk.text_muted,
                         "NotRun — Kein 3D-OpenFOAM-Lauf gestartet (nur 1D-Vorabschaetzung / Offline-Entwurf)",
                     ),
                     OpenFoamSolverOutcome::BlockedBeforeExport => (
-                        HAINBUCH_RED,
+                        tk.accent_primary,
                         "BlockedBeforeExport — Vor Dateierzeugung & Solver-Start blockiert (0 Dateien, 0 Solver-Aufrufe)",
                     ),
                     OpenFoamSolverOutcome::SolverNotInstalled => (
-                        CAD_AMBER,
+                        tk.accent_warning,
                         "SolverNotInstalled — OpenFOAM nicht lokal installiert (Offline-Case-Entwurf, NOT_VERIFIED)",
                     ),
                     OpenFoamSolverOutcome::Completed => (
                         if effective_overall_verdict == OpenFoamOverallVerdict::Pass {
-                            CAD_GREEN
+                            tk.accent_success
                         } else {
-                            CAD_AMBER
+                            tk.accent_warning
                         },
                         "Completed — Lokaler 3D-OpenFOAM-Lauf beendet",
                     ),
                     OpenFoamSolverOutcome::Failed => (
-                        HAINBUCH_RED,
+                        tk.accent_primary,
                         "Failed — Lokaler 3D-OpenFOAM-Lauf fehlgeschlagen / abgebrochen",
                     ),
                 };
@@ -1374,7 +1402,7 @@ pub fn ui_openfoam_lab(
                 if let Some(ref err) = state.last_error {
                     ui.add_space(4.0);
                     ui.colored_label(
-                        HAINBUCH_RED,
+                        tk.accent_primary,
                         RichText::new(sanitize_ui_text(err)).strong().small(),
                     );
                 }
@@ -1382,7 +1410,7 @@ pub fn ui_openfoam_lab(
                 if let Some(ref rep) = state.last_export_report {
                     ui.add_space(4.0);
                     ui.colored_label(
-                        CAD_BLUE,
+                        tk.accent_info,
                         RichText::new(format!(
                             "Offline-Case-Entwurf (NOT_VERIFIED): {} Dateien | {} STL-Dreiecke | omega = {:.1} rad/s",
                             rep.files_written.len(),
@@ -1395,13 +1423,13 @@ pub fn ui_openfoam_lab(
                     ui.label(
                         RichText::new(format!("Case-Ordner: {}", rep.case_dir))
                             .small()
-                            .color(CAD_MUTED),
+                            .color(tk.text_muted),
                     );
                     if let Some(ref mf) = rep.case_manifest_path {
                         ui.label(
                             RichText::new(format!("Manifest: {mf}"))
                                 .small()
-                                .color(CAD_MUTED),
+                                .color(tk.text_muted),
                         );
                     }
                     egui::CollapsingHeader::new(
@@ -1413,7 +1441,7 @@ pub fn ui_openfoam_lab(
                     )
                     .show(ui, |ui| {
                         for f in &rep.files_written {
-                            ui.label(RichText::new(f).small().monospace().color(CAD_MUTED));
+                            ui.label(RichText::new(f).small().monospace().color(tk.text_muted));
                         }
                     });
                 }
@@ -1422,16 +1450,16 @@ pub fn ui_openfoam_lab(
                     ui.add_space(6.0);
                     let (status_lbl, col) = match solve.convergence_status {
                         hainbuch_core::openfoam::OpenFoamConvergenceStatus::Converged => {
-                            ("KONVERGIERT (OK)", CAD_GREEN)
+                            ("KONVERGIERT (OK)", tk.accent_success)
                         }
                         hainbuch_core::openfoam::OpenFoamConvergenceStatus::NotConverged => {
-                            ("BEENDET, NICHT KONVERGIERT (WARN)", CAD_AMBER)
+                            ("BEENDET, NICHT KONVERGIERT (WARN)", tk.accent_warning)
                         }
                         hainbuch_core::openfoam::OpenFoamConvergenceStatus::NotVerified => {
-                            ("NICHT VERIFIZIERT (KONTINUITAET FEHLT)", CAD_AMBER)
+                            ("NICHT VERIFIZIERT (KONTINUITAET FEHLT)", tk.accent_warning)
                         }
                         hainbuch_core::openfoam::OpenFoamConvergenceStatus::Failed => {
-                            ("FEHLGESCHLAGEN (FAIL)", HAINBUCH_RED)
+                            ("FEHLGESCHLAGEN (FAIL)", tk.accent_primary)
                         }
                     };
                     ui.colored_label(
@@ -1446,13 +1474,15 @@ pub fn ui_openfoam_lab(
                         ui.label(
                             RichText::new(sanitize_ui_text(&solve.termination_reason))
                                 .small()
-                                .color(CAD_MUTED),
+                                .color(tk.text_muted),
                         );
                     }
                     let cons_col = match solve.conservation_status {
-                        ConservationStatus::Verified => CAD_GREEN,
-                        ConservationStatus::Missing => CAD_AMBER,
-                        ConservationStatus::Violated | ConservationStatus::Invalid => HAINBUCH_RED,
+                        ConservationStatus::Verified => tk.accent_success,
+                        ConservationStatus::Missing => tk.accent_warning,
+                        ConservationStatus::Violated | ConservationStatus::Invalid => {
+                            tk.accent_primary
+                        }
                     };
                     let cum_txt = solve
                         .final_continuity_error
@@ -1484,7 +1514,7 @@ pub fn ui_openfoam_lab(
                                     RichText::new(&solve.stdout_tail)
                                         .small()
                                         .monospace()
-                                        .color(CAD_MUTED),
+                                        .color(tk.text_muted),
                                 );
                             },
                         );
