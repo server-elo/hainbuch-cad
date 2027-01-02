@@ -2584,6 +2584,132 @@ pub struct DrawingLayoutBounds {
     pub views: Vec<(String, SheetRect)>,
 }
 
+#[derive(Debug, Clone)]
+struct HoleTableRenderPlan {
+    title: String,
+    header: &'static str,
+    rows: Vec<String>,
+    callout_indices: Vec<usize>,
+}
+
+fn build_hole_table_render_plan(
+    hole_table: &[HoleTableEntry],
+    max_data_rows: usize,
+) -> HoleTableRenderPlan {
+    let cap = max_data_rows.max(1);
+    if hole_table.len() <= cap {
+        let rows = hole_table
+            .iter()
+            .map(|h| {
+                format!(
+                    "{} | {:.1} | {:.1} | {} | {:.1}",
+                    h.tag,
+                    h.x_mm,
+                    h.y_mm,
+                    format_hole_dia_col(h),
+                    h.depth_mm
+                )
+            })
+            .collect();
+        return HoleTableRenderPlan {
+            title: "BOHRUNGSTABELLE".to_string(),
+            header: "Pos | X | Y | Ø / Gewinde | Tiefe",
+            rows,
+            callout_indices: (0..hole_table.len()).collect(),
+        };
+    }
+
+    // Compactly group identical repeated holes (same view, thread designation, diameter, depth)
+    // so dense multi-pattern parts (e.g. 46-hole Spindelflansch) stay crisp and NEVER overflow.
+    type GroupKey = (String, Option<String>, i32, i32);
+    let mut keys: Vec<GroupKey> = Vec::new();
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (idx, h) in hole_table.iter().enumerate() {
+        let key: GroupKey = (
+            h.view_name.clone(),
+            h.thread_label.clone(),
+            (h.diameter_mm * 10.0).round() as i32,
+            (h.depth_mm * 10.0).round() as i32,
+        );
+        if let Some(pos) = keys.iter().position(|k| *k == key) {
+            groups[pos].push(idx);
+        } else {
+            keys.push(key);
+            groups.push(vec![idx]);
+        }
+    }
+
+    let mut grouped_rows: Vec<(String, usize, usize)> = Vec::with_capacity(groups.len());
+    for idxs in &groups {
+        let Some(&first_idx) = idxs.first() else {
+            continue;
+        };
+        let rep = &hole_table[first_idx];
+        let dia_col = format_hole_dia_col(rep);
+        let row_txt = if idxs.len() == 1 {
+            format!(
+                "{} | ({:.1}, {:.1}) | {} | {:.1}",
+                rep.tag, rep.x_mm, rep.y_mm, dia_col, rep.depth_mm
+            )
+        } else {
+            let radii: Vec<f64> = idxs
+                .iter()
+                .map(|&i| hole_table[i].x_mm.hypot(hole_table[i].y_mm))
+                .collect();
+            let r_mean = radii.iter().sum::<f64>() / (radii.len() as f64).max(1.0);
+            let is_bolt_circle = r_mean > 1.0 && radii.iter().all(|&r| (r - r_mean).abs() <= 0.35);
+            let loc = if is_bolt_circle {
+                format!("TK Ø{:.1}", 2.0 * r_mean)
+            } else {
+                let last_tag = idxs
+                    .last()
+                    .and_then(|&i| hole_table.get(i))
+                    .map(|h| h.tag.as_str())
+                    .unwrap_or(rep.tag.as_str());
+                format!("{}..{}", rep.tag, last_tag)
+            };
+            format!(
+                "{}× {} | {} | {:.1}",
+                idxs.len(),
+                dia_col,
+                loc,
+                rep.depth_mm
+            )
+        };
+        grouped_rows.push((row_txt, idxs.len(), first_idx));
+    }
+
+    let (rows, callout_indices) = if grouped_rows.len() <= cap {
+        let rows = grouped_rows.iter().map(|(s, _, _)| s.clone()).collect();
+        let callouts = grouped_rows.iter().map(|(_, _, fi)| *fi).collect();
+        (rows, callouts)
+    } else {
+        let keep = cap.saturating_sub(1);
+        let mut rows: Vec<String> = grouped_rows
+            .iter()
+            .take(keep)
+            .map(|(s, _, _)| s.clone())
+            .collect();
+        let omitted_holes: usize = grouped_rows.iter().skip(keep).map(|(_, cnt, _)| *cnt).sum();
+        rows.push(format!(
+            "+{omitted_holes} weitere Bohrungen (alle Details: A3/A2 oder --json)"
+        ));
+        let callouts = grouped_rows
+            .iter()
+            .take(keep)
+            .map(|(_, _, fi)| *fi)
+            .collect();
+        (rows, callouts)
+    };
+
+    HoleTableRenderPlan {
+        title: format!("BOHRUNGSTABELLE (KOMPAKT — {} BOHRUNGEN)", hole_table.len()),
+        header: "Anz / Pos | Lage / TK | Ø / Gewinde | Tiefe",
+        rows,
+        callout_indices,
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct SheetTableGeometry {
     border: SheetRect,
@@ -2598,6 +2724,7 @@ struct SheetTableGeometry {
     gdt_row_h: f64,
     gdt_hdr_h: f64,
     hole_row_h: f64,
+    hole_max_data_rows: usize,
     bom_row_h: f64,
 }
 
@@ -2605,7 +2732,7 @@ fn compute_sheet_table_geometry(
     sw: f64,
     sh: f64,
     cfg: &DrawingDocument,
-    hole_count: usize,
+    hole_table_entries: &[HoleTableEntry],
     knurl_count: usize,
     pmi_dim_count: usize,
 ) -> SheetTableGeometry {
@@ -2623,11 +2750,11 @@ fn compute_sheet_table_geometry(
     let title_block = SheetRect::from_xywh(tb_x, tb_y, tb_w, tb_h);
 
     let mut right_top = tb_y;
-    let min_right_table_y = by + 11.5 + 22.0;
     let bom_row_h = 4.4;
+    let bom_min_table_y = by + 11.5 + (bh * 0.48).max(92.0) + 3.0;
     let bom_table = if !cfg.bom_items.is_empty() {
         let bom_h = bom_row_h * (cfg.bom_items.len() as f64 + 1.0);
-        let max_bom_h = (right_top - min_right_table_y - 1.5).max(bom_row_h * 2.0);
+        let max_bom_h = (right_top - bom_min_table_y - 1.5).max(bom_row_h * 2.0);
         let eff_h = bom_h.min(max_bom_h);
         let bom_y = (right_top - eff_h - 1.5).max(by + 11.0);
         let final_h = eff_h.min((right_top - bom_y - 1.0).max(bom_row_h));
@@ -2637,10 +2764,25 @@ fn compute_sheet_table_geometry(
         None
     };
 
+    // Protect a generous vertical height budget for the right view column (`Left` + `Section/ISO`)
+    // so dense hole tables (e.g. 46-hole Spindelflansch) NEVER swallow the sheet and crush scale to 1:10.
+    let min_right_view_h = if bom_table.is_some() {
+        (bh * 0.48).max(92.0)
+    } else {
+        (bh * 0.52).max(98.0)
+    };
+    let min_right_table_y = by + 11.5 + min_right_view_h + 3.0;
     let hole_row_h = 3.8;
-    let hole_table = if cfg.show_hole_table && hole_count > 0 {
-        let ht_h = hole_row_h * (hole_count as f64 + 2.0);
-        let max_ht_h = (right_top - min_right_table_y - 1.5).max(hole_row_h * 2.0);
+    let max_ht_cap = (bh * 0.30).max(hole_row_h * 4.0);
+    let max_ht_h = (right_top - min_right_table_y - 1.5)
+        .min(max_ht_cap)
+        .max(hole_row_h * 3.0);
+    let hole_max_data_rows = ((max_ht_h / hole_row_h).floor() as usize)
+        .saturating_sub(2)
+        .max(1);
+    let hole_table = if cfg.show_hole_table && !hole_table_entries.is_empty() {
+        let plan = build_hole_table_render_plan(hole_table_entries, hole_max_data_rows);
+        let ht_h = hole_row_h * (plan.rows.len() as f64 + 2.0);
         let eff_h = ht_h.min(max_ht_h);
         let ht_y = (right_top - eff_h - 1.5).max(by + 11.0);
         let final_h = eff_h.min((right_top - ht_y - 1.0).max(hole_row_h * 2.0));
@@ -2703,6 +2845,7 @@ fn compute_sheet_table_geometry(
         gdt_row_h,
         gdt_hdr_h,
         hole_row_h,
+        hole_max_data_rows,
         bom_row_h,
     }
 }
@@ -2784,7 +2927,7 @@ pub fn compute_drawing_layout_bounds(drw: &DrawingOutput) -> DrawingLayoutBounds
         drw.sheet_width_mm,
         drw.sheet_height_mm,
         &drw.config,
-        drw.hole_table.len(),
+        &drw.hole_table,
         drw.detected_knurls.len(),
         drw.pmi_dimensions.len(),
     );
@@ -4730,6 +4873,18 @@ impl DrawingDocument {
     pub fn revoke_approval(&mut self) {
         self.approval = None;
     }
+    /// Returns the recommended ISO 216 sheet size for a part with bounding-box extents
+    /// `bbox_mm = [dx_mm, dy_mm, dz_mm]` and `hole_count` bores (`A3Landscape` for parts
+    /// larger than `110 mm` or with `> 8` holes, else `A4Landscape`).
+    pub fn recommended_sheet_size_for_part(bbox_mm: [f64; 3], hole_count: usize) -> SheetSize {
+        let max_dim = bbox_mm[0].abs().max(bbox_mm[1].abs()).max(bbox_mm[2].abs());
+        if max_dim > 110.0 || hole_count > 8 {
+            SheetSize::A3Landscape
+        } else {
+            SheetSize::A4Landscape
+        }
+    }
+
     pub fn for_part(doc: &PartDocument) -> Self {
         Self {
             title: doc.name.clone(),
@@ -5164,7 +5319,7 @@ pub fn generate_drawing_with_tnp(
         sw,
         sh,
         config,
-        hole_table.len(),
+        &hole_table,
         detected_knurls.len(),
         part_doc.pmi_dimensions.len(),
     );
@@ -7373,7 +7528,7 @@ fn render_drawing_svg_with_stale_banner(
         sw,
         sh,
         &drw.config,
-        drw.hole_table.len(),
+        &drw.hole_table,
         drw.detected_knurls.len(),
         drw.pmi_dimensions.len(),
     );
@@ -8215,8 +8370,12 @@ fn render_drawing_svg_with_stale_banner(
 
     // Automatic DIN-style Hole Table (`BOHRUNGSTABELLE`) + callout tags on each hole's projected view
     if let Some(ht_rect) = table_geom.hole_table {
+        let ht_plan = build_hole_table_render_plan(&drw.hole_table, table_geom.hole_max_data_rows);
         let fallback_view = hole_table_callout_view(drw);
-        for (idx, h) in drw.hole_table.iter().enumerate() {
+        for (call_idx, &orig_idx) in ht_plan.callout_indices.iter().enumerate() {
+            let Some(h) = drw.hole_table.get(orig_idx) else {
+                continue;
+            };
             let Some(tv) = drw
                 .views
                 .iter()
@@ -8228,7 +8387,7 @@ fn render_drawing_svg_with_stale_banner(
             let (hu, hv) =
                 remap_uv_for_broken_view(&tv.name, h.x_mm, h.y_mm, &drw.config.broken_views);
             let (hx, hy) = map_view_pt(tv, hu as f32, hv as f32);
-            let ang = -std::f64::consts::FRAC_PI_4 + (idx as f64) * 0.55;
+            let ang = -std::f64::consts::FRAC_PI_4 + (call_idx as f64) * 0.55;
             let dist = safe_clamp(h.diameter_mm * 0.5 * tv.scale + 5.0, 6.0, 14.0);
             let lx = safe_clamp(hx + dist * ang.cos(), bx + 6.0, bx + bw - 14.0);
             let ly = safe_clamp(hy + dist * ang.sin(), by + 10.0, by + bh - 10.0);
@@ -8253,9 +8412,10 @@ fn render_drawing_svg_with_stale_banner(
         );
         let _ = writeln!(
             svg,
-            r##"<text x="{:.1}" y="{:.1}" font-size="2.3" font-weight="bold" fill="#111827">BOHRUNGSTABELLE</text>"##,
+            r##"<text x="{:.1}" y="{:.1}" font-size="2.3" font-weight="bold" fill="#111827">{}</text>"##,
             tb_x + 2.0,
-            ht_y + 2.8
+            ht_y + 2.8,
+            escape_xml(&fit_text_to_mm(&ht_plan.title, tb_w - 4.0, 2.3))
         );
         let hdr_y = ht_y + row_h;
         let _ = writeln!(
@@ -8264,13 +8424,14 @@ fn render_drawing_svg_with_stale_banner(
         );
         let _ = writeln!(
             svg,
-            r##"<text x="{:.1}" y="{:.1}" font-size="2.15" font-weight="bold" fill="#111827">Pos | X | Y | Ø / Gewinde | Tiefe</text>"##,
+            r##"<text x="{:.1}" y="{:.1}" font-size="2.15" font-weight="bold" fill="#111827">{}</text>"##,
             tb_x + 2.0,
-            hdr_y + 2.8
+            hdr_y + 2.8,
+            escape_xml(&fit_text_to_mm(ht_plan.header, tb_w - 4.0, 2.15))
         );
-        for (idx, h) in drw.hole_table.iter().enumerate() {
+        for (idx, raw_row) in ht_plan.rows.iter().enumerate() {
             let ry = ht_y + row_h * ((idx + 2) as f64);
-            if ry + row_h > ht_y + ht_h + 0.5 {
+            if ry + row_h > ht_y + ht_h + 0.15 {
                 break;
             }
             let _ = writeln!(
@@ -8278,15 +8439,7 @@ fn render_drawing_svg_with_stale_banner(
                 r##"<line x1="{tb_x:.1}" y1="{ry:.1}" x2="{:.1}" y2="{ry:.1}" stroke="#9ca3af" stroke-width="0.2"/>"##,
                 tb_x + tb_w
             );
-            let dia_col = format_hole_dia_col(h);
-            let row_txt = fit_text_to_mm(
-                &format!(
-                    "{} | {:.1} | {:.1} | {} | {:.1}",
-                    h.tag, h.x_mm, h.y_mm, dia_col, h.depth_mm
-                ),
-                tb_w - 4.0,
-                2.05,
-            );
+            let row_txt = fit_text_to_mm(raw_row, tb_w - 4.0, 2.05);
             let _ = writeln!(
                 svg,
                 r##"<text x="{:.1}" y="{:.1}" font-size="2.05" fill="#1f2937">{}</text>"##,
@@ -8707,7 +8860,7 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput, stale_banner_detail: Optio
         drw.sheet_width_mm,
         drw.sheet_height_mm,
         &drw.config,
-        drw.hole_table.len(),
+        &drw.hole_table,
         drw.detected_knurls.len(),
         drw.pmi_dimensions.len(),
     );
@@ -9517,8 +9670,12 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput, stale_banner_detail: Optio
 
     // Automatic DIN-style Hole Table (`BOHRUNGSTABELLE`) + callout tags in PDF
     if let Some(ht_rect) = table_geom.hole_table {
+        let ht_plan = build_hole_table_render_plan(&drw.hole_table, table_geom.hole_max_data_rows);
         let fallback_view = hole_table_callout_view(drw);
-        for (idx, h) in drw.hole_table.iter().enumerate() {
+        for (call_idx, &orig_idx) in ht_plan.callout_indices.iter().enumerate() {
+            let Some(h) = drw.hole_table.get(orig_idx) else {
+                continue;
+            };
             let Some(tv) = drw
                 .views
                 .iter()
@@ -9530,7 +9687,7 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput, stale_banner_detail: Optio
             let (hu, hv) =
                 remap_uv_for_broken_view(&tv.name, h.x_mm, h.y_mm, &drw.config.broken_views);
             let (hx, hy) = map_view_pt(tv, hu as f32, hv as f32);
-            let ang = -std::f64::consts::FRAC_PI_4 + (idx as f64) * 0.55;
+            let ang = -std::f64::consts::FRAC_PI_4 + (call_idx as f64) * 0.55;
             let dist = safe_clamp(h.diameter_mm * 0.5 * tv.scale + 5.0, 6.0, 14.0);
             let lx = safe_clamp(hx + dist * ang.cos(), bx + 6.0, bx + bw - 14.0);
             let ly = safe_clamp(hy + dist * ang.sin(), by + 10.0, by + bh - 10.0);
@@ -9563,9 +9720,10 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput, stale_banner_detail: Optio
         );
         let _ = writeln!(
             content,
-            "BT /F1 6.5 Tf 0.07 0.09 0.13 rg {:.2} {:.2} Td (BOHRUNGSTABELLE) Tj ET",
+            "BT /F1 6.5 Tf 0.07 0.09 0.13 rg {:.2} {:.2} Td ({}) Tj ET",
             x_pdf(tb_x + 2.0),
-            y_pdf(ht_y + 2.8)
+            y_pdf(ht_y + 2.8),
+            pdf_escape(&fit_text_to_mm(&ht_plan.title, tb_w - 4.0, 2.3))
         );
         let hdr_y = ht_y + row_h;
         let _ = writeln!(
@@ -9581,11 +9739,11 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput, stale_banner_detail: Optio
             "BT /F1 6.0 Tf 0.07 0.09 0.13 rg {:.2} {:.2} Td ({}) Tj ET",
             x_pdf(tb_x + 2.0),
             y_pdf(hdr_y + 2.8),
-            pdf_escape("Pos | X | Y | Ø / Gewinde | Tiefe")
+            pdf_escape(&fit_text_to_mm(ht_plan.header, tb_w - 4.0, 2.15))
         );
-        for (idx, h) in drw.hole_table.iter().enumerate() {
+        for (idx, raw_row) in ht_plan.rows.iter().enumerate() {
             let ry = ht_y + row_h * ((idx + 2) as f64);
-            if ry + row_h > ht_y + ht_h + 0.5 {
+            if ry + row_h > ht_y + ht_h + 0.15 {
                 break;
             }
             let _ = writeln!(
@@ -9596,18 +9754,7 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput, stale_banner_detail: Optio
                 x_pdf(tb_x + tb_w),
                 y_pdf(ry)
             );
-            let row_txt = fit_text_to_mm(
-                &format!(
-                    "{} | {:.1} | {:.1} | {} | {:.1}",
-                    h.tag,
-                    h.x_mm,
-                    h.y_mm,
-                    format_hole_dia_col(h),
-                    h.depth_mm
-                ),
-                tb_w - 4.0,
-                2.05,
-            );
+            let row_txt = fit_text_to_mm(raw_row, tb_w - 4.0, 2.05);
             let _ = writeln!(
                 content,
                 "BT /F1 6.0 Tf 0.12 0.16 0.22 rg {:.2} {:.2} Td ({}) Tj ET",
@@ -9829,7 +9976,7 @@ fn export_drawing_dxf_with_stale_banner(
         drw.sheet_width_mm,
         drw.sheet_height_mm,
         &drw.config,
-        drw.hole_table.len(),
+        &drw.hole_table,
         drw.detected_knurls.len(),
         drw.pmi_dimensions.len(),
     );
@@ -10547,8 +10694,12 @@ fn export_drawing_dxf_with_stale_banner(
 
     // Automatic DIN-style Hole Table (`BOHRUNGSTABELLE`) + callout tags in DXF
     if let Some(ht_rect) = table_geom.hole_table {
+        let ht_plan = build_hole_table_render_plan(&drw.hole_table, table_geom.hole_max_data_rows);
         let fallback_view = hole_table_callout_view(drw);
-        for (idx, h) in drw.hole_table.iter().enumerate() {
+        for (call_idx, &orig_idx) in ht_plan.callout_indices.iter().enumerate() {
+            let Some(h) = drw.hole_table.get(orig_idx) else {
+                continue;
+            };
             let Some(tv) = drw
                 .views
                 .iter()
@@ -10560,7 +10711,7 @@ fn export_drawing_dxf_with_stale_banner(
             let (hu, hv) =
                 remap_uv_for_broken_view(&tv.name, h.x_mm, h.y_mm, &drw.config.broken_views);
             let (hx, hy) = map_view_pt(tv, hu as f32, hv as f32);
-            let ang = -std::f64::consts::FRAC_PI_4 + (idx as f64) * 0.55;
+            let ang = -std::f64::consts::FRAC_PI_4 + (call_idx as f64) * 0.55;
             let dist = safe_clamp(h.diameter_mm * 0.5 * tv.scale + 5.0, 6.0, 14.0);
             let lx = safe_clamp(hx + dist * ang.cos(), bx + 6.0, bx + bw - 14.0);
             let ly = safe_clamp(hy + dist * ang.sin(), by + 10.0, by + bh - 10.0);
@@ -10578,7 +10729,7 @@ fn export_drawing_dxf_with_stale_banner(
             tb_x + 2.0,
             ht_y + 2.8,
             2.2,
-            "BOHRUNGSTABELLE",
+            &fit_text_to_mm(&ht_plan.title, tb_w - 4.0, 2.2),
         );
         let hdr_y = ht_y + row_h;
         emit_line(&mut dxf, "HOLE_TABLE", 7, tb_x, hdr_y, tb_x + tb_w, hdr_y);
@@ -10589,26 +10740,15 @@ fn export_drawing_dxf_with_stale_banner(
             tb_x + 2.0,
             hdr_y + 2.8,
             2.0,
-            "Pos | X | Y | Ø / Gewinde | Tiefe",
+            &fit_text_to_mm(ht_plan.header, tb_w - 4.0, 2.0),
         );
-        for (idx, h) in drw.hole_table.iter().enumerate() {
+        for (idx, raw_row) in ht_plan.rows.iter().enumerate() {
             let ry = ht_y + row_h * ((idx + 2) as f64);
-            if ry + row_h > ht_y + ht_h + 0.5 {
+            if ry + row_h > ht_y + ht_h + 0.15 {
                 break;
             }
             emit_line(&mut dxf, "HOLE_TABLE", 8, tb_x, ry, tb_x + tb_w, ry);
-            let row_txt = fit_text_to_mm(
-                &format!(
-                    "{} | {:.1} | {:.1} | {} | {:.1}",
-                    h.tag,
-                    h.x_mm,
-                    h.y_mm,
-                    format_hole_dia_col(h),
-                    h.depth_mm
-                ),
-                tb_w - 4.0,
-                2.0,
-            );
+            let row_txt = fit_text_to_mm(raw_row, tb_w - 4.0, 2.0);
             emit_text(
                 &mut dxf,
                 "HOLE_TABLE",

@@ -1962,14 +1962,30 @@ fn print_human_summary(cmd: &str, res: &ToolResult, exit_code: ExitCode) {
                 .unwrap_or(0);
             let fail_c = p.get("failed_count").and_then(Value::as_u64).unwrap_or(0);
             let total_c = passed_c + warn_c + nv_c + fail_c;
-            let rel_txt = if p
+            let rel_allowed = p
                 .get("release_allowed")
                 .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                "erlaubt"
+                .unwrap_or(false);
+            let drw_approved = p
+                .get("drawing_approval_valid")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let drw_rel_status = p
+                .get("drawing_release_status")
+                .and_then(Value::as_str)
+                .unwrap_or(if drw_approved {
+                    "APPROVED_RELEASED"
+                } else {
+                    "DRAFT_UNAPPROVED"
+                });
+            let status_suffix = if rel_allowed && drw_approved {
+                "CAD-Check: OK | Zeichnung: FREIGEGEBEN"
+            } else if rel_allowed && drw_rel_status == "INVALIDATED_STALE" {
+                "CAD-Check: OK | Zeichnung: ENTWURF (Freigabe ungueltig, Neufreigabe noetig)"
+            } else if rel_allowed {
+                "CAD-Check: OK | Zeichnung: ENTWURF (Fertigungsfreigabe noch offen)"
             } else {
-                "gesperrt"
+                "Freigabe: GESPERRT"
             };
             println!("{verdict} — {cmd_label}: {}", sanitize_human_text(part, 72));
             println!(
@@ -1978,7 +1994,7 @@ fn print_human_summary(cmd: &str, res: &ToolResult, exit_code: ExitCode) {
                 format_material_human(p)
             );
             println!(
-                "Pruefpunkte: {passed_c}/{total_c} bestanden ({fail_c} Fehler, {nv_c} offen) | Freigabe: {rel_txt}"
+                "Pruefpunkte: {passed_c}/{total_c} bestanden ({fail_c} Fehler, {nv_c} offen) | {status_suffix}"
             );
             println!("Gewinde    : {}", format_threads_human(p));
             if exit_code != ExitCode::SUCCESS {
@@ -1986,15 +2002,19 @@ fn print_human_summary(cmd: &str, res: &ToolResult, exit_code: ExitCode) {
                     if let Some(bad) = checks.iter().find(|c| {
                         matches!(
                             c.get("status").and_then(Value::as_str),
-                            Some("Fail" | "NotVerified")
+                            Some("FAIL" | "NOT_VERIFIED" | "Fail" | "NotVerified")
                         )
                     }) {
                         let cname = bad.get("name").and_then(Value::as_str).unwrap_or("Check");
-                        let cmsg = bad.get("message").and_then(Value::as_str).unwrap_or("");
+                        let cmsg = bad
+                            .get("detail")
+                            .or_else(|| bad.get("message"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
                         println!(
                             "Ursache    : {} — {}",
                             sanitize_human_text(cname, 40),
-                            sanitize_human_text(cmsg, 120)
+                            sanitize_human_text(cmsg, 140)
                         );
                     }
                 }
@@ -2210,6 +2230,11 @@ fn print_human_summary(cmd: &str, res: &ToolResult, exit_code: ExitCode) {
                 .unwrap_or("svg")
                 .to_ascii_uppercase();
             let sheet = p.get("sheet_size").and_then(Value::as_str).unwrap_or("A4");
+            let scale_label = p
+                .get("scale_label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let out_p = p.get("output_path").and_then(Value::as_str).unwrap_or("");
             let bytes = p.get("bytes_written").and_then(Value::as_u64).unwrap_or(0);
             let views = p.get("view_count").and_then(Value::as_u64).unwrap_or(0);
@@ -2221,7 +2246,14 @@ fn print_human_summary(cmd: &str, res: &ToolResult, exit_code: ExitCode) {
                 .get("hole_table_count")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            println!("{verdict} — {cmd_label} ({fmt}): Blatt {sheet}");
+            if let Some(scale) = scale_label {
+                println!(
+                    "{verdict} — {cmd_label} ({fmt}): Blatt {sheet} | Massstab {}",
+                    sanitize_human_text(scale, 24)
+                );
+            } else {
+                println!("{verdict} — {cmd_label} ({fmt}): Blatt {sheet}");
+            }
             println!(
                 "Datei      : {} ({}) | Ansichten: {views} | Masse: {}",
                 sanitize_human_text(out_p, 80),
@@ -2237,6 +2269,26 @@ fn print_human_summary(cmd: &str, res: &ToolResult, exit_code: ExitCode) {
                 "Bohrungstab: {ht_txt} | Gewinde: {}",
                 format_threads_human(p)
             );
+            let approval_valid = p
+                .get("approval_valid")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let drw_rel_status = p
+                .get("drawing_release_status")
+                .and_then(Value::as_str)
+                .unwrap_or(if approval_valid {
+                    "APPROVED_RELEASED"
+                } else {
+                    "DRAFT_UNAPPROVED"
+                });
+            let freigabe_txt = if approval_valid {
+                "FREIGEGEBEN (Fertigungszeichnung gueltig)"
+            } else if drw_rel_status == "INVALIDATED_STALE" {
+                "ENTWURF — Freigabe nach Aenderung ungueltig (Neufreigabe noetig)"
+            } else {
+                "ENTWURF (keine Fertigungsfreigabe — CAD-Export OK)"
+            };
+            println!("Freigabe   : {freigabe_txt}");
             println!("Hinweis: --json zeigt alle technischen Rohdaten.");
         }
         "export" => {
@@ -5843,27 +5895,29 @@ fn main() -> ExitCode {
                 return emit_command_result("drawing", &err_res, ExitCode::from(2), out_mode);
             }
             let show_hole_table = !parsed.has("--no-hole-table");
-            let sheet = parsed.val("--sheet").unwrap_or("A4");
-            if let Err(e) = validate_sheet_size(sheet) {
-                return print_result_with_mode("drawing", &e, out_mode);
+            let sheet_opt = parsed.val("--sheet");
+            if let Some(sheet) = sheet_opt {
+                if let Err(e) = validate_sheet_size(sheet) {
+                    return print_result_with_mode("drawing", &e, out_mode);
+                }
             }
             let ext = std::path::Path::new(out_file)
                 .extension()
                 .and_then(|s| s.to_str())
                 .unwrap_or("svg")
                 .to_ascii_lowercase();
+            let mut drw_args = json!({
+                "format": ext,
+                "output_path": out_file,
+                "show_hole_table": show_hole_table,
+            });
+            if let Some(sheet) = sheet_opt {
+                drw_args["sheet_size"] = json!(sheet);
+            }
             match open_session(path, ws_root) {
                 Ok(mut s) => print_result_with_mode(
                     "drawing",
-                    &s.call_tool(
-                        "cad_generate_drawing",
-                        &json!({
-                            "format": ext,
-                            "output_path": out_file,
-                            "sheet_size": sheet,
-                            "show_hole_table": show_hole_table,
-                        }),
-                    ),
+                    &s.call_tool("cad_generate_drawing", &drw_args),
                     out_mode,
                 ),
                 Err(e) => print_result_with_mode("drawing", &e, out_mode),

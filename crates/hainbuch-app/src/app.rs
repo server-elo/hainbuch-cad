@@ -15688,6 +15688,9 @@ mod tests {
         assert!(fw.geometry_audit.is_valid);
 
         // 2. Design Library insertion adds parametric feature & rebuilds cleanly
+        // Position the M8 counterbore onto the solid DN110 flange web (r = 45 mm @ 30°, clear of
+        // the Ø50 mm central bore and the 6× Ø10.5 mm bolt holes at 0°/60°/...) so it removes real
+        // material instead of cutting thin air inside the central bore.
         let before_feats = ctrl.doc.features.len();
         let added = hainbuch_core::library::insert_library_item(
             &mut ctrl.doc,
@@ -15698,8 +15701,21 @@ mod tests {
         .expect("insert library item");
         assert!(!added.is_empty());
         assert!(ctrl.doc.features.len() > before_feats);
+        for &fid in &added {
+            if let Some(feat) = ctrl.doc.features.iter_mut().find(|f| f.id == fid) {
+                if let FeatureKind::HoleWizard { x_mm, y_mm, .. } = &mut feat.kind {
+                    *x_mm = 39.0;
+                    *y_mm = 22.5;
+                }
+            }
+        }
         ctrl.rebuild_no_autosave();
         assert!(ctrl.solid.is_some());
+        assert!(
+            !ctrl.diagnostics.iter().any(|d| d.is_error()),
+            "library counterbore on solid flange web must rebuild cleanly: {:?}",
+            ctrl.diagnostics
+        );
 
         // 3. CSV Design Table roundtrip
         ctrl.doc.save_configuration("Std_v42");
@@ -28089,7 +28105,8 @@ DN140_B,140,22,Aluminum6061
         let mut doc = PartDocument::empty(name);
         doc.set_parameter("Plate_H", "20", "mm", "plate height");
         let mut sk = Sketch2D::new();
-        sk.add_rectangle(-30.0, -30.0, 60.0, 60.0, false);
+        // Centered at origin [-30, 30]^2 so all 8 bolt-circle holes at R=18 mm cut the plate
+        sk.add_rectangle(0.0, 0.0, 60.0, 60.0, false);
         let sk_id = doc.push_feature(
             "BaseSk",
             FeatureKind::Sketch {
@@ -40370,8 +40387,8 @@ So
         let declared = load_live_declared_candidate_from_repo_docs();
         assert_eq!(declared.latest_github_release, "v19.2.1");
         assert_eq!(declared.cargo_version, env!("CARGO_PKG_VERSION"));
-        assert_eq!(declared.cycle_tag, "19C10");
-        assert_eq!(declared.candidate_version, "v19.25.15-Kandidat");
+        assert_eq!(declared.cycle_tag, "19C11");
+        assert_eq!(declared.candidate_version, "v19.25.16-Kandidat");
         assert_ne!(
             declared.latest_github_release,
             format!("v{}", declared.cargo_version),
@@ -40528,13 +40545,14 @@ So
             live_check.unwrap_err()
         );
 
-        // 6. Explicit negative check: stale 19C3, 19C6, 19C7, 19C8, AND 19C9 MUST FAIL on ALL 8 surfaces
+        // 6. Explicit negative check: stale 19C3, 19C6, 19C7, 19C8, 19C9, AND 19C10 MUST FAIL on ALL 8 surfaces
         for (stale_cycle, stale_candidate) in [
             ("19C3", "v19.25.7-Kandidat"),
             ("19C6", "v19.25.11-Kandidat"),
             ("19C7", "v19.25.12-Kandidat"),
             ("19C8", "v19.25.13-Kandidat"),
             ("19C9", "v19.25.14-Kandidat"),
+            ("19C10", "v19.25.15-Kandidat"),
         ] {
             let cli_ver = format!("Hainbuch CAD 19.4.0 (Zyklus {stale_cycle} / {stale_candidate})");
             let cli_help = format!("{cli_ver}\n");
@@ -42372,6 +42390,205 @@ So
         assert!(
             !part_texts.iter().any(|t| t.contains(&expected_asm_prefix)),
             "Viewport3D mode status bar must NOT show assembly prefix: {part_texts:?}"
+        );
+    }
+
+    #[test]
+    fn c19c11_bug5_din912_toolbox_loads_with_authoritative_m10_thread_and_drawing_display() {
+        use hainbuch_core::toolbox::{generate_toolbox_part_document, ToolboxSpec};
+
+        // 1. Verify DIN 912 M10x30 loads cleanly in Desktop app with 0 diagnostics & authoritative M10 thread
+        let din912_doc = generate_toolbox_part_document(&ToolboxSpec::Din912SocketScrew {
+            metric_size: 10,
+            length_mm: 30.0,
+        })
+        .expect("generate DIN 912 M10x30");
+        let mut app = HainbuchCadApp::new_headless_for_test(din912_doc);
+        assert!(
+            app.ctrl.diagnostics.is_empty(),
+            "DIN 912 M10x30 must rebuild with 0 diagnostics in Desktop app: {:?}",
+            app.ctrl.diagnostics
+        );
+        assert!(app.ctrl.solid.is_some());
+        assert!(app.ctrl.mass_grams > 0.0);
+
+        let auth_threads: Vec<_> = app
+            .ctrl
+            .detected_threads
+            .iter()
+            .filter(|t| t.is_authoritative())
+            .collect();
+        assert_eq!(
+            auth_threads.len(),
+            1,
+            "DIN 912 M10x30 must expose exactly 1 authoritative thread in DocumentController: {:?}",
+            app.ctrl.detected_threads
+        );
+        assert_eq!(auth_threads[0].designation, "M10");
+        assert!(!auth_threads[0].is_internal);
+        assert!((auth_threads[0].pitch_mm - 1.5).abs() < 1e-9);
+        assert!((auth_threads[0].length_mm - 30.0).abs() < 1e-9);
+
+        // 2. Open Drawing Workspace with Inspector visible -> authoritative M10 thread renders in UI & SVG
+        app.center_mode = CenterMode::Drawing;
+        app.workspaces.drawing.show_inspector = true;
+        let ctx = egui::Context::default();
+        let mut t = 0.1_f64;
+        let mut frame_out = Default::default();
+        for _ in 0..2 {
+            t += 0.1;
+            frame_out = ctx.run(c19c3_raw_input(1280.0, 800.0, t), |ctx| {
+                app.update_egui_frame(ctx);
+            });
+        }
+        let drw = app
+            .workspaces
+            .drawing
+            .drawing_out
+            .as_ref()
+            .expect("DIN 912 drawing_out");
+        assert_eq!(
+            drw.detected_threads.len(),
+            1,
+            "DIN 912 drawing must carry 1 authoritative thread: {:?}",
+            drw.detected_threads
+        );
+        assert_eq!(drw.detected_threads[0].designation, "M10");
+        assert!(
+            drw.svg.contains("M10"),
+            "DIN 912 drawing SVG must include M10 thread designation"
+        );
+        let texts = c18_all_texts(&frame_out);
+        assert!(
+            texts
+                .iter()
+                .any(|s| s.contains("Verifizierte Gewinde (SVG/PDF/DXF/STEP): 1 (M10x1.50)")),
+            "Drawing inspector must display authoritative DIN 912 M10x1.50 thread: {texts:?}"
+        );
+
+        // 3. Also verify DIN 933 M10x30 (external) & DIN 934 M10 (internal) via Toolbox path
+        for (spec, expect_internal) in [
+            (
+                ToolboxSpec::Din933HexBolt {
+                    metric_size: 10,
+                    length_mm: 30.0,
+                },
+                false,
+            ),
+            (ToolboxSpec::Din934HexNut { metric_size: 10 }, true),
+        ] {
+            let doc = generate_toolbox_part_document(&spec).expect("generate toolbox doc");
+            let ctrl = DocumentController::new(doc);
+            assert!(
+                ctrl.diagnostics.is_empty(),
+                "{spec:?} must rebuild with 0 diagnostics: {:?}",
+                ctrl.diagnostics
+            );
+            let auth: Vec<_> = ctrl
+                .detected_threads
+                .iter()
+                .filter(|th| th.is_authoritative())
+                .collect();
+            assert_eq!(auth.len(), 1, "{spec:?} must have 1 authoritative thread");
+            assert_eq!(auth[0].designation, "M10");
+            assert_eq!(auth[0].is_internal, expect_internal);
+        }
+    }
+
+    #[test]
+    fn c19c11_bug4_sketch_air_cut_in_document_controller_surfaces_explicit_error_never_green_ok() {
+        use hainbuch_core::{BasePlane, FeatureKind, PlaneRef};
+        use hainbuch_sketch::Sketch2D;
+
+        let make_box_with_cut = |cx: f64, cy: f64, name: &str| -> PartDocument {
+            let mut doc = PartDocument::empty(name);
+            let mut sk = Sketch2D::new();
+            sk.add_rectangle(0.0, 0.0, 40.0, 40.0, false);
+            let sk_id = doc.push_feature(
+                "SkizzeBasis",
+                FeatureKind::Sketch {
+                    plane: PlaneRef::new(BasePlane::Top, 0.0),
+                    plane_feature_id: None,
+                    sketch: sk,
+                },
+            );
+            doc.push_feature(
+                "BasisBox",
+                FeatureKind::ExtrudeBoss {
+                    sketch_id: sk_id,
+                    depth_mm: 20.0,
+                    symmetric: false,
+                    reverse: false,
+                },
+            );
+            let mut sk_cut = Sketch2D::new();
+            sk_cut.add_circle(cx, cy, 5.0, false);
+            let sk_cut_id = doc.push_feature(
+                "SkizzeSchnitt",
+                FeatureKind::Sketch {
+                    plane: PlaneRef::new(BasePlane::Top, 20.0),
+                    plane_feature_id: None,
+                    sketch: sk_cut,
+                },
+            );
+            doc.push_feature(
+                "SchnittTest",
+                FeatureKind::ExtrudeCut {
+                    sketch_id: sk_cut_id,
+                    depth_mm: 10.0,
+                    through_all: false,
+                    symmetric: false,
+                    reverse: true,
+                },
+            );
+            doc
+        };
+
+        let base_vol = 40.0 * 40.0 * 20.0;
+
+        // 1. NEGATIVE: Sketch ExtrudeCut in thin air (120, 120) -> explicit FeatureDiagnostic::error,
+        //    unchanged base volume, and FeatureManager MUST NOT show green "OK: Alle Features ohne Fehler aufgebaut"!
+        let air_doc = make_box_with_cut(120.0, 120.0, "C19C11_DesktopAirCut");
+        let mut app_air = HainbuchCadApp::new_headless_for_test(air_doc);
+        assert!(
+            app_air
+                .ctrl
+                .diagnostics
+                .iter()
+                .any(|d| d.is_error() && d.message.contains("0,00 mm³")),
+            "Desktop DocumentController must surface explicit air-cut FeatureDiagnostic::error: {:?}",
+            app_air.ctrl.diagnostics
+        );
+        assert!(
+            (app_air.ctrl.mass_props.volume_mm3 - base_vol).abs() < 2.0,
+            "Air-cut must preserve original base volume (~{base_vol}), got {}",
+            app_air.ctrl.mass_props.volume_mm3
+        );
+        let ctx = egui::Context::default();
+        let out_air = ctx.run(c19c3_raw_input(1280.0, 800.0, 0.2), |ctx| {
+            app_air.update_egui_frame(ctx);
+        });
+        let air_texts = c18_all_texts(&out_air);
+        assert!(
+            !air_texts
+                .iter()
+                .any(|s| s == "OK: Alle Features ohne Fehler aufgebaut"),
+            "FeatureManager must NEVER render silent green OK on an air-cut error: {air_texts:?}"
+        );
+
+        // 2. POSITIVE CONTROL: Same cut centered at (0, 0) cuts into box with 0 errors & exact volume reduction
+        let valid_doc = make_box_with_cut(0.0, 0.0, "C19C11_DesktopValidCut");
+        let ctrl_ok = DocumentController::new(valid_doc);
+        assert!(
+            !ctrl_ok.diagnostics.iter().any(|d| d.is_error()),
+            "Valid cut must have 0 error diagnostics: {:?}",
+            ctrl_ok.diagnostics
+        );
+        let expected_vol = base_vol - std::f64::consts::PI * 5.0 * 5.0 * 10.0;
+        assert!(
+            (ctrl_ok.mass_props.volume_mm3 - expected_vol).abs() < 2.0,
+            "Valid cut must reduce volume to ~{expected_vol:.1}, got {:.1}",
+            ctrl_ok.mass_props.volume_mm3
         );
     }
 }

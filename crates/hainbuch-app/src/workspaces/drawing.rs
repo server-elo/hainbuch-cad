@@ -535,6 +535,15 @@ pub fn regenerate_assembly_drawing_for_state(
     Ok(freshness)
 }
 
+fn is_engineering_cad_check_passed(ver_rep: Option<&EngineeringVerificationReport>) -> bool {
+    ver_rep.is_some_and(|v| {
+        v.overall_verdict.is_pass()
+            && v.drawing_release_allowed
+            && v.unverified_drawing_only_gdt_count == 0
+            && v.material_status.is_verified()
+    })
+}
+
 fn engineering_verify_banner_style(
     ver_rep: &EngineeringVerificationReport,
     tk: &ThemeTokens,
@@ -835,6 +844,41 @@ pub fn ui_drawing(
                     .small()
                     .strong(),
                 );
+                let top_approval_valid = state.drawing_cfg.approval.is_some()
+                    && state
+                        .drawing_cfg
+                        .approval_invalidation_reason_for_identity(&live_identity)
+                        .is_none()
+                    && state
+                        .drawing_out
+                        .as_ref()
+                        .is_some_and(|d| d.approval_valid);
+                let top_ver_passed =
+                    is_engineering_cad_check_passed(state.engineering_verify_report.as_ref());
+                if top_approval_valid {
+                    ui.colored_label(
+                        tk.accent_success,
+                        RichText::new(format!(
+                            "Zeichnungsfreigabe: FREIGEGEBEN (Rev. {})",
+                            state.drawing_cfg.revision
+                        ))
+                        .small()
+                        .strong(),
+                    );
+                } else if state.drawing_cfg.approval.is_none() {
+                    let draft_status_text = if top_ver_passed {
+                        "CAD-Pruefung OK | ENTWURF — noch keine formale Zeichnungsfreigabe"
+                    } else {
+                        "ENTWURF — noch keine formale Zeichnungsfreigabe (CAD-Pruefung separat)"
+                    };
+                    ui.colored_label(
+                        tk.accent_warning,
+                        RichText::new(draft_status_text).small().strong(),
+                    )
+                    .on_hover_text(
+                        "Die automatische CAD-Pruefung prueft Geometrie, Werkstoff und PMI. Eine formale Zeichnungsfreigabe (FREIGEGEBEN) wird erst nach manueller Pruefer-Signatur im Inspektor erteilt.",
+                    );
+                }
             } else {
                 ui.colored_label(
                     tk.accent_warning,
@@ -1509,6 +1553,23 @@ pub fn ui_drawing(
                                                             .small()
                                                             .strong(),
                                                         );
+                                                    } else {
+                                                        let card_ver_passed =
+                                                            is_engineering_cad_check_passed(
+                                                                state
+                                                                    .engineering_verify_report
+                                                                    .as_ref(),
+                                                            );
+                                                        let card_draft_note = if card_ver_passed {
+                                                            "Status: ENTWURF — noch keine formale Zeichnungsfreigabe (CAD-Pruefung OK; Pruefer-Signatur offen)"
+                                                        } else {
+                                                            "Status: ENTWURF — noch keine formale Zeichnungsfreigabe (CAD-Pruefung separat)"
+                                                        };
+                                                        ui.colored_label(
+                                                            tk.accent_warning,
+                                                            RichText::new(card_draft_note)
+                                                                .size(10.0),
+                                                        );
                                                     }
                                                 } else {
                                                     ui.horizontal_wrapped(|ui| {
@@ -1873,6 +1934,27 @@ pub fn ui_drawing(
                                                                 .size(10.0)
                                                                 .color(tk.text_primary),
                                                             );
+                                                            if is_engineering_cad_check_passed(
+                                                                Some(ver_rep),
+                                                            ) {
+                                                                let (rel_col, rel_note) =
+                                                                    if is_valid_now_pre {
+                                                                        (
+                                                                            tk.accent_success,
+                                                                            "CAD-Pruefung OK & formale Zeichnungsfreigabe aktiv (FREIGEGEBEN).",
+                                                                        )
+                                                                    } else {
+                                                                        (
+                                                                            tk.accent_warning,
+                                                                            "CAD-Pruefung OK (freigabefaehig) — Zeichnungsstatus bleibt ENTWURF bis zur formalen Zeichnungsfreigabe oben.",
+                                                                        )
+                                                                    };
+                                                                ui.colored_label(
+                                                                    rel_col,
+                                                                    RichText::new(rel_note)
+                                                                        .size(10.0),
+                                                                );
+                                                            }
                                                             for hint in
                                                                 ver_rep.remediation_hints.iter().take(2)
                                                             {
@@ -3764,10 +3846,18 @@ pub fn ui_drawing(
                                                     0.0_f32,
                                                     Color32::WHITE,
                                                 );
-                                                let total_rows = drw.hole_table.len() + 2;
+                                                let max_data_rows = ((ht_sr.height() / 3.8).round()
+                                                    as usize)
+                                                    .saturating_sub(2)
+                                                    .max(1);
+                                                let ht_plan = build_sheet_hole_table_plan(
+                                                    &drw.hole_table,
+                                                    max_data_rows,
+                                                );
+                                                let total_rows = ht_plan.rows.len() + 2;
                                                 let row_h_px = (ht_rect.height()
                                                     / (total_rows as f32).max(2.0))
-                                                .max(7.5);
+                                                .max(6.8);
                                                 let title_rect = Rect::from_min_max(
                                                     ht_rect.min,
                                                     Pos2::new(
@@ -3781,13 +3871,13 @@ pub fn ui_drawing(
                                                     0.0_f32,
                                                     Color32::from_rgb(229, 231, 235),
                                                 );
-                                                let ht_title_font = sheet_font(2.3, 6.6, 8.2);
-                                                let ht_hdr_font = sheet_font(2.1, 6.2, 7.6);
-                                                let ht_cell_font = sheet_font(2.0, 6.0, 7.4);
+                                                let ht_title_font = sheet_font(2.3, 6.4, 8.2);
+                                                let ht_hdr_font = sheet_font(2.1, 6.0, 7.6);
+                                                let ht_cell_font = sheet_font(2.0, 5.8, 7.4);
                                                 let ht_max_w = (ht_rect.width() - 6.0).max(16.0);
                                                 let ht_title = fit_sheet_text_px(
                                                     &ht_painter,
-                                                    "BOHRUNGSTABELLE",
+                                                    &ht_plan.title,
                                                     &ht_title_font,
                                                     Color32::from_rgb(17, 24, 39),
                                                     ht_max_w,
@@ -3823,7 +3913,7 @@ pub fn ui_drawing(
                                                 );
                                                 let ht_hdr = fit_sheet_text_px(
                                                     &ht_painter,
-                                                    "Pos | X | Y | Ø / Gewinde | Tiefe",
+                                                    ht_plan.header,
                                                     &ht_hdr_font,
                                                     Color32::from_rgb(17, 24, 39),
                                                     ht_max_w,
@@ -3838,7 +3928,8 @@ pub fn ui_drawing(
                                                     ht_hdr_font,
                                                     Color32::from_rgb(17, 24, 39),
                                                 );
-                                                for (hi, h) in drw.hole_table.iter().enumerate() {
+                                                for (hi, raw_row) in ht_plan.rows.iter().enumerate()
+                                                {
                                                     let ry0 = hdr_bot + (hi as f32) * row_h_px;
                                                     if ry0 + row_h_px > ht_rect.bottom() + 1.2 {
                                                         break;
@@ -3850,14 +3941,9 @@ pub fn ui_drawing(
                                                         ],
                                                         ht_div,
                                                     );
-                                                    let dia_col = format_sheet_hole_dia_col(h);
-                                                    let raw_row = format!(
-                                                        "{} | {:.1} | {:.1} | {} | {:.1}",
-                                                        h.tag, h.x_mm, h.y_mm, dia_col, h.depth_mm
-                                                    );
                                                     let fit_row = fit_sheet_text_px(
                                                         &ht_painter,
-                                                        &raw_row,
+                                                        raw_row,
                                                         &ht_cell_font,
                                                         CAD_NAVY,
                                                         ht_max_w,
@@ -3910,27 +3996,69 @@ pub fn ui_drawing(
                                                 HAINBUCH_RED,
                                             );
                                         } else if !drw.approval_valid || !is_valid_now {
+                                            let badge_max_x =
+                                                (drw.sheet_width_mm - 26.0).clamp(148.0, 212.0);
                                             let badge = Rect::from_min_max(
                                                 mm_to_px(21.0, 10.5),
-                                                mm_to_px(148.0, 18.0),
+                                                mm_to_px(badge_max_x, 18.0),
                                             );
-                                            painter.rect_filled(
-                                                badge,
-                                                2.0_f32,
-                                                Color32::from_rgb(254, 242, 242),
+                                            let sheet_ver_passed = is_engineering_cad_check_passed(
+                                                state.engineering_verify_report.as_ref(),
                                             );
+                                            let (badge_bg, badge_stroke, badge_fg, badge_text) =
+                                                if state.drawing_cfg.approval.is_some() {
+                                                    (
+                                                        Color32::from_rgb(254, 242, 242),
+                                                        HAINBUCH_RED,
+                                                        HAINBUCH_RED,
+                                                        "ENTWURF — Zeichnungsfreigabe nach Aenderung ungueltig (Neufreigabe noetig)",
+                                                    )
+                                                } else if !live_identity.is_material_verified() {
+                                                    (
+                                                        Color32::from_rgb(254, 242, 242),
+                                                        HAINBUCH_RED,
+                                                        HAINBUCH_RED,
+                                                        "ENTWURF — keine formale Zeichnungsfreigabe (Werkstoff/Masse UNBEKANNT / N/A)",
+                                                    )
+                                                } else if sheet_ver_passed {
+                                                    (
+                                                        Color32::from_rgb(255, 251, 235),
+                                                        Color32::from_rgb(180, 83, 9),
+                                                        Color32::from_rgb(146, 64, 14),
+                                                        "CAD-Pruefung OK | ENTWURF — noch keine formale Zeichnungsfreigabe (REF)",
+                                                    )
+                                                } else {
+                                                    (
+                                                        Color32::from_rgb(254, 242, 242),
+                                                        HAINBUCH_RED,
+                                                        HAINBUCH_RED,
+                                                        "ENTWURF — noch keine formale Zeichnungsfreigabe (CAD-Pruefung separat, REF)",
+                                                    )
+                                                };
+                                            painter.rect_filled(badge, 2.0_f32, badge_bg);
                                             painter.rect_stroke(
                                                 badge,
                                                 2.0_f32,
-                                                Stroke::new(1.0_f32, HAINBUCH_RED),
+                                                Stroke::new(1.0_f32, badge_stroke),
                                                 egui::StrokeKind::Inside,
                                             );
-                                            painter.text(
+                                            let badge_painter = painter.with_clip_rect(badge);
+                                            let (badge_font, fitted_badge) =
+                                                fit_sheet_font_and_text_px(
+                                                    &badge_painter,
+                                                    badge_text,
+                                                    (2.6 * px_per_mm).clamp(6.8, 9.5),
+                                                    5.0,
+                                                    badge_fg,
+                                                    (badge.width() - 8.0).max(20.0),
+                                                    (badge.height() - 2.0).max(6.0),
+                                                );
+                                            badge_painter.text(
                                                 badge.center(),
                                                 egui::Align2::CENTER_CENTER,
-                                                "ENTWURF / UNVERIFIZIERT - KEINE FERTIGUNGSFREIGABE (REF)",
-                                                FontId::proportional(9.5),
-                                                HAINBUCH_RED,
+                                                fitted_badge,
+                                                badge_font,
+                                                badge_fg,
                                             );
                                         }
 
@@ -4650,6 +4778,121 @@ fn format_sheet_hole_dia_col(h: &hainbuch_core::drawing::HoleTableEntry) -> Stri
         )
     } else {
         format!("Ø{:.1}", h.diameter_mm)
+    }
+}
+
+struct SheetHoleTablePlan {
+    title: String,
+    header: &'static str,
+    rows: Vec<String>,
+}
+
+/// Builds a WYSIWYG hole-table display plan matching `hainbuch-core`'s SVG/PDF/DXF compact
+/// grouping whenever `hole_table.len()` exceeds the capped sheet-table row capacity.
+fn build_sheet_hole_table_plan(
+    hole_table: &[hainbuch_core::drawing::HoleTableEntry],
+    max_data_rows: usize,
+) -> SheetHoleTablePlan {
+    let cap = max_data_rows.max(1);
+    if hole_table.len() <= cap {
+        let rows = hole_table
+            .iter()
+            .map(|h| {
+                format!(
+                    "{} | {:.1} | {:.1} | {} | {:.1}",
+                    h.tag,
+                    h.x_mm,
+                    h.y_mm,
+                    format_sheet_hole_dia_col(h),
+                    h.depth_mm
+                )
+            })
+            .collect();
+        return SheetHoleTablePlan {
+            title: "BOHRUNGSTABELLE".to_string(),
+            header: "Pos | X | Y | Ø / Gewinde | Tiefe",
+            rows,
+        };
+    }
+
+    type GroupKey = (String, Option<String>, i32, i32);
+    let mut keys: Vec<GroupKey> = Vec::new();
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (idx, h) in hole_table.iter().enumerate() {
+        let key: GroupKey = (
+            h.view_name.clone(),
+            h.thread_label.clone(),
+            (h.diameter_mm * 10.0).round() as i32,
+            (h.depth_mm * 10.0).round() as i32,
+        );
+        if let Some(pos) = keys.iter().position(|k| *k == key) {
+            groups[pos].push(idx);
+        } else {
+            keys.push(key);
+            groups.push(vec![idx]);
+        }
+    }
+
+    let mut grouped_rows: Vec<(String, usize)> = Vec::with_capacity(groups.len());
+    for idxs in &groups {
+        let Some(&first_idx) = idxs.first() else {
+            continue;
+        };
+        let rep = &hole_table[first_idx];
+        let dia_col = format_sheet_hole_dia_col(rep);
+        let row_txt = if idxs.len() == 1 {
+            format!(
+                "{} | ({:.1}, {:.1}) | {} | {:.1}",
+                rep.tag, rep.x_mm, rep.y_mm, dia_col, rep.depth_mm
+            )
+        } else {
+            let radii: Vec<f64> = idxs
+                .iter()
+                .map(|&i| hole_table[i].x_mm.hypot(hole_table[i].y_mm))
+                .collect();
+            let r_mean = radii.iter().sum::<f64>() / (radii.len() as f64).max(1.0);
+            let is_bolt_circle = r_mean > 1.0 && radii.iter().all(|&r| (r - r_mean).abs() <= 0.35);
+            let loc = if is_bolt_circle {
+                format!("TK Ø{:.1}", 2.0 * r_mean)
+            } else {
+                let last_tag = idxs
+                    .last()
+                    .and_then(|&i| hole_table.get(i))
+                    .map(|h| h.tag.as_str())
+                    .unwrap_or(rep.tag.as_str());
+                format!("{}..{}", rep.tag, last_tag)
+            };
+            format!(
+                "{}× {} | {} | {:.1}",
+                idxs.len(),
+                dia_col,
+                loc,
+                rep.depth_mm
+            )
+        };
+        grouped_rows.push((row_txt, idxs.len()));
+    }
+
+    let rows = if grouped_rows.len() <= cap {
+        grouped_rows.into_iter().map(|(s, _)| s).collect()
+    } else {
+        let keep = cap.saturating_sub(1);
+        let mut out_rows: Vec<String> = grouped_rows
+            .iter()
+            .take(keep)
+            .map(|(s, _)| s.clone())
+            .collect();
+        let omitted: usize = grouped_rows.iter().skip(keep).map(|(_, cnt)| *cnt).sum();
+        out_rows.push(format!(
+            "+{omitted} weitere Bohrungen (alle Details: A3/A2 oder --json)"
+        ));
+        out_rows
+    };
+
+    SheetHoleTablePlan {
+        title: format!("BOHRUNGSTABELLE (KOMPAKT — {} BOHRUNGEN)", hole_table.len()),
+        header: "Anz / Pos | Lage / TK | Ø / Gewinde | Tiefe",
+        rows,
     }
 }
 
@@ -5890,5 +6133,243 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn c19c11_bug3_and_bug6_spindelflansch_a3_1to2_compact_hole_table_and_non_contradictory_release(
+    ) {
+        use crate::ui::theme::{apply_hainbuch_theme_mode, ThemeMode};
+        use hainbuch_core::verify::{verify_part_engineering, EngineeringSpec};
+
+        fn collect_texts_and_rects(out: &egui::FullOutput) -> Vec<(String, Rect, Color32)> {
+            fn walk(shape: &egui::Shape, acc: &mut Vec<(String, Rect, Color32)>) {
+                match shape {
+                    egui::Shape::Text(ts) => {
+                        let rect = ts.galley.rect.translate(ts.pos.to_vec2());
+                        let col = ts
+                            .galley
+                            .job
+                            .sections
+                            .first()
+                            .map(|s| s.format.color)
+                            .unwrap_or(ts.fallback_color);
+                        acc.push((ts.galley.text().to_string(), rect, col));
+                    }
+                    egui::Shape::Vec(list) => {
+                        for s in list {
+                            walk(s, acc);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut acc = Vec::new();
+            for clipped in &out.shapes {
+                walk(&clipped.shape, &mut acc);
+            }
+            acc
+        }
+
+        let spindel_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/spindelflansch_ap140_evo_serie.hcad");
+        let doc = PartDocument::load_from_file(&spindel_path)
+            .expect("load spindelflansch_ap140_evo_serie.hcad");
+        let out_part = doc.rebuild(0.25);
+        assert!(
+            !out_part.has_errors() && out_part.solid.is_some(),
+            "Spindelflansch rebuild failed: {:?}",
+            out_part.diagnostics
+        );
+
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        };
+
+        // 1. Default A3 Desktop Drawing Workspace (Light & Dark): scale == "1:2" (NEVER "1:10"),
+        //    46 holes intact, compact WYSIWYG hole table unclipped, and non-contradictory ENTWURF wording.
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let ctx = egui::Context::default();
+            apply_hainbuch_theme_mode(&ctx, mode);
+            let mut state = DrawingWorkspaceState::default();
+            assert_eq!(state.drawing_cfg.sheet_size, SheetSize::A3Landscape);
+            let mut toast = String::new();
+            let mut frame_out = Default::default();
+            for _ in 0..2 {
+                frame_out = ctx.run(raw.clone(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = ui_drawing(
+                            &mut state,
+                            ui,
+                            &doc,
+                            out_part.solid.as_ref(),
+                            false,
+                            &out_part.mesh,
+                            1,
+                            &out_part.mass_props,
+                            out_part.mass_grams,
+                            Some(&out_part.tnp_registry),
+                            None,
+                            None,
+                            false,
+                            None,
+                            &mut toast,
+                        );
+                    });
+                });
+            }
+
+            let drw = state
+                .drawing_out
+                .as_ref()
+                .expect("spindelflansch drawing_out");
+            assert_eq!(
+                drw.scale_label, "1:2",
+                "Spindelflansch on default A3 must render at 1:2 (NEVER tiny 1:10), got {}",
+                drw.scale_label
+            );
+            assert!(drw.scale >= 0.5, "scale={} < 0.5", drw.scale);
+            assert_eq!(
+                drw.hole_table.len(),
+                46,
+                "All 46 Spindelflansch holes must remain intact in drw.hole_table"
+            );
+
+            let texts = collect_texts_and_rects(&frame_out);
+            assert!(
+                texts.iter().any(|(t, _, _)| t.contains("BOHRUNGSTABELLE (KOMPAKT")),
+                "Dense 46-hole Spindelflansch sheet must render compact WYSIWYG hole table ({mode:?}): {texts:?}"
+            );
+            assert!(
+                texts.iter().any(|(t, _, _)| t.contains("ENTWURF")
+                    && t.contains("Zeichnungsfreigabe")
+                    && t.contains("CAD-Pruefung")),
+                "Unapproved draft must clearly explain ENTWURF vs CAD-Pruefung / Zeichnungsfreigabe ({mode:?}): {texts:?}"
+            );
+            assert!(
+                !texts
+                    .iter()
+                    .any(|(t, _, _)| t.contains("ENTWURF / UNVERIFIZIERT")),
+                "Desktop Drawing workspace must not show unexplained 'ENTWURF / UNVERIFIZIERT' contradiction ({mode:?})"
+            );
+        }
+
+        // 2. After green Engineering Verification (CAD-Pruefung OK, drawing_release_allowed=true):
+        //    Drawing workspace keeps exact PASS banner AND explicitly clarifies ENTWURF — noch keine formale Zeichnungsfreigabe!
+        let ctx = egui::Context::default();
+        apply_hainbuch_theme_mode(&ctx, ThemeMode::Light);
+        let mut state = DrawingWorkspaceState {
+            show_inspector: true,
+            ..DrawingWorkspaceState::default()
+        };
+        let ver_rep = verify_part_engineering(&doc, &EngineeringSpec::default(), 0.25);
+        assert!(
+            ver_rep.overall_verdict.is_pass() && ver_rep.drawing_release_allowed,
+            "Spindelflansch baseline CAD verification must pass: {:?}",
+            ver_rep.overall_verdict
+        );
+        state.engineering_verify_report = Some(ver_rep);
+        let mut toast = String::new();
+        let mut out_ver_draft = Default::default();
+        for _ in 0..2 {
+            out_ver_draft = ctx.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = ui_drawing(
+                        &mut state,
+                        ui,
+                        &doc,
+                        out_part.solid.as_ref(),
+                        false,
+                        &out_part.mesh,
+                        1,
+                        &out_part.mass_props,
+                        out_part.mass_grams,
+                        Some(&out_part.tnp_registry),
+                        None,
+                        None,
+                        false,
+                        None,
+                        &mut toast,
+                    );
+                });
+            });
+        }
+        let ver_draft_texts = collect_texts_and_rects(&out_ver_draft);
+        assert!(
+            ver_draft_texts.iter().any(|(t, _, _)| {
+                t.contains("ENGINEERING-VERIFIKATION: PASS | drawing_release_allowed=true")
+            }),
+            "Green Engineering Verification PASS banner must remain intact: {ver_draft_texts:?}"
+        );
+        assert!(
+            ver_draft_texts.iter().any(|(t, _, _)| {
+                t.contains("CAD-Pruefung OK")
+                    && t.contains("ENTWURF — noch keine formale Zeichnungsfreigabe")
+            }),
+            "When CAD verification passed but formal sign-off is pending, Drawing must show explicit 'CAD-Pruefung OK' + 'ENTWURF — noch keine formale Zeichnungsfreigabe': {ver_draft_texts:?}"
+        );
+
+        // 3. After formal SHA-256 manufacturing drawing sign-off -> flips cleanly to FREIGEGEBEN!
+        let live_id = state.last_live_identity.clone().expect("live_identity");
+        state
+            .drawing_cfg
+            .approve_for_manufacturing_with_identity(
+                "Pruefer_19C11",
+                &current_local_date_iso(),
+                "Freigabe C19C11",
+                DrawingApprovalChecklist {
+                    dimensions_verified: true,
+                    tolerances_verified: true,
+                    material_verified: true,
+                },
+                &live_id,
+            )
+            .expect("formal approval must succeed");
+        regenerate_drawing_for_state(
+            &mut state,
+            &doc,
+            out_part.solid.as_ref(),
+            &out_part.mesh,
+            1,
+            &out_part.mass_props,
+            out_part.mass_grams,
+            Some(&out_part.tnp_registry),
+        )
+        .expect("regen approved drawing");
+
+        let out_approved = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = ui_drawing(
+                    &mut state,
+                    ui,
+                    &doc,
+                    out_part.solid.as_ref(),
+                    false,
+                    &out_part.mesh,
+                    1,
+                    &out_part.mass_props,
+                    out_part.mass_grams,
+                    Some(&out_part.tnp_registry),
+                    None,
+                    None,
+                    false,
+                    None,
+                    &mut toast,
+                );
+            });
+        });
+        let approved_texts = collect_texts_and_rects(&out_approved);
+        assert!(
+            approved_texts
+                .iter()
+                .any(|(t, _, _)| t.contains("FREIGEGEBEN")),
+            "Approved drawing must display FREIGEGEBEN: {approved_texts:?}"
+        );
+        assert!(
+            !approved_texts
+                .iter()
+                .any(|(t, _, _)| t.contains("ENTWURF — noch keine formale Zeichnungsfreigabe")),
+            "Approved drawing must not retain unapproved ENTWURF banner: {approved_texts:?}"
+        );
     }
 }

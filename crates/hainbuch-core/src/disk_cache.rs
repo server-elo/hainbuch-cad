@@ -6,11 +6,24 @@
 //! hash so subsequent reloads bypass OCCT B-Rep evaluation and STEP parsing completely.
 
 use crate::drawing::sha256_hex;
+use crate::eval::{FeatureDiagnostic, FeatureTiming, RefGeometry, Severity};
+use crate::step_validation::StepImportEvaluationReport;
+use crate::threads::{DetectedKnurl, DetectedThread};
+use crate::tnp::{
+    TnpEdgeFingerprint, TnpEdgeKey, TnpFaceKey, TnpGeometryFingerprint, TnpMergeLink, TnpRegistry,
+    TnpSplitLink,
+};
+use crate::{FeatureId, ResolvedRefPlane};
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use hainbuch_kernel::{BrepSolid, CollisionReport, MassProperties, RenderMesh};
+use hainbuch_kernel::{
+    BrepSolid, CollisionReport, DeepHealReport, GeometryAuditReport, MassProperties,
+    OperationQualityReport, RenderMesh, SurfaceSeamContinuityReport,
+};
+use hainbuch_sketch::SolveReport;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,15 +31,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const CACHE_SCHEMA_VERSION: u32 = 3;
 const BREP_CACHE_SCHEMA_VERSION: u32 = 1;
 const COLLISION_CACHE_SCHEMA_VERSION: u32 = 1;
+const PART_REBUILD_CACHE_SCHEMA_VERSION: u32 = 1;
 const MAX_DECOMPRESSED_CACHE_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB safety cap
 const MAX_BREP_CACHE_FILE_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB safety cap
 const MAX_BREP_META_FILE_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB safety cap
+const MAX_PART_META_FILE_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB safety cap
 const MAX_COLLISION_META_FILE_BYTES: u64 = 64 * 1024; // 64 KiB safety cap
 const DEFAULT_ANGULAR_DEFLECTION_RAD: f64 = 0.25;
 pub const MAX_DISK_CACHE_ENTRIES: usize = 256;
 pub const MAX_DISK_CACHE_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB disk budget
 pub const MAX_BREP_DISK_CACHE_ENTRIES: usize = 256;
 pub const MAX_BREP_DISK_CACHE_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB disk budget
+pub const MAX_PART_REBUILD_CACHE_ENTRIES: usize = 128;
+pub const MAX_PART_REBUILD_CACHE_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB disk budget
 pub const MAX_COLLISION_DISK_CACHE_ENTRIES: usize = 512;
 pub const MAX_COLLISION_DISK_CACHE_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB disk budget
 
@@ -34,6 +51,8 @@ static DISK_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 static DISK_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
 static BREP_DISK_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 static BREP_DISK_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+static PART_REBUILD_DISK_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static PART_REBUILD_DISK_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
 static COLLISION_DISK_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 static COLLISION_DISK_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
 
@@ -1017,6 +1036,654 @@ pub fn collision_disk_cache_stats(cache_dir: &Path) -> DiskCacheStats {
     }
 }
 
+// ============================================================================
+// Persistent Content-Addressed SHA-256 `PartRebuild` Disk Cache
+// ============================================================================
+
+/// Lossless JSON-compatible wire encoding for [`TnpRegistry`] (avoids `serde_json` rejecting
+/// struct keys in `HashMap<TnpFaceKey, _>` / `HashMap<TnpEdgeKey, _>`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedTnpRegistry {
+    face_id_to_key: Vec<(u32, TnpFaceKey)>,
+    key_to_face_ids: Vec<(TnpFaceKey, Vec<u32>)>,
+    edge_id_to_key: Vec<(u32, TnpEdgeKey)>,
+    key_to_edge_ids: Vec<(TnpEdgeKey, Vec<u32>)>,
+    #[serde(default)]
+    split_ancestry: Vec<TnpSplitLink>,
+    #[serde(default)]
+    merge_ancestry: Vec<TnpMergeLink>,
+    #[serde(default)]
+    face_fingerprints: Vec<(TnpFaceKey, TnpGeometryFingerprint)>,
+    #[serde(default)]
+    edge_fingerprints: Vec<(TnpEdgeKey, TnpEdgeFingerprint)>,
+    #[serde(default)]
+    characteristic_length_mm: f64,
+}
+
+impl CachedTnpRegistry {
+    fn from_registry(reg: &TnpRegistry) -> Self {
+        let mut face_id_to_key: Vec<(u32, TnpFaceKey)> = reg
+            .face_id_to_key
+            .iter()
+            .map(|(&id, k)| (id, k.clone()))
+            .collect();
+        face_id_to_key.sort_by_key(|a| a.0);
+
+        let mut key_to_face_ids: Vec<(TnpFaceKey, Vec<u32>)> = reg
+            .key_to_face_ids
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        key_to_face_ids.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut edge_id_to_key: Vec<(u32, TnpEdgeKey)> = reg
+            .edge_id_to_key
+            .iter()
+            .map(|(&id, k)| (id, k.clone()))
+            .collect();
+        edge_id_to_key.sort_by_key(|a| a.0);
+
+        let mut key_to_edge_ids: Vec<(TnpEdgeKey, Vec<u32>)> = reg
+            .key_to_edge_ids
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        key_to_edge_ids.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut face_fingerprints: Vec<(TnpFaceKey, TnpGeometryFingerprint)> = reg
+            .face_fingerprints
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        face_fingerprints.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut edge_fingerprints: Vec<(TnpEdgeKey, TnpEdgeFingerprint)> = reg
+            .edge_fingerprints
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        edge_fingerprints.sort_by(|a, b| a.0.cmp(&b.0));
+
+        Self {
+            face_id_to_key,
+            key_to_face_ids,
+            edge_id_to_key,
+            key_to_edge_ids,
+            split_ancestry: reg.split_ancestry.clone(),
+            merge_ancestry: reg.merge_ancestry.clone(),
+            face_fingerprints,
+            edge_fingerprints,
+            characteristic_length_mm: reg.characteristic_length_mm,
+        }
+    }
+
+    fn into_registry(self) -> TnpRegistry {
+        TnpRegistry {
+            face_id_to_key: self.face_id_to_key.into_iter().collect(),
+            key_to_face_ids: self.key_to_face_ids.into_iter().collect(),
+            edge_id_to_key: self.edge_id_to_key.into_iter().collect(),
+            key_to_edge_ids: self.key_to_edge_ids.into_iter().collect(),
+            split_ancestry: self.split_ancestry,
+            merge_ancestry: self.merge_ancestry,
+            face_fingerprints: self.face_fingerprints.into_iter().collect(),
+            edge_fingerprints: self.edge_fingerprints.into_iter().collect(),
+            characteristic_length_mm: self.characteristic_length_mm,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedPartRebuildMeta {
+    schema_version: u32,
+    deflection_mm: f64,
+    brep_sha256: String,
+    mesh_sha256: String,
+    mass_props: MassProperties,
+    #[serde(default)]
+    resolved_parameters: BTreeMap<String, f64>,
+    #[serde(default)]
+    explicit_threads: Vec<DetectedThread>,
+    #[serde(default)]
+    detected_knurls: Vec<DetectedKnurl>,
+    tnp_registry: CachedTnpRegistry,
+    #[serde(default)]
+    ref_planes: Vec<ResolvedRefPlane>,
+    #[serde(default)]
+    reference_geometry: Vec<RefGeometry>,
+    #[serde(default)]
+    diagnostics: Vec<FeatureDiagnostic>,
+    #[serde(default)]
+    sketch_reports: Vec<(FeatureId, SolveReport)>,
+    #[serde(default)]
+    feature_timings: Vec<FeatureTiming>,
+    #[serde(default)]
+    geometry_audit: Option<GeometryAuditReport>,
+    #[serde(default)]
+    last_operation_quality: Option<OperationQualityReport>,
+    #[serde(default)]
+    last_heal_report: Option<DeepHealReport>,
+    #[serde(default)]
+    step_import_reports: Vec<(FeatureId, StepImportEvaluationReport)>,
+    #[serde(default)]
+    surface_continuity_reports: BTreeMap<FeatureId, SurfaceSeamContinuityReport>,
+    #[serde(default)]
+    last_face_count: usize,
+    #[serde(default)]
+    last_edge_count: usize,
+}
+
+/// Complete, integrity-verified `PartDocument::rebuild` payload loaded from persistent disk cache
+/// (`<cache_dir>/<sha256>.pbrep` + `<sha256>.pmesh.gz` + `<sha256>.pmeta.json`).
+pub struct CachedPartRebuildEntry {
+    pub solid: BrepSolid,
+    pub mesh: RenderMesh,
+    pub mass_props: MassProperties,
+    pub resolved_parameters: BTreeMap<String, f64>,
+    pub explicit_threads: Vec<DetectedThread>,
+    pub detected_knurls: Vec<DetectedKnurl>,
+    pub tnp_registry: TnpRegistry,
+    pub ref_planes: Vec<ResolvedRefPlane>,
+    pub reference_geometry: Vec<RefGeometry>,
+    pub diagnostics: Vec<FeatureDiagnostic>,
+    pub sketch_reports: HashMap<FeatureId, SolveReport>,
+    pub feature_timings: Vec<FeatureTiming>,
+    pub geometry_audit: Option<GeometryAuditReport>,
+    pub last_operation_quality: Option<OperationQualityReport>,
+    pub last_heal_report: Option<DeepHealReport>,
+    pub step_import_reports: HashMap<FeatureId, StepImportEvaluationReport>,
+    pub surface_continuity_reports: BTreeMap<FeatureId, SurfaceSeamContinuityReport>,
+    pub last_face_count: usize,
+    pub last_edge_count: usize,
+}
+
+/// Borrowed payload passed to [`store_cached_part_rebuild`] to persist a clean `PartDocument` build
+/// atomically without cloning the OCCT `BrepSolid`.
+pub struct PartRebuildCachePayload<'a> {
+    pub solid: &'a BrepSolid,
+    pub mesh: &'a RenderMesh,
+    pub mass_props: MassProperties,
+    pub resolved_parameters: &'a HashMap<String, f64>,
+    pub explicit_threads: &'a [DetectedThread],
+    pub detected_knurls: &'a [DetectedKnurl],
+    pub tnp_registry: &'a TnpRegistry,
+    pub ref_planes: &'a [ResolvedRefPlane],
+    pub reference_geometry: &'a [RefGeometry],
+    pub diagnostics: &'a [FeatureDiagnostic],
+    pub sketch_reports: &'a HashMap<FeatureId, SolveReport>,
+    pub feature_timings: &'a [FeatureTiming],
+    pub geometry_audit: Option<&'a GeometryAuditReport>,
+    pub last_operation_quality: Option<&'a OperationQualityReport>,
+    pub last_heal_report: Option<&'a DeepHealReport>,
+    pub step_import_reports: &'a HashMap<FeatureId, StepImportEvaluationReport>,
+    pub surface_continuity_reports: &'a BTreeMap<FeatureId, SurfaceSeamContinuityReport>,
+    pub last_face_count: usize,
+    pub last_edge_count: usize,
+}
+
+/// Returns the default persistent `PartRebuild` disk cache directory (`~/.hainbuch-cad/part_cache`,
+/// respecting `HAINBUCH_PART_CACHE_DIR`, `HAINBUCH_BREP_CACHE_DIR`, or `HAINBUCH_MESH_CACHE_DIR`).
+pub fn default_part_rebuild_cache_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("HAINBUCH_PART_CACHE_DIR") {
+        if !custom.trim().is_empty() {
+            return PathBuf::from(custom);
+        }
+    }
+    if let Ok(custom_brep) = std::env::var("HAINBUCH_BREP_CACHE_DIR") {
+        if !custom_brep.trim().is_empty() {
+            return PathBuf::from(custom_brep).join("part_rebuild");
+        }
+    }
+    if let Ok(custom_mesh) = std::env::var("HAINBUCH_MESH_CACHE_DIR") {
+        if !custom_mesh.trim().is_empty() {
+            return PathBuf::from(custom_mesh).join("part_rebuild");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        return PathBuf::from(home).join(".hainbuch-cad").join("part_cache");
+    }
+    std::env::temp_dir().join("hainbuch_cad_part_cache")
+}
+
+/// Returns the sanitized `(brep_path, mesh_gz_path, meta_path)` triplet inside `cache_dir`
+/// for a 64-hex SHA-256 `PartRebuild` cache key.
+pub fn part_rebuild_cache_file_paths(
+    cache_dir: &Path,
+    cache_key_hex: &str,
+) -> (PathBuf, PathBuf, PathBuf) {
+    let clean = sanitize_hex_key(cache_key_hex);
+    (
+        cache_dir.join(format!("{clean}.pbrep")),
+        cache_dir.join(format!("{clean}.pmesh.gz")),
+        cache_dir.join(format!("{clean}.pmeta.json")),
+    )
+}
+
+fn is_part_rebuild_meta_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| !name.starts_with('.') && name.ends_with(".pmeta.json"))
+}
+
+fn part_rebuild_companions_for_meta(meta_path: &Path) -> Option<(PathBuf, PathBuf)> {
+    let name = meta_path.file_name()?.to_str()?;
+    let stem = name.strip_suffix(".pmeta.json")?;
+    Some((
+        meta_path.with_file_name(format!("{stem}.pbrep")),
+        meta_path.with_file_name(format!("{stem}.pmesh.gz")),
+    ))
+}
+
+fn purge_part_rebuild_triplet(brep_path: &Path, mesh_path: &Path, meta_path: &Path) {
+    let _ = std::fs::remove_file(meta_path);
+    let _ = std::fs::remove_file(brep_path);
+    let _ = std::fs::remove_file(mesh_path);
+}
+
+struct PartRebuildEvictionCandidate {
+    mtime: std::time::SystemTime,
+    triplet_bytes: u64,
+    meta_path: PathBuf,
+    companions: Option<(PathBuf, PathBuf)>,
+}
+
+fn evict_part_rebuild_disk_cache_with_limits(
+    cache_dir: &Path,
+    max_entries: usize,
+    max_bytes: u64,
+    protect_meta_path: Option<&Path>,
+) {
+    let Ok(rd) = std::fs::read_dir(cache_dir) else {
+        return;
+    };
+    let mut entries: Vec<PartRebuildEvictionCandidate> = Vec::new();
+    let mut total_bytes = 0u64;
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if !is_part_rebuild_meta_file(&p) {
+            continue;
+        }
+        if let Ok(meta) = ent.metadata() {
+            let mut triplet_bytes = meta.len();
+            let companions = part_rebuild_companions_for_meta(&p);
+            if let Some((ref bp, ref mp)) = companions {
+                if let Ok(bm) = std::fs::metadata(bp) {
+                    triplet_bytes = triplet_bytes.saturating_add(bm.len());
+                }
+                if let Ok(mm) = std::fs::metadata(mp) {
+                    triplet_bytes = triplet_bytes.saturating_add(mm.len());
+                }
+            }
+            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            total_bytes = total_bytes.saturating_add(triplet_bytes);
+            entries.push(PartRebuildEvictionCandidate {
+                mtime,
+                triplet_bytes,
+                meta_path: p,
+                companions,
+            });
+        }
+    }
+    if entries.len() <= max_entries && total_bytes <= max_bytes {
+        return;
+    }
+    entries.sort_by(|a, b| {
+        a.mtime
+            .cmp(&b.mtime)
+            .then_with(|| a.meta_path.cmp(&b.meta_path))
+    });
+    let mut rem_count = entries.len();
+    for cand in entries {
+        if rem_count <= max_entries && total_bytes <= max_bytes {
+            break;
+        }
+        if protect_meta_path.is_some_and(|prot| prot == cand.meta_path.as_path()) {
+            continue;
+        }
+        if let Some((bp, mp)) = cand.companions {
+            let _ = std::fs::remove_file(bp);
+            let _ = std::fs::remove_file(mp);
+        }
+        if std::fs::remove_file(&cand.meta_path).is_ok() {
+            rem_count = rem_count.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(cand.triplet_bytes);
+        }
+    }
+}
+
+/// Looks up a previously persisted content-addressed `PartRebuild` entry on disk.
+///
+/// Integrity & corruption resilience:
+/// - Verifies metadata schema version, deflection, finite `MassProperties`, zero error diagnostics,
+///   exact SHA-256 of `.pmesh.gz` bytes + valid `RenderMesh`, and exact SHA-256 of `.pbrep` bytes
+///   BEFORE invoking OpenCASCADE `BrepSolid::import_brep`.
+/// - On ANY miss, SHA-256 mismatch, truncated file, corrupt JSON/gzip, or OCCT import error,
+///   purges all 3 companion files and returns `None` (fail-open fallback to full rebuild).
+pub fn load_cached_part_rebuild(
+    cache_dir: &Path,
+    cache_key_hex: &str,
+    linear_deflection: f64,
+) -> Option<CachedPartRebuildEntry> {
+    if is_disk_cache_disabled() || !linear_deflection.is_finite() || linear_deflection <= 0.0 {
+        return None;
+    }
+    let clean = sanitize_hex_key(cache_key_hex);
+    if clean.len() < 16 {
+        return None;
+    }
+    let (brep_path, mesh_path, meta_path) = part_rebuild_cache_file_paths(cache_dir, &clean);
+    let Some(meta_bytes) = read_file_bytes_capped(&meta_path, MAX_PART_META_FILE_BYTES) else {
+        if meta_path.exists() {
+            purge_part_rebuild_triplet(&brep_path, &mesh_path, &meta_path);
+        }
+        PART_REBUILD_DISK_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    let meta = match serde_json::from_slice::<CachedPartRebuildMeta>(&meta_bytes) {
+        Ok(m)
+            if m.schema_version == PART_REBUILD_CACHE_SCHEMA_VERSION
+                && m.deflection_mm.is_finite()
+                && m.deflection_mm > 0.0
+                && (m.deflection_mm - linear_deflection).abs() <= 1e-9
+                && m.brep_sha256.len() == 64
+                && m.brep_sha256.chars().all(|c| c.is_ascii_hexdigit())
+                && m.mesh_sha256.len() == 64
+                && m.mesh_sha256.chars().all(|c| c.is_ascii_hexdigit())
+                && is_valid_brep_mass_props(&m.mass_props)
+                && !m.diagnostics.iter().any(|d| d.severity == Severity::Error) =>
+        {
+            m
+        }
+        _ => {
+            purge_part_rebuild_triplet(&brep_path, &mesh_path, &meta_path);
+            PART_REBUILD_DISK_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+    };
+
+    let Some(mesh_gz_bytes) = read_file_bytes_capped(&mesh_path, MAX_BREP_CACHE_FILE_BYTES) else {
+        purge_part_rebuild_triplet(&brep_path, &mesh_path, &meta_path);
+        PART_REBUILD_DISK_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    if mesh_gz_bytes.is_empty()
+        || !sha256_hex(&mesh_gz_bytes).eq_ignore_ascii_case(&meta.mesh_sha256)
+    {
+        purge_part_rebuild_triplet(&brep_path, &mesh_path, &meta_path);
+        PART_REBUILD_DISK_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let decoder = GzDecoder::new(mesh_gz_bytes.as_slice());
+    let mut limited = decoder.take(MAX_DECOMPRESSED_CACHE_BYTES + 1);
+    let mut mesh_raw = Vec::new();
+    let mesh_read_ok = limited.read_to_end(&mut mesh_raw).is_ok()
+        && mesh_raw.len() as u64 <= MAX_DECOMPRESSED_CACHE_BYTES;
+    if !mesh_read_ok {
+        purge_part_rebuild_triplet(&brep_path, &mesh_path, &meta_path);
+        PART_REBUILD_DISK_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let _cached_mesh = match serde_json::from_slice::<RenderMesh>(&mesh_raw) {
+        Ok(m) if is_valid_mesh_and_mass_props(&m, &meta.mass_props) => m,
+        _ => {
+            purge_part_rebuild_triplet(&brep_path, &mesh_path, &meta_path);
+            PART_REBUILD_DISK_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+    };
+
+    let Some(brep_bytes) = read_file_bytes_capped(&brep_path, MAX_BREP_CACHE_FILE_BYTES) else {
+        purge_part_rebuild_triplet(&brep_path, &mesh_path, &meta_path);
+        PART_REBUILD_DISK_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    if brep_bytes.is_empty() || !sha256_hex(&brep_bytes).eq_ignore_ascii_case(&meta.brep_sha256) {
+        purge_part_rebuild_triplet(&brep_path, &mesh_path, &meta_path);
+        PART_REBUILD_DISK_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let solid = match BrepSolid::import_brep(&brep_path) {
+        Ok(s) => s,
+        Err(_) => {
+            purge_part_rebuild_triplet(&brep_path, &mesh_path, &meta_path);
+            PART_REBUILD_DISK_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+    };
+
+    // Re-tessellate the imported `BrepSolid` live in-process (reusing embedded OCCT
+    // `Poly_Triangulation` from `.pbrep`) so `hainbuch-kernel` mints a genuine, unforgeable
+    // `TessellationProvenance` entry bound to `(solid_uid, canonical_brep_sha256, mesh_sha256)`.
+    // Never grant authoritative provenance to an unverified deserialized mesh from disk.
+    let live_mesh = match solid.tessellate_authoritative(linear_deflection, 0.25) {
+        Ok(auth) => auth.into_parts().0,
+        Err(_) => solid.tessellate(linear_deflection, 0.25),
+    };
+    if !is_valid_mesh_and_mass_props(&live_mesh, &meta.mass_props) {
+        PART_REBUILD_DISK_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+
+    PART_REBUILD_DISK_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+    Some(CachedPartRebuildEntry {
+        solid,
+        mesh: live_mesh,
+        mass_props: meta.mass_props,
+        resolved_parameters: meta.resolved_parameters,
+        explicit_threads: meta.explicit_threads,
+        detected_knurls: meta.detected_knurls,
+        tnp_registry: meta.tnp_registry.into_registry(),
+        ref_planes: meta.ref_planes,
+        reference_geometry: meta.reference_geometry,
+        diagnostics: meta.diagnostics,
+        sketch_reports: meta.sketch_reports.into_iter().collect(),
+        feature_timings: meta.feature_timings,
+        geometry_audit: meta.geometry_audit,
+        last_operation_quality: meta.last_operation_quality,
+        last_heal_report: meta.last_heal_report,
+        step_import_reports: meta.step_import_reports.into_iter().collect(),
+        surface_continuity_reports: meta.surface_continuity_reports,
+        last_face_count: meta.last_face_count,
+        last_edge_count: meta.last_edge_count,
+    })
+}
+
+/// Atomically persists a clean, error-free `PartDocument::rebuild` result (`BrepSolid`, gzipped
+/// `RenderMesh`, and full metadata + TNP registry) under `cache_dir` using exclusive temp files
+/// + atomic rename and bounded LRU eviction.
+pub fn store_cached_part_rebuild(
+    cache_dir: &Path,
+    cache_key_hex: &str,
+    linear_deflection: f64,
+    payload: &PartRebuildCachePayload<'_>,
+) -> Result<PathBuf, String> {
+    if is_disk_cache_disabled() {
+        return Err("disk cache disabled via environment".into());
+    }
+    if !linear_deflection.is_finite() || linear_deflection <= 0.0 {
+        return Err("invalid non-positive or non-finite linear_deflection".into());
+    }
+    if payload
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == Severity::Error)
+    {
+        return Err("refusing to cache PartRebuild with error diagnostics".into());
+    }
+    if !is_valid_brep_mass_props(&payload.mass_props)
+        || !is_valid_mesh_and_mass_props(payload.mesh, &payload.mass_props)
+    {
+        return Err("refusing to cache empty, zero-volume, or corrupt PartRebuild payload".into());
+    }
+    let clean = sanitize_hex_key(cache_key_hex);
+    if clean.len() < 16 {
+        return Err("invalid part rebuild cache key".into());
+    }
+    std::fs::create_dir_all(cache_dir).map_err(|e| format!("create_dir_all failed: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(cache_dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let (brep_path, mesh_path, meta_path) = part_rebuild_cache_file_paths(cache_dir, &clean);
+
+    // 1. Export OCCT B-Rep atomically via exclusive temp file + rename
+    let (tmp_brep_path, tmp_brep_file) = create_exclusive_temp_file(cache_dir, &clean, "pbrep")?;
+    drop(tmp_brep_file);
+    if let Err(e) = payload.solid.export_brep(&tmp_brep_path) {
+        let _ = std::fs::remove_file(&tmp_brep_path);
+        return Err(format!("export_brep failed: {e}"));
+    }
+    let Some(brep_bytes) = read_file_bytes_capped(&tmp_brep_path, MAX_BREP_CACHE_FILE_BYTES) else {
+        let _ = std::fs::remove_file(&tmp_brep_path);
+        return Err("exported .pbrep exceeded size budget or could not be read back".into());
+    };
+    if brep_bytes.is_empty() {
+        let _ = std::fs::remove_file(&tmp_brep_path);
+        return Err("exported .pbrep is empty".into());
+    }
+    let brep_sha256 = sha256_hex(&brep_bytes);
+    atomic_rename_replace(&tmp_brep_path, &brep_path)?;
+
+    // 2. Serialize & gzip companion RenderMesh atomically
+    let mesh_json =
+        serde_json::to_vec(payload.mesh).map_err(|e| format!("mesh serialize failed: {e}"))?;
+    let mut gz_encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    gz_encoder
+        .write_all(&mesh_json)
+        .map_err(|e| format!("mesh gzip write failed: {e}"))?;
+    let mesh_gz_bytes = gz_encoder
+        .finish()
+        .map_err(|e| format!("mesh gzip finish failed: {e}"))?;
+    if mesh_gz_bytes.is_empty() || mesh_gz_bytes.len() as u64 > MAX_BREP_CACHE_FILE_BYTES {
+        let _ = std::fs::remove_file(&brep_path);
+        return Err("compressed .pmesh.gz empty or exceeded size budget".into());
+    }
+    let mesh_sha256 = sha256_hex(&mesh_gz_bytes);
+    if let Err(e) =
+        write_bytes_atomically(cache_dir, &clean, "pmesh.gz", &mesh_gz_bytes, &mesh_path)
+    {
+        let _ = std::fs::remove_file(&brep_path);
+        return Err(e);
+    }
+
+    // 3. Commit metadata JSON LAST so readers never observe metadata before .pbrep + .pmesh.gz exist
+    let resolved_parameters: BTreeMap<String, f64> = payload
+        .resolved_parameters
+        .iter()
+        .map(|(k, &v)| (k.clone(), v))
+        .collect();
+    let mut sketch_reports: Vec<(FeatureId, SolveReport)> = payload
+        .sketch_reports
+        .iter()
+        .map(|(&id, rep)| (id, rep.clone()))
+        .collect();
+    sketch_reports.sort_by_key(|(id, _)| *id);
+    let mut step_import_reports: Vec<(FeatureId, StepImportEvaluationReport)> = payload
+        .step_import_reports
+        .iter()
+        .map(|(&id, rep)| (id, rep.clone()))
+        .collect();
+    step_import_reports.sort_by_key(|(id, _)| *id);
+
+    let meta = CachedPartRebuildMeta {
+        schema_version: PART_REBUILD_CACHE_SCHEMA_VERSION,
+        deflection_mm: linear_deflection,
+        brep_sha256,
+        mesh_sha256,
+        mass_props: payload.mass_props,
+        resolved_parameters,
+        explicit_threads: payload.explicit_threads.to_vec(),
+        detected_knurls: payload.detected_knurls.to_vec(),
+        tnp_registry: CachedTnpRegistry::from_registry(payload.tnp_registry),
+        ref_planes: payload.ref_planes.to_vec(),
+        reference_geometry: payload.reference_geometry.to_vec(),
+        diagnostics: payload.diagnostics.to_vec(),
+        sketch_reports,
+        feature_timings: payload.feature_timings.to_vec(),
+        geometry_audit: payload.geometry_audit.cloned(),
+        last_operation_quality: payload.last_operation_quality.cloned(),
+        last_heal_report: payload.last_heal_report.cloned(),
+        step_import_reports,
+        surface_continuity_reports: payload.surface_continuity_reports.clone(),
+        last_face_count: payload.last_face_count,
+        last_edge_count: payload.last_edge_count,
+    };
+    let meta_json =
+        serde_json::to_vec(&meta).map_err(|e| format!("part meta serialize failed: {e}"))?;
+    if meta_json.len() as u64 > MAX_PART_META_FILE_BYTES {
+        purge_part_rebuild_triplet(&brep_path, &mesh_path, &meta_path);
+        return Err("part rebuild metadata exceeded size budget".into());
+    }
+    if let Err(e) = write_bytes_atomically(cache_dir, &clean, "pmeta.json", &meta_json, &meta_path)
+    {
+        purge_part_rebuild_triplet(&brep_path, &mesh_path, &meta_path);
+        return Err(e);
+    }
+
+    evict_part_rebuild_disk_cache_with_limits(
+        cache_dir,
+        MAX_PART_REBUILD_CACHE_ENTRIES,
+        MAX_PART_REBUILD_CACHE_BYTES,
+        Some(&meta_path),
+    );
+    Ok(meta_path)
+}
+
+/// Reports live hit/miss counters and current disk footprint of persisted `PartRebuild` entries.
+pub fn part_rebuild_disk_cache_stats(cache_dir: &Path) -> DiskCacheStats {
+    let mut entry_count = 0usize;
+    let mut total_bytes = 0u64;
+    if let Ok(rd) = std::fs::read_dir(cache_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if is_part_rebuild_meta_file(&p) {
+                if let Ok(meta) = ent.metadata() {
+                    entry_count += 1;
+                    total_bytes = total_bytes.saturating_add(meta.len());
+                    if let Some((bp, mp)) = part_rebuild_companions_for_meta(&p) {
+                        if let Ok(bm) = std::fs::metadata(bp) {
+                            total_bytes = total_bytes.saturating_add(bm.len());
+                        }
+                        if let Ok(mm) = std::fs::metadata(mp) {
+                            total_bytes = total_bytes.saturating_add(mm.len());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    DiskCacheStats {
+        hits: PART_REBUILD_DISK_CACHE_HITS.load(Ordering::Relaxed),
+        misses: PART_REBUILD_DISK_CACHE_MISSES.load(Ordering::Relaxed),
+        entry_count,
+        total_bytes_on_disk: total_bytes,
+    }
+}
+
+/// Removes all `.pmeta.json`, `.pbrep`, `.pmesh.gz`, and stray temp files in `cache_dir`,
+/// returning the number of removed `PartRebuild` entries.
+pub fn clear_part_rebuild_disk_cache(cache_dir: &Path) -> usize {
+    let mut removed = 0usize;
+    if let Ok(rd) = std::fs::read_dir(cache_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if is_part_rebuild_meta_file(&p) {
+                if std::fs::remove_file(&p).is_ok() {
+                    removed += 1;
+                }
+            } else if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                if name.ends_with(".pbrep")
+                    || name.ends_with(".pmesh.gz")
+                    || name.starts_with(".tmp.")
+                {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
+    }
+    removed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1156,6 +1823,104 @@ mod tests {
         evict_brep_disk_cache_with_limits(&dir, 2, u64::MAX, None);
         assert_eq!(brep_disk_cache_stats(&dir).entry_count, 2);
         assert_eq!(clear_brep_disk_cache(&dir), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn part_rebuild_disk_cache_roundtrips_tnp_purges_corrupt_and_evicts() {
+        let dir = std::env::temp_dir().join(format!(
+            "hainbuch_part_rebuild_cache_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let solid = BrepSolid::make_box([30.0, 20.0, 10.0], [0.0, 0.0, 0.0]).unwrap();
+        let mp = solid.mass_properties();
+        let mesh = solid.tessellate(0.25, 0.25);
+        let mut tnp = TnpRegistry::from_generated_solid(1, &solid);
+        tnp.populate_fingerprints_from_mesh(&mesh, &solid);
+        let key = sha256_hex(b"part_rebuild_unit_test_key_v1");
+
+        let mut params = HashMap::new();
+        params.insert("W".to_string(), 30.0);
+        let sketch_reports = HashMap::new();
+        let step_reports = HashMap::new();
+        let surf_reports = BTreeMap::new();
+        let payload = PartRebuildCachePayload {
+            solid: &solid,
+            mesh: &mesh,
+            mass_props: mp,
+            resolved_parameters: &params,
+            explicit_threads: &[],
+            detected_knurls: &[],
+            tnp_registry: &tnp,
+            ref_planes: &[],
+            reference_geometry: &[],
+            diagnostics: &[],
+            sketch_reports: &sketch_reports,
+            feature_timings: &[],
+            geometry_audit: None,
+            last_operation_quality: None,
+            last_heal_report: None,
+            step_import_reports: &step_reports,
+            surface_continuity_reports: &surf_reports,
+            last_face_count: mp.num_faces as usize,
+            last_edge_count: mp.num_edges as usize,
+        };
+
+        assert!(load_cached_part_rebuild(&dir, &key, 0.25).is_none());
+        let saved_meta =
+            store_cached_part_rebuild(&dir, &key, 0.25, &payload).expect("store part rebuild");
+        assert!(saved_meta.is_file());
+
+        // Error diagnostics must be refused upfront
+        let err_diag = [FeatureDiagnostic::error(
+            1,
+            crate::eval::DiagCode::InvalidParameter,
+            "bad",
+        )];
+        let bad_payload = PartRebuildCachePayload {
+            diagnostics: &err_diag,
+            ..payload
+        };
+        assert!(store_cached_part_rebuild(&dir, &key, 0.25, &bad_payload).is_err());
+
+        // Exact hit + lossless TNP roundtrip + live authoritative tessellation provenance
+        let hit = load_cached_part_rebuild(&dir, &key, 0.25).expect("part rebuild hit");
+        assert!((hit.mass_props.volume_mm3 - 6_000.0).abs() < 1e-2);
+        assert_eq!(hit.mesh.positions.len(), mesh.positions.len());
+        assert_eq!(hit.mesh.indices.len(), mesh.indices.len());
+        assert!(
+            hit.solid
+                .lookup_authoritative_tessellation_provenance(&hit.mesh)
+                .is_some(),
+            "disk-cache hit MUST carry live authoritative tessellation provenance"
+        );
+        assert_eq!(hit.tnp_registry.face_id_to_key, tnp.face_id_to_key);
+        assert_eq!(hit.tnp_registry.edge_id_to_key, tnp.edge_id_to_key);
+        assert_eq!(
+            hit.tnp_registry.face_fingerprints.len(),
+            tnp.face_fingerprints.len()
+        );
+        assert_eq!(hit.resolved_parameters.get("W").copied(), Some(30.0));
+
+        // Corrupt `.pbrep` -> SHA-256 mismatch must purge all 3 files & return None
+        let (brep_path, mesh_path, meta_path) = part_rebuild_cache_file_paths(&dir, &key);
+        std::fs::write(&brep_path, b"CORRUPTED_PART_BREP").expect("corrupt pbrep");
+        assert!(load_cached_part_rebuild(&dir, &key, 0.25).is_none());
+        assert!(!brep_path.exists());
+        assert!(!mesh_path.exists());
+        assert!(!meta_path.exists());
+
+        // Bounded eviction
+        for i in 0..4 {
+            let k = sha256_hex(format!("part_evict_{i}").as_bytes());
+            store_cached_part_rebuild(&dir, &k, 0.25, &payload).expect("store evict");
+        }
+        assert_eq!(part_rebuild_disk_cache_stats(&dir).entry_count, 4);
+        evict_part_rebuild_disk_cache_with_limits(&dir, 2, u64::MAX, None);
+        assert_eq!(part_rebuild_disk_cache_stats(&dir).entry_count, 2);
+        assert_eq!(clear_part_rebuild_disk_cache(&dir), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

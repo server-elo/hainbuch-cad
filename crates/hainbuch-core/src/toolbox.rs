@@ -603,6 +603,18 @@ fn validate_length(length_mm: f64, min_mm: f64, max_mm: f64, label: &str) -> Res
     Ok(())
 }
 
+/// Computes the standardized DIN 912 / ISO 4762 external thread length `b` (mm).
+pub fn din912_thread_length_mm(d: f64, length_mm: f64) -> f64 {
+    let raw = if length_mm <= 125.0 {
+        2.0 * d + 12.0
+    } else if length_mm <= 200.0 {
+        2.0 * d + 18.0
+    } else {
+        2.0 * d + 25.0
+    };
+    raw.min(length_mm).clamp(d.min(length_mm), length_mm)
+}
+
 /// Computes the 45° end chamfer leg for a DIN 7 dowel pin, guaranteed strictly inside diameter and length.
 pub fn dowel_pin_chamfer_mm(diameter_mm: f64, length_mm: f64) -> f64 {
     (0.12 * diameter_mm)
@@ -999,6 +1011,13 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
             let dims = lookup_din912(*metric_size).ok_or_else(|| {
                 CoreError::InvalidDocument(format!("Ungültige DIN 912 Größe M{metric_size}"))
             })?;
+            let thread_spec = crate::threads::lookup_thread_spec(&format!("M{metric_size}"))
+                .ok_or_else(|| {
+                    CoreError::InvalidDocument(format!(
+                        "Ungültiges ISO-Regelgewinde M{metric_size} für DIN 912"
+                    ))
+                })?;
+            let thread_len = din912_thread_length_mm(dims.d, *length_mm);
             let overlap = (dims.k * 0.25).min(0.5);
 
             doc.set_parameter(
@@ -1027,6 +1046,13 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
                 "mm",
                 "Innensechskant Tiefe (DIN 912)",
             );
+            doc.set_parameter(
+                "P",
+                format!("{}", thread_spec.pitch_mm),
+                "mm",
+                "Gewindesteigung (ISO 261)",
+            );
+            doc.set_parameter("b", format!("{thread_len}"), "mm", "Gewindelänge (DIN 912)");
 
             // 1. Cylindrical head [0, +k]
             let mut sk_head = Sketch2D::new();
@@ -1103,6 +1129,31 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
             doc.bind_parameter(sk_hex_id, "polygon_circumradius", "s / sqrt(3)");
             doc.bind_parameter(sk_hex_id, "offset_mm", "k + 0.2");
             doc.bind_parameter(cut_hex_id, "depth_mm", "t + 0.2");
+
+            // 4. Authoritative external ISO metric thread along shank [-L, -L + b]
+            let thread_id = doc.push_feature(
+                format!("Außengewinde M{metric_size} (b={})", format_dim(thread_len)),
+                FeatureKind::Thread {
+                    face_id: 0,
+                    face_signature: None,
+                    plane: PlaneRef::new(BasePlane::Top, -*length_mm),
+                    x_mm: 0.0,
+                    y_mm: 0.0,
+                    designation: format!("M{metric_size}"),
+                    nominal_dia_mm: dims.d,
+                    pitch_mm: thread_spec.pitch_mm,
+                    length_mm: thread_len,
+                    through_all: false,
+                    is_internal: false,
+                    left_hand: false,
+                    modeled_3d: false,
+                    add_chamfer_lead: false,
+                },
+            );
+            doc.bind_parameter(thread_id, "nominal_dia_mm", "d");
+            doc.bind_parameter(thread_id, "pitch_mm", "P");
+            doc.bind_parameter(thread_id, "length_mm", "b");
+            doc.bind_parameter(thread_id, "offset_mm", "-L");
         }
         ToolboxSpec::Din933HexBolt {
             metric_size,
@@ -1111,6 +1162,12 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
             let dims = lookup_din933(*metric_size).ok_or_else(|| {
                 CoreError::InvalidDocument(format!("Ungültige DIN 933 Größe M{metric_size}"))
             })?;
+            let thread_spec = crate::threads::lookup_thread_spec(&format!("M{metric_size}"))
+                .ok_or_else(|| {
+                    CoreError::InvalidDocument(format!(
+                        "Ungültiges ISO-Regelgewinde M{metric_size} für DIN 933"
+                    ))
+                })?;
             let overlap = (dims.k * 0.25).min(0.5);
 
             doc.set_parameter(
@@ -1122,6 +1179,12 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
             doc.set_parameter("L", format!("{length_mm}"), "mm", "Schaftlänge (DIN 933)");
             doc.set_parameter("s", format!("{}", dims.s), "mm", "Schlüsselweite (DIN 933)");
             doc.set_parameter("k", format!("{}", dims.k), "mm", "Kopfhöhe (DIN 933)");
+            doc.set_parameter(
+                "P",
+                format!("{}", thread_spec.pitch_mm),
+                "mm",
+                "Gewindesteigung (ISO 261)",
+            );
 
             // 1. Hex head [0, +k]
             let mut sk_head = Sketch2D::new();
@@ -1169,12 +1232,52 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
             doc.bind_parameter(sk_shank_id, format!("circle_radius:{c_shank}"), "d * 0.5");
             doc.bind_parameter(sk_shank_id, "offset_mm", "min(k * 0.25, 0.5)");
             doc.bind_parameter(boss_shank_id, "depth_mm", "L + min(k * 0.25, 0.5)");
+
+            // 3. Authoritative full-length external ISO thread along shank [-L, 0] (DIN 933 = Gewinde bis Kopf)
+            let thread_id = doc.push_feature(
+                format!(
+                    "Außengewinde M{metric_size} bis Kopf (L={})",
+                    format_dim(*length_mm)
+                ),
+                FeatureKind::Thread {
+                    face_id: 0,
+                    face_signature: None,
+                    plane: PlaneRef::new(BasePlane::Top, -*length_mm),
+                    x_mm: 0.0,
+                    y_mm: 0.0,
+                    designation: format!("M{metric_size}"),
+                    nominal_dia_mm: dims.d,
+                    pitch_mm: thread_spec.pitch_mm,
+                    length_mm: *length_mm,
+                    through_all: false,
+                    is_internal: false,
+                    left_hand: false,
+                    modeled_3d: false,
+                    add_chamfer_lead: false,
+                },
+            );
+            doc.bind_parameter(thread_id, "nominal_dia_mm", "d");
+            doc.bind_parameter(thread_id, "pitch_mm", "P");
+            doc.bind_parameter(thread_id, "length_mm", "L");
+            doc.bind_parameter(thread_id, "offset_mm", "-L");
         }
         ToolboxSpec::Din934HexNut { metric_size } => {
             let dims = lookup_din934(*metric_size).ok_or_else(|| {
                 CoreError::InvalidDocument(format!("Ungültige DIN 934 Größe M{metric_size}"))
             })?;
+            let thread_spec = crate::threads::lookup_thread_spec(&format!("M{metric_size}"))
+                .ok_or_else(|| {
+                    CoreError::InvalidDocument(format!(
+                        "Ungültiges ISO-Regelgewinde M{metric_size} für DIN 934"
+                    ))
+                })?;
 
+            doc.set_parameter(
+                "d",
+                format!("{}", thread_spec.nominal_dia_mm),
+                "mm",
+                "Nenndurchmesser (DIN 934)",
+            );
             doc.set_parameter("s", format!("{}", dims.s), "mm", "Schlüsselweite (DIN 934)");
             doc.set_parameter("m", format!("{}", dims.m), "mm", "Mutternhöhe (DIN 934)");
             doc.set_parameter(
@@ -1182,6 +1285,12 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
                 format!("{}", dims.core_dia),
                 "mm",
                 "Kernlochdurchmesser (ISO 724)",
+            );
+            doc.set_parameter(
+                "P",
+                format!("{}", thread_spec.pitch_mm),
+                "mm",
+                "Gewindesteigung (ISO 261)",
             );
 
             // 1. Hex body [0, +m]
@@ -1234,6 +1343,30 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
                 "d_kern * 0.5",
             );
             doc.bind_parameter(cut_bore_id, "depth_mm", "m + 2.0");
+
+            // 3. Authoritative through internal ISO thread [0, +m]
+            let thread_id = doc.push_feature(
+                format!("Innengewinde M{metric_size} (durchgehend)"),
+                FeatureKind::Thread {
+                    face_id: 0,
+                    face_signature: None,
+                    plane: PlaneRef::new(BasePlane::Top, 0.0),
+                    x_mm: 0.0,
+                    y_mm: 0.0,
+                    designation: format!("M{metric_size}"),
+                    nominal_dia_mm: thread_spec.nominal_dia_mm,
+                    pitch_mm: thread_spec.pitch_mm,
+                    length_mm: dims.m,
+                    through_all: true,
+                    is_internal: true,
+                    left_hand: false,
+                    modeled_3d: false,
+                    add_chamfer_lead: false,
+                },
+            );
+            doc.bind_parameter(thread_id, "nominal_dia_mm", "d");
+            doc.bind_parameter(thread_id, "pitch_mm", "P");
+            doc.bind_parameter(thread_id, "length_mm", "m");
         }
         ToolboxSpec::Din125Washer { metric_size } => {
             let dims = lookup_din125(*metric_size).ok_or_else(|| {
@@ -1502,7 +1635,10 @@ mod tests {
             spec,
             out.diagnostics
         );
-        let doc_solid = out.solid.expect("PartDocument rebuild must produce solid");
+        let doc_solid = out
+            .solid
+            .as_ref()
+            .expect("PartDocument rebuild must produce solid");
         let doc_audit = doc_solid.validate_geometry_report();
         assert!(
             doc_audit.is_valid && doc_audit.solid_count >= 1 && doc_audit.open_shell_count == 0,
@@ -1519,6 +1655,65 @@ mod tests {
             expected_vol,
             doc_rel_err
         );
+
+        // 3. Authoritative ISO threads on metric fasteners (DIN 912, DIN 933, DIN 934)
+        match spec {
+            ToolboxSpec::Din912SocketScrew {
+                metric_size,
+                length_mm,
+            } => {
+                let dims = lookup_din912(*metric_size).expect("din912 dims");
+                let iso = crate::threads::lookup_thread_spec(&format!("M{metric_size}"))
+                    .expect("iso thread");
+                let expected_b = din912_thread_length_mm(dims.d, *length_mm);
+                let auth = out.authoritative_threads();
+                assert_eq!(
+                    auth.len(),
+                    1,
+                    "DIN 912 M{metric_size}x{length_mm} must have 1 authoritative thread"
+                );
+                let th = auth[0];
+                assert_eq!(th.designation, format!("M{metric_size}"));
+                assert!(th.is_authoritative && !th.is_internal);
+                assert!((th.pitch_mm - iso.pitch_mm).abs() < 1e-6);
+                assert!((th.length_mm - expected_b).abs() < 1e-6);
+            }
+            ToolboxSpec::Din933HexBolt {
+                metric_size,
+                length_mm,
+            } => {
+                let iso = crate::threads::lookup_thread_spec(&format!("M{metric_size}"))
+                    .expect("iso thread");
+                let auth = out.authoritative_threads();
+                assert_eq!(
+                    auth.len(),
+                    1,
+                    "DIN 933 M{metric_size}x{length_mm} must have 1 authoritative thread"
+                );
+                let th = auth[0];
+                assert_eq!(th.designation, format!("M{metric_size}"));
+                assert!(th.is_authoritative && !th.is_internal);
+                assert!((th.pitch_mm - iso.pitch_mm).abs() < 1e-6);
+                assert!((th.length_mm - *length_mm).abs() < 1e-6);
+            }
+            ToolboxSpec::Din934HexNut { metric_size } => {
+                let dims = lookup_din934(*metric_size).expect("din934 dims");
+                let iso = crate::threads::lookup_thread_spec(&format!("M{metric_size}"))
+                    .expect("iso thread");
+                let auth = out.authoritative_threads();
+                assert_eq!(
+                    auth.len(),
+                    1,
+                    "DIN 934 M{metric_size} must have 1 authoritative thread"
+                );
+                let th = auth[0];
+                assert_eq!(th.designation, format!("M{metric_size}"));
+                assert!(th.is_authoritative && th.is_internal);
+                assert!((th.pitch_mm - iso.pitch_mm).abs() < 1e-6);
+                assert!((th.length_mm - dims.m).abs() < 1e-3);
+            }
+            _ => {}
+        }
     }
 
     #[test]

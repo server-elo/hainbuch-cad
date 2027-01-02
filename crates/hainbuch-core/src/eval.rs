@@ -97,6 +97,19 @@ impl FeatureDiagnostic {
         self.failure_report = Some(report);
         self
     }
+
+    pub fn is_error(&self) -> bool {
+        self.severity == Severity::Error
+    }
+}
+
+const AIR_CUT_ERROR_MSG: &str = "Schnitt verfehlt den Grundkoerper (0,00 mm³ Material abgetragen — Skizzenposition, Tiefe oder Richtung pruefen)";
+
+#[inline]
+fn cut_removed_zero_material(vol_before: f64, vol_after: f64) -> bool {
+    vol_before.is_finite()
+        && vol_after.is_finite()
+        && (vol_before - vol_after) <= (1e-4_f64).max(vol_before * 1e-9)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -885,6 +898,11 @@ impl EvalState {
                 }
             }
             Some(prev) => {
+                let vol_before = if cut {
+                    prev.mass_properties().volume_mm3
+                } else {
+                    0.0
+                };
                 let op_res = if cut {
                     prev.cut(&tool)
                 } else {
@@ -908,6 +926,13 @@ impl EvalState {
                                 "Boolesche Operation ergab einen ungültigen/nicht-wasserdichten Körper (BRepCheck/Volumen fehlgeschlagen) — vorheriger Zustand atomar wiederhergestellt.",
                             ));
                             self.last_operation_quality = Some(q);
+                            self.restore_solid_unchanged(prev);
+                        } else if cut && cut_removed_zero_material(vol_before, mp.volume_mm3) {
+                            self.diagnostics.push(FeatureDiagnostic::error(
+                                feat_id,
+                                DiagCode::InvalidParameter,
+                                AIR_CUT_ERROR_MSG,
+                            ));
                             self.restore_solid_unchanged(prev);
                         } else {
                             self.step_tnp_on_solid(feat_id, true, &res);
@@ -1277,7 +1302,7 @@ pub(crate) struct StagedCacheCommit {
     pub(crate) clear_first: bool,
     pub(crate) truncate_prefix: usize,
     pub(crate) replace_entries: Vec<(usize, u64, CacheEntry)>,
-    pub(crate) append_entries: Vec<(u64, CacheEntry)>,
+    pub(crate) append_entries: Vec<(u64, Option<CacheEntry>)>,
     pub(crate) selective_overlay: RebuildCache,
     pub(crate) update_final_artifacts: bool,
     pub(crate) final_artifacts: Option<CachedFinalArtifacts>,
@@ -1299,7 +1324,7 @@ impl StagedCacheCommit {
         }
         for (ch, entry) in self.append_entries {
             cache.chain_hashes.push(ch);
-            cache.entries.push(Some(entry));
+            cache.entries.push(entry);
         }
         cache
             .cached_ref_planes
@@ -1774,6 +1799,7 @@ impl EvalState {
                             effective_depth
                         };
                         let sym = *symmetric || *through_all;
+                        let vol_before = base.mass_properties().volume_mm3;
                         let mut acc = base;
                         let (tools, errs) =
                             extrude_profiles_nested(feat.id, frame, &profiles, depth, sym);
@@ -1782,23 +1808,74 @@ impl EvalState {
                                 .push(FeatureDiagnostic::kernel(feat.id, &e));
                         }
                         let mut mutated = false;
-                        for (tool, tool_tnp) in tools {
-                            match acc.cut(&tool) {
-                                Ok(cut_res) => {
-                                    self.tnp_registry =
-                                        crate::tnp::TnpRegistry::propagate_operation(
-                                            feat.id,
-                                            &self.tnp_registry,
-                                            Some(&tool_tnp),
-                                            &cut_res,
-                                        );
-                                    self.tnp_advanced_inline = true;
-                                    acc = cut_res;
+                        if tools.len() == 1 {
+                            if let Some((tool, tool_tnp)) = tools.into_iter().next() {
+                                match acc.cut(&tool) {
+                                    Ok(cut_res) => {
+                                        let vol_after = cut_res.mass_properties().volume_mm3;
+                                        if cut_removed_zero_material(vol_before, vol_after) {
+                                            self.diagnostics.push(FeatureDiagnostic::error(
+                                                feat.id,
+                                                DiagCode::InvalidParameter,
+                                                AIR_CUT_ERROR_MSG,
+                                            ));
+                                        } else {
+                                            self.tnp_registry =
+                                                crate::tnp::TnpRegistry::propagate_operation(
+                                                    feat.id,
+                                                    &self.tnp_registry,
+                                                    Some(&tool_tnp),
+                                                    &cut_res,
+                                                );
+                                            self.tnp_advanced_inline = true;
+                                            acc = cut_res;
+                                            mutated = true;
+                                        }
+                                    }
+                                    Err(e) => self
+                                        .diagnostics
+                                        .push(FeatureDiagnostic::kernel(feat.id, &e)),
+                                }
+                            }
+                        } else if !tools.is_empty() {
+                            let orig_base = acc.deep_copy().ok();
+                            let prev_tnp = self.tnp_registry.clone();
+                            let mut cut_ok = false;
+                            for (tool, tool_tnp) in tools {
+                                match acc.cut(&tool) {
+                                    Ok(cut_res) => {
+                                        self.tnp_registry =
+                                            crate::tnp::TnpRegistry::propagate_operation(
+                                                feat.id,
+                                                &self.tnp_registry,
+                                                Some(&tool_tnp),
+                                                &cut_res,
+                                            );
+                                        self.tnp_advanced_inline = true;
+                                        acc = cut_res;
+                                        cut_ok = true;
+                                    }
+                                    Err(e) => self
+                                        .diagnostics
+                                        .push(FeatureDiagnostic::kernel(feat.id, &e)),
+                                }
+                            }
+                            if cut_ok {
+                                let vol_after = acc.mass_properties().volume_mm3;
+                                if cut_removed_zero_material(vol_before, vol_after) {
+                                    self.tnp_registry = prev_tnp;
+                                    self.tnp_advanced_inline = false;
+                                    self.diagnostics.push(FeatureDiagnostic::error(
+                                        feat.id,
+                                        DiagCode::InvalidParameter,
+                                        AIR_CUT_ERROR_MSG,
+                                    ));
+                                    if let Some(orig) = orig_base {
+                                        acc = orig;
+                                    }
+                                } else {
                                     mutated = true;
                                 }
-                                Err(e) => self
-                                    .diagnostics
-                                    .push(FeatureDiagnostic::kernel(feat.id, &e)),
                             }
                         }
                         if mutated {
@@ -1883,14 +1960,77 @@ impl EvalState {
                     } else {
                         *depth_mm
                     };
+                    let vol_before = base.mass_properties().volume_mm3;
+                    let orig_base = base.deep_copy().ok();
+                    let prev_tnp = self.tnp_registry.clone();
                     let mut acc = base;
                     let mut hole_mutated = false;
-                    match BrepSolid::extrude_circle(frame, [*x_mm, *y_mm], r, d, *through_all) {
+                    let mut eff_frame = frame;
+                    let mut eff_d = d;
+                    match BrepSolid::extrude_circle(
+                        eff_frame,
+                        [*x_mm, *y_mm],
+                        r,
+                        eff_d,
+                        *through_all,
+                    ) {
                         Ok(hole) => match acc.cut(&hole) {
                             Ok(res) => {
-                                self.step_tnp_on_solid(feat.id, true, &res);
-                                acc = res;
-                                hole_mutated = true;
+                                // `HoleWizard` has no `reverse` flag: when a blind hole is placed on
+                                // an outer face (e.g. `Top` @ +H or `Front` @ +D), `+normal` points
+                                // outward into air; automatically try `-normal` into the solid before
+                                // rejecting as a genuine air-cut.
+                                if !*through_all
+                                    && cut_removed_zero_material(
+                                        vol_before,
+                                        res.mass_properties().volume_mm3,
+                                    )
+                                {
+                                    let flipped_frame = PlaneFrame {
+                                        normal: [
+                                            -frame.normal[0],
+                                            -frame.normal[1],
+                                            -frame.normal[2],
+                                        ],
+                                        ..frame
+                                    };
+                                    if let Ok(hole_in) = BrepSolid::extrude_circle(
+                                        eff_frame,
+                                        [*x_mm, *y_mm],
+                                        r,
+                                        -d,
+                                        false,
+                                    ) {
+                                        if let Ok(res_in) = acc.cut(&hole_in) {
+                                            if !cut_removed_zero_material(
+                                                vol_before,
+                                                res_in.mass_properties().volume_mm3,
+                                            ) {
+                                                eff_frame = flipped_frame;
+                                                eff_d = -d;
+                                                self.step_tnp_on_solid(feat.id, true, &res_in);
+                                                acc = res_in;
+                                                hole_mutated = true;
+                                            } else {
+                                                self.step_tnp_on_solid(feat.id, true, &res);
+                                                acc = res;
+                                                hole_mutated = true;
+                                            }
+                                        } else {
+                                            self.step_tnp_on_solid(feat.id, true, &res);
+                                            acc = res;
+                                            hole_mutated = true;
+                                        }
+                                    } else {
+                                        self.step_tnp_on_solid(feat.id, true, &res);
+                                        acc = res;
+                                        hole_mutated = true;
+                                    }
+                                } else {
+                                    self.step_tnp_on_solid(feat.id, true, &res);
+                                    acc = res;
+                                    hole_mutated = true;
+                                }
                             }
                             Err(e) => self
                                 .diagnostics
@@ -1900,12 +2040,13 @@ impl EvalState {
                             .diagnostics
                             .push(FeatureDiagnostic::kernel(feat.id, &e)),
                     }
+                    let hole_sign = if eff_d < 0.0 { -1.0 } else { 1.0 };
                     if *counterbore_dia_mm > eff_dia && *counterbore_depth_mm > 0.05 {
                         match BrepSolid::extrude_circle(
                             frame,
                             [*x_mm, *y_mm],
                             *counterbore_dia_mm * 0.5,
-                            *counterbore_depth_mm,
+                            hole_sign * *counterbore_depth_mm,
                             false,
                         ) {
                             Ok(cb) => match acc.cut(&cb) {
@@ -1934,7 +2075,7 @@ impl EvalState {
                             let hole_world = frame.to_world(*x_mm, *y_mm).to_array();
                             let csk_plane = PlaneFrame {
                                 origin: hole_world,
-                                ..frame
+                                ..eff_frame
                             };
                             match BrepSolid::loft_circles(
                                 csk_plane,
@@ -1959,108 +2100,129 @@ impl EvalState {
                         }
                     }
 
-                    if let Some(raw_desig) = thread_designation
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        let (canon_desig, nom_dia, pitch, core_dia) =
-                            if let Some(spec) = thread_spec {
+                    if hole_mutated {
+                        let vol_after = acc.mass_properties().volume_mm3;
+                        if cut_removed_zero_material(vol_before, vol_after) {
+                            self.tnp_registry = prev_tnp;
+                            self.tnp_advanced_inline = false;
+                            self.diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::InvalidParameter,
+                                AIR_CUT_ERROR_MSG,
+                            ));
+                            if let Some(orig) = orig_base {
+                                acc = orig;
+                            }
+                            hole_mutated = false;
+                        }
+                    }
+
+                    if hole_mutated {
+                        if let Some(raw_desig) = thread_designation
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let (canon_desig, nom_dia, pitch, core_dia) =
+                                if let Some(spec) = thread_spec {
+                                    (
+                                        spec.designation.to_string(),
+                                        spec.nominal_dia_mm,
+                                        spec.pitch_mm,
+                                        spec.core_drill_mm,
+                                    )
+                                } else {
+                                    let p = (eff_dia * 0.15).clamp(0.5, 4.0);
+                                    (raw_desig.to_string(), eff_dia + p, p, eff_dia)
+                                };
+
+                            let hole_world = frame.to_world(*x_mm, *y_mm).to_array();
+                            let n = eff_frame.normal;
+                            let (thread_start, thread_len) = if *through_all {
+                                let (t_lo, t_hi) = pre_slab_bounds
+                                    .or_else(|| {
+                                        let tmp_mesh = acc.tessellate(0.5, 0.35);
+                                        mesh_local_hole_bounds_along(
+                                            &tmp_mesh,
+                                            hole_world,
+                                            n,
+                                            r.max(0.5 * *counterbore_dia_mm)
+                                                .max(0.5 * *countersink_dia_mm)
+                                                + 0.75,
+                                        )
+                                    })
+                                    .unwrap_or_else(|| {
+                                        solid_axial_bounds_along(&acc, hole_world, n)
+                                    });
+                                let span = (t_hi - t_lo).clamp(pitch * 0.5, 500.0);
                                 (
-                                    spec.designation.to_string(),
-                                    spec.nominal_dia_mm,
-                                    spec.pitch_mm,
-                                    spec.core_drill_mm,
+                                    [
+                                        hole_world[0] + n[0] * t_lo,
+                                        hole_world[1] + n[1] * t_lo,
+                                        hole_world[2] + n[2] * t_lo,
+                                    ],
+                                    span,
                                 )
                             } else {
-                                let p = (eff_dia * 0.15).clamp(0.5, 4.0);
-                                (raw_desig.to_string(), eff_dia + p, p, eff_dia)
+                                (hole_world, (*depth_mm).clamp(pitch * 0.5, 500.0))
                             };
 
-                        let hole_world = frame.to_world(*x_mm, *y_mm).to_array();
-                        let n = frame.normal;
-                        let (thread_start, thread_len) = if *through_all {
-                            let (t_lo, t_hi) = pre_slab_bounds
-                                .or_else(|| {
-                                    let tmp_mesh = acc.tessellate(0.5, 0.35);
-                                    mesh_local_hole_bounds_along(
-                                        &tmp_mesh,
-                                        hole_world,
-                                        n,
-                                        r.max(0.5 * *counterbore_dia_mm)
-                                            .max(0.5 * *countersink_dia_mm)
-                                            + 0.75,
-                                    )
-                                })
-                                .unwrap_or_else(|| solid_axial_bounds_along(&acc, hole_world, n));
-                            let span = (t_hi - t_lo).clamp(pitch * 0.5, 500.0);
-                            (
-                                [
-                                    hole_world[0] + n[0] * t_lo,
-                                    hole_world[1] + n[1] * t_lo,
-                                    hole_world[2] + n[2] * t_lo,
-                                ],
-                                span,
-                            )
-                        } else {
-                            (hole_world, (*depth_mm).clamp(pitch * 0.5, 500.0))
-                        };
+                            let left_hand = raw_desig.to_ascii_uppercase().contains("LH");
+                            let mut thread_ok = true;
+                            if *modeled_thread_3d {
+                                if pitch > 0.0 && thread_len > 80.0 * pitch {
+                                    self.diagnostics.push(FeatureDiagnostic::warning(
+                                        feat.id,
+                                        DiagCode::InvalidParameter,
+                                        format!(
+                                            "3D-Helixgewinde '{}' überschreitet 80 Windungen ({:.1} > 80): hohe B-Rep-Komplexität – symbolisches Gewinde empfohlen",
+                                            canon_desig,
+                                            thread_len / pitch
+                                        ),
+                                    ));
+                                }
+                                match acc.apply_helical_thread(
+                                    thread_start,
+                                    n,
+                                    nom_dia,
+                                    pitch,
+                                    thread_len,
+                                    true,
+                                    left_hand,
+                                ) {
+                                    Ok(res) => {
+                                        self.step_tnp_on_solid(feat.id, true, &res);
+                                        acc = res;
+                                        hole_mutated = true;
+                                    }
+                                    Err(e) => {
+                                        thread_ok = false;
+                                        self.diagnostics
+                                            .push(FeatureDiagnostic::kernel(feat.id, &e));
+                                    }
+                                }
+                            }
 
-                        let left_hand = raw_desig.to_ascii_uppercase().contains("LH");
-                        let mut thread_ok = true;
-                        if *modeled_thread_3d {
-                            if pitch > 0.0 && thread_len > 80.0 * pitch {
-                                self.diagnostics.push(FeatureDiagnostic::warning(
-                                    feat.id,
-                                    DiagCode::InvalidParameter,
-                                    format!(
-                                        "3D-Helixgewinde '{}' überschreitet 80 Windungen ({:.1} > 80): hohe B-Rep-Komplexität – symbolisches Gewinde empfohlen",
-                                        canon_desig,
-                                        thread_len / pitch
-                                    ),
+                            if thread_ok {
+                                let mid_origin = [
+                                    thread_start[0] + n[0] * (0.5 * thread_len),
+                                    thread_start[1] + n[1] * (0.5 * thread_len),
+                                    thread_start[2] + n[2] * (0.5 * thread_len),
+                                ];
+                                self.explicit_threads.push(DetectedThread::explicit(
+                                    0,
+                                    &canon_desig,
+                                    nom_dia,
+                                    pitch,
+                                    core_dia,
+                                    thread_len,
+                                    mid_origin,
+                                    n,
+                                    true,
+                                    left_hand,
+                                    *modeled_thread_3d,
                                 ));
                             }
-                            match acc.apply_helical_thread(
-                                thread_start,
-                                n,
-                                nom_dia,
-                                pitch,
-                                thread_len,
-                                true,
-                                left_hand,
-                            ) {
-                                Ok(res) => {
-                                    self.step_tnp_on_solid(feat.id, true, &res);
-                                    acc = res;
-                                    hole_mutated = true;
-                                }
-                                Err(e) => {
-                                    thread_ok = false;
-                                    self.diagnostics
-                                        .push(FeatureDiagnostic::kernel(feat.id, &e));
-                                }
-                            }
-                        }
-
-                        if thread_ok {
-                            let mid_origin = [
-                                thread_start[0] + n[0] * (0.5 * thread_len),
-                                thread_start[1] + n[1] * (0.5 * thread_len),
-                                thread_start[2] + n[2] * (0.5 * thread_len),
-                            ];
-                            self.explicit_threads.push(DetectedThread::explicit(
-                                0,
-                                &canon_desig,
-                                nom_dia,
-                                pitch,
-                                core_dia,
-                                thread_len,
-                                mid_origin,
-                                n,
-                                true,
-                                left_hand,
-                                *modeled_thread_3d,
-                            ));
                         }
                     }
 
@@ -2143,138 +2305,196 @@ impl EvalState {
                         *depth_mm
                     };
                     let n = *count;
+                    let vol_before = base.mass_properties().volume_mm3;
+                    let orig_base = base.deep_copy().ok();
+                    let prev_tnp = self.tnp_registry.clone();
+                    let prev_threads_len = self.explicit_threads.len();
                     let mut acc = base;
                     let mut pat_mutated = false;
                     let mut warned_turns = false;
-                    for i in 0..n {
-                        let ang = (start_angle_deg + (i as f64) * 360.0 / (n as f64)).to_radians();
-                        let cx = bcr * ang.cos();
-                        let cy = bcr * ang.sin();
-                        let hole_world = frame.to_world(cx, cy).to_array();
-                        let pre_slab_bounds = if *through_all && resolved_thread.is_some() {
-                            local_ray_slab_bounds(&acc, hole_world, frame.normal)
-                        } else {
-                            None
-                        };
-                        let mut this_hole_cut = false;
-                        match BrepSolid::extrude_circle(frame, [cx, cy], hr, d, *through_all) {
-                            Ok(hole) => match acc.cut(&hole) {
-                                Ok(res) => {
-                                    self.step_tnp_on_solid(feat.id, true, &res);
-                                    acc = res;
-                                    pat_mutated = true;
-                                    this_hole_cut = true;
+                    let mut try_directions: Vec<(f64, [f64; 3])> = vec![(d, frame.normal)];
+                    if !*through_all {
+                        try_directions
+                            .push((-d, [-frame.normal[0], -frame.normal[1], -frame.normal[2]]));
+                    }
+                    let mut attempt_idx = 0usize;
+                    while attempt_idx < try_directions.len() {
+                        let (eff_d, eff_normal) = try_directions[attempt_idx];
+                        if attempt_idx > 0 {
+                            self.explicit_threads.truncate(prev_threads_len);
+                            self.tnp_registry = prev_tnp.clone();
+                            self.tnp_advanced_inline = false;
+                            if let Some(ref orig) = orig_base {
+                                if let Ok(copy) = orig.deep_copy() {
+                                    acc = copy;
                                 }
+                            }
+                            pat_mutated = false;
+                        }
+                        for i in 0..n {
+                            let ang =
+                                (start_angle_deg + (i as f64) * 360.0 / (n as f64)).to_radians();
+                            let cx = bcr * ang.cos();
+                            let cy = bcr * ang.sin();
+                            let hole_world = frame.to_world(cx, cy).to_array();
+                            let pre_slab_bounds = if *through_all && resolved_thread.is_some() {
+                                local_ray_slab_bounds(&acc, hole_world, eff_normal)
+                            } else {
+                                None
+                            };
+                            let mut this_hole_cut = false;
+                            match BrepSolid::extrude_circle(
+                                frame,
+                                [cx, cy],
+                                hr,
+                                eff_d,
+                                *through_all,
+                            ) {
+                                Ok(hole) => match acc.cut(&hole) {
+                                    Ok(res) => {
+                                        self.step_tnp_on_solid(feat.id, true, &res);
+                                        acc = res;
+                                        pat_mutated = true;
+                                        this_hole_cut = true;
+                                    }
+                                    Err(e) => self
+                                        .diagnostics
+                                        .push(FeatureDiagnostic::kernel(feat.id, &e)),
+                                },
                                 Err(e) => self
                                     .diagnostics
                                     .push(FeatureDiagnostic::kernel(feat.id, &e)),
-                            },
-                            Err(e) => self
-                                .diagnostics
-                                .push(FeatureDiagnostic::kernel(feat.id, &e)),
-                        }
+                            }
 
-                        if this_hole_cut {
-                            if let Some((iso, modeled_3d, left_hand)) = resolved_thread {
-                                let normal = frame.normal;
-                                let (thread_start, thread_len) = if *through_all {
-                                    let (t_lo, t_hi) = pre_slab_bounds
-                                        .or_else(|| {
-                                            let tmp_mesh = acc.tessellate(0.5, 0.35);
-                                            mesh_local_hole_bounds_along(
-                                                &tmp_mesh,
-                                                hole_world,
-                                                normal,
-                                                hr + 0.75,
-                                            )
-                                        })
-                                        .unwrap_or_else(|| {
-                                            solid_axial_bounds_along(&acc, hole_world, normal)
-                                        });
-                                    let span = (t_hi - t_lo).clamp(iso.pitch_mm * 0.5, 500.0);
-                                    (
-                                        [
-                                            hole_world[0] + normal[0] * t_lo,
-                                            hole_world[1] + normal[1] * t_lo,
-                                            hole_world[2] + normal[2] * t_lo,
-                                        ],
-                                        span,
-                                    )
-                                } else {
-                                    (hole_world, (*depth_mm).clamp(iso.pitch_mm * 0.5, 500.0))
-                                };
+                            if this_hole_cut {
+                                if let Some((iso, modeled_3d, left_hand)) = resolved_thread {
+                                    let normal = eff_normal;
+                                    let (thread_start, thread_len) = if *through_all {
+                                        let (t_lo, t_hi) = pre_slab_bounds
+                                            .or_else(|| {
+                                                let tmp_mesh = acc.tessellate(0.5, 0.35);
+                                                mesh_local_hole_bounds_along(
+                                                    &tmp_mesh,
+                                                    hole_world,
+                                                    normal,
+                                                    hr + 0.75,
+                                                )
+                                            })
+                                            .unwrap_or_else(|| {
+                                                solid_axial_bounds_along(&acc, hole_world, normal)
+                                            });
+                                        let span = (t_hi - t_lo).clamp(iso.pitch_mm * 0.5, 500.0);
+                                        (
+                                            [
+                                                hole_world[0] + normal[0] * t_lo,
+                                                hole_world[1] + normal[1] * t_lo,
+                                                hole_world[2] + normal[2] * t_lo,
+                                            ],
+                                            span,
+                                        )
+                                    } else {
+                                        (hole_world, (*depth_mm).clamp(iso.pitch_mm * 0.5, 500.0))
+                                    };
 
-                                let mut thread_ok = true;
-                                if modeled_3d {
-                                    if !warned_turns
-                                        && iso.pitch_mm > 0.0
-                                        && thread_len > 80.0 * iso.pitch_mm
-                                    {
-                                        warned_turns = true;
-                                        self.diagnostics.push(FeatureDiagnostic::warning(
-                                            feat.id,
-                                            DiagCode::InvalidParameter,
-                                            format!(
-                                                "3D-Helixgewinde '{}' überschreitet 80 Windungen ({:.1} > 80): hohe B-Rep-Komplexität – symbolisches Gewinde empfohlen",
-                                                iso.designation,
-                                                thread_len / iso.pitch_mm
-                                            ),
-                                        ));
-                                    }
-                                    match acc.apply_helical_thread(
-                                        thread_start,
-                                        normal,
-                                        iso.nominal_dia_mm,
-                                        iso.pitch_mm,
-                                        thread_len,
-                                        true,
-                                        left_hand,
-                                    ) {
-                                        Ok(res) => {
-                                            self.step_tnp_on_solid(feat.id, true, &res);
-                                            acc = res;
-                                            pat_mutated = true;
-                                        }
-                                        Err(e) => {
-                                            thread_ok = false;
-                                            self.diagnostics
-                                                .push(FeatureDiagnostic::kernel(feat.id, &e));
-                                        }
-                                    }
-                                }
-
-                                if thread_ok {
-                                    let mid_origin = [
-                                        thread_start[0] + normal[0] * (0.5 * thread_len),
-                                        thread_start[1] + normal[1] * (0.5 * thread_len),
-                                        thread_start[2] + normal[2] * (0.5 * thread_len),
-                                    ];
-                                    let mut dt = DetectedThread::explicit(
-                                        0,
-                                        iso.designation,
-                                        iso.nominal_dia_mm,
-                                        iso.pitch_mm,
-                                        iso.core_drill_mm,
-                                        thread_len,
-                                        mid_origin,
-                                        normal,
-                                        true,
-                                        left_hand,
-                                        modeled_3d,
-                                    );
+                                    let mut thread_ok = true;
                                     if modeled_3d {
-                                        dt.source = threads::ThreadDetectionSource::Modeled3DHelix;
-                                        dt.label_de = format_modeled_3d_thread_label_de(
-                                            iso.designation,
+                                        if !warned_turns
+                                            && iso.pitch_mm > 0.0
+                                            && thread_len > 80.0 * iso.pitch_mm
+                                        {
+                                            warned_turns = true;
+                                            self.diagnostics.push(FeatureDiagnostic::warning(
+                                                feat.id,
+                                                DiagCode::InvalidParameter,
+                                                format!(
+                                                    "3D-Helixgewinde '{}' überschreitet 80 Windungen ({:.1} > 80): hohe B-Rep-Komplexität – symbolisches Gewinde empfohlen",
+                                                    iso.designation,
+                                                    thread_len / iso.pitch_mm
+                                                ),
+                                            ));
+                                        }
+                                        match acc.apply_helical_thread(
+                                            thread_start,
+                                            normal,
+                                            iso.nominal_dia_mm,
+                                            iso.pitch_mm,
+                                            thread_len,
                                             true,
                                             left_hand,
-                                            iso.pitch_mm,
-                                        );
+                                        ) {
+                                            Ok(res) => {
+                                                self.step_tnp_on_solid(feat.id, true, &res);
+                                                acc = res;
+                                                pat_mutated = true;
+                                            }
+                                            Err(e) => {
+                                                thread_ok = false;
+                                                self.diagnostics
+                                                    .push(FeatureDiagnostic::kernel(feat.id, &e));
+                                            }
+                                        }
                                     }
-                                    self.explicit_threads.push(dt);
+
+                                    if thread_ok {
+                                        let mid_origin = [
+                                            thread_start[0] + normal[0] * (0.5 * thread_len),
+                                            thread_start[1] + normal[1] * (0.5 * thread_len),
+                                            thread_start[2] + normal[2] * (0.5 * thread_len),
+                                        ];
+                                        let mut dt = DetectedThread::explicit(
+                                            0,
+                                            iso.designation,
+                                            iso.nominal_dia_mm,
+                                            iso.pitch_mm,
+                                            iso.core_drill_mm,
+                                            thread_len,
+                                            mid_origin,
+                                            normal,
+                                            true,
+                                            left_hand,
+                                            modeled_3d,
+                                        );
+                                        if modeled_3d {
+                                            dt.source =
+                                                threads::ThreadDetectionSource::Modeled3DHelix;
+                                            dt.label_de = format_modeled_3d_thread_label_de(
+                                                iso.designation,
+                                                true,
+                                                left_hand,
+                                                iso.pitch_mm,
+                                            );
+                                        }
+                                        self.explicit_threads.push(dt);
+                                    }
                                 }
                             }
                         }
+                        if pat_mutated {
+                            let vol_after = acc.mass_properties().volume_mm3;
+                            if !cut_removed_zero_material(vol_before, vol_after) {
+                                break;
+                            }
+                            // `CircularHolePattern` has no `reverse` flag: when a blind pattern is
+                            // placed on an outer face (e.g. `Top` @ +18 mm), `+normal` points into
+                            // air; retry `-normal` inward before rejecting as a genuine air-cut.
+                            if attempt_idx + 1 < try_directions.len() {
+                                attempt_idx += 1;
+                                continue;
+                            }
+                            self.explicit_threads.truncate(prev_threads_len);
+                            self.tnp_registry = prev_tnp;
+                            self.tnp_advanced_inline = false;
+                            self.diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::InvalidParameter,
+                                AIR_CUT_ERROR_MSG,
+                            ));
+                            if let Some(orig) = orig_base {
+                                acc = orig;
+                            }
+                            pat_mutated = false;
+                        }
+                        break;
                     }
                     if pat_mutated {
                         self.set_solid(Some(acc));
@@ -4401,6 +4621,11 @@ impl EvalState {
                                 }
                             }
                             if let Some(base) = self.take_solid() {
+                                let vol_before = if matches!(op, BooleanOp::Cut) {
+                                    base.mass_properties().volume_mm3
+                                } else {
+                                    0.0
+                                };
                                 let res = match op {
                                     BooleanOp::Fuse => base.fuse(&sec_solid),
                                     BooleanOp::Cut => base.cut(&sec_solid),
@@ -4408,15 +4633,29 @@ impl EvalState {
                                 };
                                 match res {
                                     Ok(out) => {
-                                        self.tnp_registry =
-                                            crate::tnp::TnpRegistry::propagate_operation(
+                                        if matches!(op, BooleanOp::Cut)
+                                            && cut_removed_zero_material(
+                                                vol_before,
+                                                out.mass_properties().volume_mm3,
+                                            )
+                                        {
+                                            self.diagnostics.push(FeatureDiagnostic::error(
                                                 feat.id,
-                                                &self.tnp_registry,
-                                                Some(&sec_tnp),
-                                                &out,
-                                            );
-                                        self.tnp_advanced_inline = true;
-                                        self.set_solid(Some(out));
+                                                DiagCode::InvalidParameter,
+                                                AIR_CUT_ERROR_MSG,
+                                            ));
+                                            self.restore_solid_unchanged(base);
+                                        } else {
+                                            self.tnp_registry =
+                                                crate::tnp::TnpRegistry::propagate_operation(
+                                                    feat.id,
+                                                    &self.tnp_registry,
+                                                    Some(&sec_tnp),
+                                                    &out,
+                                                );
+                                            self.tnp_advanced_inline = true;
+                                            self.set_solid(Some(out));
+                                        }
                                     }
                                     Err(e) => {
                                         self.diagnostics
@@ -4465,6 +4704,9 @@ impl EvalState {
                             "Skizze enthält keine geschlossene Kontur",
                         ));
                     } else if let Some(base) = self.take_solid() {
+                        let vol_before = base.mass_properties().volume_mm3;
+                        let orig_base = base.deep_copy().ok();
+                        let prev_tnp = self.tnp_registry.clone();
                         let mut acc = base;
                         let mut rev_mutated = false;
                         for prof in &profiles {
@@ -4497,6 +4739,22 @@ impl EvalState {
                                 Err(e) => self
                                     .diagnostics
                                     .push(FeatureDiagnostic::kernel(feat.id, &e)),
+                            }
+                        }
+                        if rev_mutated {
+                            let vol_after = acc.mass_properties().volume_mm3;
+                            if cut_removed_zero_material(vol_before, vol_after) {
+                                self.tnp_registry = prev_tnp;
+                                self.tnp_advanced_inline = false;
+                                self.diagnostics.push(FeatureDiagnostic::error(
+                                    feat.id,
+                                    DiagCode::InvalidParameter,
+                                    AIR_CUT_ERROR_MSG,
+                                ));
+                                if let Some(orig) = orig_base {
+                                    acc = orig;
+                                }
+                                rev_mutated = false;
                             }
                         }
                         if rev_mutated {

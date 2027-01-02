@@ -15,8 +15,8 @@ use hainbuch_core::drawing::{
     compute_drawing_fingerprint, compute_part_model_fingerprint, export_drawing_dxf,
     export_drawing_pdf, generate_assembly_drawing, generate_drawing,
     partition_model_vs_drawing_pmi, render_drawing_svg, AuxiliaryViewSpec, DatumTag,
-    DetailViewSpec, DrawingDocument, GdtCallout, GdtSymbol, ManualDimension, ManualDimensionKind,
-    SheetOrientation, SheetSize,
+    DetailViewSpec, DrawingDocument, DrawingStateIdentity, GdtCallout, GdtSymbol, ManualDimension,
+    ManualDimensionKind, SheetOrientation, SheetSize,
 };
 use hainbuch_core::featureworks::recognize_brep_features_with_provenance;
 use hainbuch_core::fem::{
@@ -1237,6 +1237,43 @@ impl AgentSession {
             return 0;
         };
         partition_model_vs_drawing_pmi(&self.doc, drw).drawing_only_gdt_count
+    }
+
+    fn classify_drawing_release_status(
+        has_recorded_approval: bool,
+        approval_valid: bool,
+    ) -> &'static str {
+        if approval_valid {
+            "APPROVED_RELEASED"
+        } else if has_recorded_approval {
+            "INVALIDATED_STALE"
+        } else {
+            "DRAFT_UNAPPROVED"
+        }
+    }
+
+    /// Evaluates whether the active session's [`DrawingDocument`] holds a valid formal
+    /// manufacturing approval against the live part build, distinguishing `"APPROVED_RELEASED"`,
+    /// `"INVALIDATED_STALE"`, and `"DRAFT_UNAPPROVED"`.
+    fn evaluate_drawing_release_state(&self) -> (bool, &'static str, Option<String>) {
+        let Some(ref drw) = self.last_drawing else {
+            return (false, "DRAFT_UNAPPROVED", None);
+        };
+        if drw.approval.is_none() {
+            return (false, "DRAFT_UNAPPROVED", None);
+        }
+        let live_identity = DrawingStateIdentity::for_part(
+            &self.doc,
+            self.last_build.solid.as_ref(),
+            &self.last_build.mesh,
+            &self.last_build.mass_props,
+            self.last_build.mass_grams,
+            drw,
+        );
+        match drw.approval_invalidation_reason_for_identity(&live_identity) {
+            None => (true, "APPROVED_RELEASED", None),
+            Some(reason) => (false, "INVALIDATED_STALE", Some(reason)),
+        }
     }
 
     /// Counts 2D `DrawingOnly` annotations present in `self.last_drawing` that are NOT persisted
@@ -7359,6 +7396,10 @@ impl AgentSession {
             let has_drift = asm_build.has_any_material_source_drift();
             let verified_mass_kg = asm_build.verified_total_mass_grams.map(|g| g / 1000.0);
             let leaves_json = Self::assembly_leaves_json(&asm, &asm_build);
+            let drawing_release_status = Self::classify_drawing_release_status(
+                drw_cfg.approval.is_some(),
+                drw_out.approval_valid,
+            );
             let payload = json!({
                 "ok": true,
                 "drawing_kind": "assembly",
@@ -7367,6 +7408,7 @@ impl AgentSession {
                 "output_path": p.to_string_lossy(),
                 "bytes_written": bytes_written,
                 "sheet_size": sheet_size_code,
+                "scale_label": drw_out.scale_label,
                 "orientation": orientation_str,
                 "exploded": drw_cfg.exploded,
                 "view_count": drw_out.views.len(),
@@ -7391,6 +7433,7 @@ impl AgentSession {
                 "approval_valid": drw_out.approval_valid,
                 "is_approved": drw_out.approval_valid,
                 "is_draft_unapproved": !drw_out.approval_valid,
+                "drawing_release_status": drawing_release_status,
                 "approval_invalidation_reason": drw_out.approval_invalidation_reason,
             });
             self.last_drawing = Some(drw_cfg);
@@ -7407,6 +7450,8 @@ impl AgentSession {
             );
         };
 
+        let explicit_sheet_arg = args.get("sheet_size").and_then(|v| v.as_str());
+        let had_existing_drawing = self.last_drawing.is_some();
         let mut drw_cfg = self
             .last_drawing
             .clone()
@@ -7420,7 +7465,7 @@ impl AgentSession {
         if let Some(rev) = args.get("revision").and_then(|v| v.as_str()) {
             drw_cfg.revision = rev.to_string();
         }
-        if let Some(sz) = args.get("sheet_size").and_then(|v| v.as_str()) {
+        if let Some(sz) = explicit_sheet_arg {
             match parse_sheet_size(sz) {
                 Ok(parsed) => drw_cfg.sheet_size = parsed,
                 Err(e) => return ToolResult::err(e, json!({ "sheet_size": sz })),
@@ -7454,7 +7499,20 @@ impl AgentSession {
             }
         }
 
-        let drw_out = generate_drawing(
+        // Auto-select recommended ISO sheet format when neither the caller nor an existing
+        // drawing configuration explicitly chose a sheet size.
+        let mp = &self.last_build.mass_props;
+        let bbox_mm = [
+            (mp.bbox_max[0] - mp.bbox_min[0]).abs(),
+            (mp.bbox_max[1] - mp.bbox_min[1]).abs(),
+            (mp.bbox_max[2] - mp.bbox_min[2]).abs(),
+        ];
+        let auto_sheet_enabled = explicit_sheet_arg.is_none() && !had_existing_drawing;
+        if auto_sheet_enabled {
+            drw_cfg.sheet_size = DrawingDocument::recommended_sheet_size_for_part(bbox_mm, 0);
+        }
+
+        let mut drw_out = generate_drawing(
             &self.doc,
             solid,
             &self.last_build.mesh,
@@ -7462,6 +7520,21 @@ impl AgentSession {
             self.last_build.mass_grams,
             &drw_cfg,
         );
+        if auto_sheet_enabled {
+            let recommended =
+                DrawingDocument::recommended_sheet_size_for_part(bbox_mm, drw_out.hole_table.len());
+            if recommended != drw_cfg.sheet_size {
+                drw_cfg.sheet_size = recommended;
+                drw_out = generate_drawing(
+                    &self.doc,
+                    solid,
+                    &self.last_build.mesh,
+                    &self.last_build.mass_props,
+                    self.last_build.mass_grams,
+                    &drw_cfg,
+                );
+            }
+        }
         let model_fp = self.model_fingerprint().unwrap_or_default();
         let drawing_fp = compute_drawing_fingerprint(&drw_cfg, &model_fp);
         let approval_invalidation_reason = match drw_out.source_identity.as_ref() {
@@ -7469,6 +7542,8 @@ impl AgentSession {
             None => drw_cfg.approval_invalidation_reason(&model_fp),
         };
         let is_approved = approval_invalidation_reason.is_none();
+        let drawing_release_status =
+            Self::classify_drawing_release_status(drw_cfg.approval.is_some(), is_approved);
         let title_block_mass_display = drw_out.title_block_mass_display();
         let title_block_material_display = drw_out.title_block_material_display().to_string();
         let manual_dims_count = drw_cfg.manual_dimensions.len();
@@ -7514,11 +7589,13 @@ impl AgentSession {
             "output_path": p.to_string_lossy(),
             "bytes_written": bytes_written,
             "sheet_size": sheet_size_code,
+            "scale_label": drw_out.scale_label,
             "orientation": orientation_str,
             "show_hole_table": show_hole_table,
             "hole_table_count": drw_out.hole_table.len(),
             "hole_table": drw_out.hole_table,
             "detected_threads": drw_out.detected_threads,
+            "authoritative_thread_count": drw_out.detected_threads.len(),
             "heuristic_thread_hints": drw_out.heuristic_thread_hints,
             "pmi_partition": drw_out.pmi_partition,
             "detail_views_count": detail_views_count,
@@ -7539,6 +7616,7 @@ impl AgentSession {
             "approval_valid": is_approved,
             "is_approved": is_approved,
             "is_draft_unapproved": !is_approved,
+            "drawing_release_status": drawing_release_status,
             "approval_invalidation_reason": approval_invalidation_reason,
         });
         if let Some(obj) = payload.as_object_mut() {
@@ -13618,6 +13696,19 @@ impl AgentSession {
             .gdt_metrology
             .as_ref()
             .map_or(0, |g| g.evaluated_gdt_count);
+        let cad_check_passed = overall_verdict.is_pass();
+        let (drawing_approval_valid, drawing_release_status, drawing_approval_invalidation_reason) =
+            self.evaluate_drawing_release_state();
+        let release_scope_note = if release_allowed && drawing_approval_valid {
+            "Automatische CAD-Pruefung bestanden und formale Fertigungszeichnung ist gueltig freigegeben"
+        } else if release_allowed && drawing_release_status == "INVALIDATED_STALE" {
+            "Automatische CAD-Pruefung bestanden (bereit fuer neue Zeichnungsfreigabe); bestehende Zeichnungsfreigabe ist nach Aenderung ungueltig (ENTWURF)"
+        } else if release_allowed {
+            "Automatische CAD-Pruefung bestanden (bereit fuer Zeichnungsfreigabe); Fertigungszeichnung ist noch ENTWURF ohne formale Freigabe"
+        } else {
+            "Automatische CAD-Pruefung/Freigabe-Gate nicht bestanden — Freigabe gesperrt"
+        };
+
         let mut payload = serde_json::to_value(&report).unwrap_or_default();
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("ok".into(), json!(passed));
@@ -13627,7 +13718,23 @@ impl AgentSession {
                     .unwrap_or_else(|_| json!(overall_verdict.as_str())),
             );
             obj.insert("overall_passed".into(), json!(passed));
+            obj.insert("cad_check_passed".into(), json!(cad_check_passed));
             obj.insert("release_allowed".into(), json!(release_allowed));
+            obj.insert(
+                "drawing_approval_valid".into(),
+                json!(drawing_approval_valid),
+            );
+            obj.insert(
+                "drawing_release_status".into(),
+                json!(drawing_release_status),
+            );
+            obj.insert("release_scope_note".into(), json!(release_scope_note));
+            if let Some(ref drw_inv_reason) = drawing_approval_invalidation_reason {
+                obj.insert(
+                    "drawing_approval_invalidation_reason".into(),
+                    json!(drw_inv_reason),
+                );
+            }
             if let Some(ref rep_audit) = report.linked_source_audit {
                 self.attach_document_provenance_fields_with_audit(obj, rep_audit);
             } else {

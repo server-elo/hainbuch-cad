@@ -543,24 +543,24 @@ fn bug04_openfoam_screening_vs_converged_3d_cfd_verified_score_separation() {
 fn version_ssot_matches_cycle_19c10_while_cargo_remains_19_4_0() {
     use hainbuch_core::version;
     assert_eq!(version::CARGO_VERSION, "19.4.0");
-    assert_eq!(version::CYCLE_TAG, "19C10");
-    assert_eq!(version::CANDIDATE_VERSION, "v19.25.15-Kandidat");
-    assert_eq!(version::display_version_short(), "19.4.0 (19C10)");
+    assert_eq!(version::CYCLE_TAG, "19C11");
+    assert_eq!(version::CANDIDATE_VERSION, "v19.25.16-Kandidat");
+    assert_eq!(version::display_version_short(), "19.4.0 (19C11)");
     assert_eq!(
         version::display_version_long(),
-        "19.4.0 (Zyklus 19C10 / v19.25.15-Kandidat)"
+        "19.4.0 (Zyklus 19C11 / v19.25.16-Kandidat)"
     );
     assert_eq!(
         version::display_version_badge(),
-        "HAINBUCH CAD 19.4.0 (19C10)"
+        "HAINBUCH CAD 19.4.0 (19C11)"
     );
-    assert_eq!(version::display_version_badge_compact(), "HAINBUCH 19C10");
+    assert_eq!(version::display_version_badge_compact(), "HAINBUCH 19C11");
     assert_eq!(
         version::display_version_about_title(),
-        "HAINBUCH CAD v19.4.0 (Zyklus 19C10 / v19.25.15-Kandidat)"
+        "HAINBUCH CAD v19.4.0 (Zyklus 19C11 / v19.25.16-Kandidat)"
     );
     assert_eq!(
         version::display_version_about_subtitle(),
-        "Cargo-Basis: 19.4.0 | Entwicklungsstand: Zyklus 19C10 (nicht veröffentlicht)"
+        "Cargo-Basis: 19.4.0 | Entwicklungsstand: Zyklus 19C11 (nicht veröffentlicht)"
     );
 }

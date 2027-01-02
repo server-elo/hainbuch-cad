@@ -110,7 +110,8 @@ fn build_multi_feature_with_trailing_ref_plane() -> (PartDocument, u32, u32) {
 fn build_heavy_hole_plate_doc(name: &str) -> PartDocument {
     let mut doc = PartDocument::empty(name);
     let mut sk = Sketch2D::new();
-    sk.add_rectangle(-30.0, -30.0, 60.0, 60.0, false);
+    // Centered at origin [-30, 30]^2 so the 8 bolt-circle holes at R=18 mm cut the plate
+    sk.add_rectangle(0.0, 0.0, 60.0, 60.0, false);
     let sk_id = doc.push_feature(
         "BaseSk",
         FeatureKind::Sketch {

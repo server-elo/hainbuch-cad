@@ -4234,13 +4234,46 @@ mod tests {
         let doc = PartDocument::sample_hainbuch_flange();
         let orig_len = doc.features.len();
         let mut cmd = PendingFeatureCmd::start(PendingFeatureType::HoleWizard, None, &[], &[]);
+        // Default (0, 0) falls inside the Ø50 mm central bore -> air-cut guard must reject cleanly
         cmd.update_preview_if_needed(&doc, &[], None, None);
         assert_eq!(
             doc.features.len(),
             orig_len,
             "preview must never mutate real document"
         );
-        assert!(cmd.preview_error.is_none());
+        assert!(
+            cmd.preview_error
+                .as_deref()
+                .is_some_and(|m| m.contains("0,00 mm³")),
+            "HoleWizard at (0,0) inside DN110 central bore must surface air-cut preview error, got {:?}",
+            cmd.preview_error
+        );
+
+        // Moving onto the solid flange web (r = 45 mm @ 30°) computes a valid ghost preview
+        if let FeatureKind::HoleWizard { x_mm, y_mm, .. } = &mut cmd.kind {
+            *x_mm = 39.0;
+            *y_mm = 22.5;
+        }
+        cmd.preview_dirty = true;
+        let t1 = Instant::now();
+        let _ = cmd.update_preview_if_needed_at(&doc, &[], None, None, t1);
+        let _ = cmd.update_preview_if_needed_at(
+            &doc,
+            &[],
+            None,
+            None,
+            t1 + std::time::Duration::from_secs(1),
+        );
+        assert_eq!(
+            doc.features.len(),
+            orig_len,
+            "preview must never mutate real document"
+        );
+        assert!(
+            cmd.preview_error.is_none(),
+            "valid flange-web HoleWizard preview must succeed, got {:?}",
+            cmd.preview_error
+        );
         assert!(cmd.preview_mesh.is_some());
     }
 

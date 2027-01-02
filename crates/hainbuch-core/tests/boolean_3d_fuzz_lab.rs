@@ -1762,7 +1762,7 @@ fn fuzz05_parametric_feature_chains_and_undo_redo_invariance() {
         let use_revolve_base = idx % 2 == 1;
 
         // Step 0: Base feature (alternating ExtrudeBoss block vs RevolveBoss Hainbuch flange)
-        let (base_feat_id, base_h) = if use_revolve_base {
+        let (base_feat_id, base_h, revolve_r_mid) = if use_revolve_base {
             let r_bore = rng.f64_range(10.0, 16.0);
             let r_mid = r_bore + rng.f64_range(10.0, 16.0);
             let r_flange = r_mid + rng.f64_range(8.0, 14.0);
@@ -1785,7 +1785,7 @@ fn fuzz05_parametric_feature_chains_and_undo_redo_invariance() {
                     angle_deg: 360.0,
                 },
             );
-            (rev_id, h_tot)
+            (rev_id, h_tot, r_mid)
         } else {
             let w = rng.f64_range(44.0, 72.0);
             let d = rng.f64_range(40.0, 64.0);
@@ -1807,7 +1807,7 @@ fn fuzz05_parametric_feature_chains_and_undo_redo_invariance() {
                     reverse: false,
                 },
             );
-            (ext_id, h)
+            (ext_id, h, 0.0)
         };
         snapshots.push(capture_step_snapshot(&doc, &mut cache, "Base", seed, true));
         total_mutations += 1;
@@ -1815,16 +1815,18 @@ fn fuzz05_parametric_feature_chains_and_undo_redo_invariance() {
         // Step 1: Subtractive feature (RevolveCut groove on revolved sleeve OR ExtrudeCut pocket on block)
         history.push(doc.clone());
         if use_revolve_base {
+            // Cut a real 3 mm radial relief groove into the sleeve (r_mid > r_bore + 10 mm)
+            let r_groove_in = (revolve_r_mid - 3.0).max(14.0);
             let sk_rc = doc.push_feature(
                 "ReliefSketch",
                 FeatureKind::Sketch {
                     plane: PlaneRef::new(BasePlane::Front, 0.0),
                     plane_feature_id: None,
                     sketch: make_polygon_sketch(&[
-                        [24.0, base_h * 0.60],
+                        [r_groove_in, base_h * 0.60],
                         [65.0, base_h * 0.60],
                         [65.0, base_h * 0.78],
-                        [24.0, base_h * 0.78],
+                        [r_groove_in, base_h * 0.78],
                     ]),
                 },
             );

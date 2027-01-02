@@ -1195,7 +1195,7 @@ fn bug20_all_six_cli_honesty_and_consistency_fixes() {
     );
     assert_eq!(
         expected_ver,
-        "hainbuch-cli 19.4.0 (Zyklus 19C10 / v19.25.15-Kandidat)"
+        "hainbuch-cli 19.4.0 (Zyklus 19C11 / v19.25.16-Kandidat)"
     );
     for flag in ["--version", "-V"] {
         let out_v = run_cli(&[flag], ws.path());
@@ -1229,6 +1229,7 @@ fn bug20_all_six_cli_honesty_and_consistency_fixes() {
             && !cli_non_test.contains("19C8")
             && !cli_non_test.contains("19C9")
             && !cli_non_test.contains("19C10")
+            && !cli_non_test.contains("19C11")
             && !cli_non_test.contains("v19.25."),
         "hainbuch-cli.rs must read version strictly from hainbuch_core::version (zero second constant!)"
     );

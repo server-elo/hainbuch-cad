@@ -3,6 +3,124 @@
 use super::*;
 use std::hash::{Hash, Hasher};
 
+/// Minimum count of active solid-mutating features before `PartDocument::rebuild` /
+/// `rebuild_incremental` / `rebuild_incremental_cancellable` persists and consults the on-disk
+/// `PartRebuild` cache. Keeps lightweight synthetic/interactive parts (`<= 10` solid ops) in-memory
+/// with zero disk I/O overhead and zero OCCT ASCII `.brep` roundtrip drift against live direct-edit
+/// previews, while complex industrial parts (e.g. 33-feature `futterkoerper`) reload in `< 1 s`.
+const PART_DISK_CACHE_MIN_SOLID_OPS: usize = 11;
+
+#[inline]
+fn is_non_solid_metadata_feature(kind: &FeatureKind) -> bool {
+    matches!(
+        kind,
+        FeatureKind::Sketch { .. }
+            | FeatureKind::SketchOnFace { .. }
+            | FeatureKind::Sketch3D { .. }
+            | FeatureKind::RefPlane { .. }
+            | FeatureKind::RefAxis { .. }
+            | FeatureKind::RefPoint { .. }
+    )
+}
+
+fn is_eligible_for_part_disk_cache(eval_features: &[FeatureNode]) -> bool {
+    let solid_ops = eval_features
+        .iter()
+        .filter(|f| !f.suppressed && !is_non_solid_metadata_feature(&f.kind))
+        .count();
+    solid_ops >= PART_DISK_CACHE_MIN_SOLID_OPS
+}
+
+#[inline]
+fn canonical_f64_bits(v: f64) -> Option<u64> {
+    if !v.is_finite() {
+        return None;
+    }
+    if v == 0.0 {
+        Some(0.0_f64.to_bits())
+    } else {
+        Some(v.to_bits())
+    }
+}
+
+fn compute_part_rebuild_cache_key_from_eval(
+    doc: &PartDocument,
+    eval_features: &[FeatureNode],
+    resolved_parameters: &HashMap<String, f64>,
+    linear_deflection: f64,
+) -> Option<String> {
+    if !linear_deflection.is_finite() || linear_deflection <= 0.0 {
+        return None;
+    }
+    let mut payload = Vec::with_capacity(4096);
+    payload.extend_from_slice(b"HAINBUCH_PART_REBUILD_CACHE_V1|OCCT_BREP_V11|");
+    payload.extend_from_slice(&canonical_f64_bits(linear_deflection)?.to_le_bytes());
+    payload.push(b'|');
+    payload.extend_from_slice(&0.25_f64.to_bits().to_le_bytes());
+    payload.push(b'|');
+
+    payload.extend_from_slice(&serde_json::to_vec(eval_features).ok()?);
+    payload.push(b'|');
+    payload.extend_from_slice(&serde_json::to_vec(&doc.parameters).ok()?);
+    payload.push(b'|');
+
+    let mut sorted_resolved: BTreeMap<&str, u64> = BTreeMap::new();
+    for (k, &v) in resolved_parameters {
+        sorted_resolved.insert(k.as_str(), canonical_f64_bits(v)?);
+    }
+    payload.extend_from_slice(&serde_json::to_vec(&sorted_resolved).ok()?);
+    payload.push(b'|');
+
+    payload.extend_from_slice(&serde_json::to_vec(&doc.parameter_bindings).ok()?);
+    payload.push(b'|');
+    payload.extend_from_slice(&serde_json::to_vec(&doc.pattern_threads).ok()?);
+    payload.push(b'|');
+
+    let sorted_tnp_faces: BTreeMap<FeatureId, &Vec<crate::tnp::TnpFaceKey>> =
+        doc.tnp_face_refs.iter().map(|(&k, v)| (k, v)).collect();
+    payload.extend_from_slice(&serde_json::to_vec(&sorted_tnp_faces).ok()?);
+    payload.push(b'|');
+
+    let sorted_tnp_edges: BTreeMap<FeatureId, &Vec<crate::tnp::TnpEdgeKey>> =
+        doc.tnp_edge_refs.iter().map(|(&k, v)| (k, v)).collect();
+    payload.extend_from_slice(&serde_json::to_vec(&sorted_tnp_edges).ok()?);
+    payload.push(b'|');
+
+    payload.extend_from_slice(&serde_json::to_vec(&doc.material).ok()?);
+    payload.push(b'|');
+    payload.extend_from_slice(&serde_json::to_vec(&doc.material_status).ok()?);
+    payload.push(b'|');
+    payload.extend_from_slice(&serde_json::to_vec(&doc.geometry_provenance).ok()?);
+    payload.push(b'|');
+    payload.extend_from_slice(&serde_json::to_vec(&doc.standard_plane_visibility).ok()?);
+
+    // Mix live cryptographic SHA-256 of any external linked STEP files + PMI sidecars
+    // (fail closed to `None` if an external file cannot be safely read).
+    for feat in eval_features {
+        if feat.suppressed {
+            continue;
+        }
+        if let FeatureKind::ImportedStep { path } = &feat.kind {
+            let bytes = read_regular_file_bytes_bounded(path, MAX_LINKED_CAD_FILE_BYTES).ok()?;
+            payload.extend_from_slice(b"|STEP|");
+            payload.extend_from_slice(&feat.id.to_le_bytes());
+            payload.push(b'|');
+            payload.extend_from_slice(crate::drawing::sha256_hex(&bytes).as_bytes());
+            let sidecar = probe_step_sidecar(path);
+            payload.push(b'|');
+            payload.push(u8::from(sidecar.present));
+            if let Some(ref sc_sha) = sidecar.sha256 {
+                payload.extend_from_slice(sc_sha.as_bytes());
+            }
+            if let Some(ref sc_err) = sidecar.read_error {
+                payload.extend_from_slice(sc_err.as_bytes());
+            }
+        }
+    }
+
+    Some(crate::drawing::sha256_hex(&payload))
+}
+
 /// Computes the feature chain hash while mixing in the live cryptographic SHA-256 of any external
 /// linked CAD file (`FeatureKind::ImportedStep`), ensuring `RebuildCache` invalidates
 /// deterministically even when an external STEP file is overwritten in-place with identical byte
@@ -49,6 +167,35 @@ struct PreparedEvalPlan {
 }
 
 impl PartDocument {
+    /// Computes the deterministic SHA-256 key used by the persistent `PartRebuild` disk cache for
+    /// this document at `linear_deflection`, or `None` if inputs are non-finite, stale, or contain
+    /// unreadable linked external CAD files.
+    pub fn part_rebuild_cache_key(&self, linear_deflection: f64) -> Option<String> {
+        let dag = DependencyGraph::build_with_tnp(
+            &self.features,
+            &self.tnp_face_refs,
+            &self.tnp_edge_refs,
+        );
+        let prep = self.prepare_eval_features(&dag);
+        let has_pre_errors = prep.pre_diagnostics.iter().any(FeatureDiagnostic::is_error);
+        if prep.geometry_stale || has_pre_errors {
+            return None;
+        }
+        let limit = self
+            .rollback_count
+            .unwrap_or(prep.eval_features.len())
+            .min(prep.eval_features.len());
+        if limit == 0 {
+            return None;
+        }
+        compute_part_rebuild_cache_key_from_eval(
+            self,
+            &prep.eval_features[..limit],
+            &prep.resolved_parameters,
+            linear_deflection,
+        )
+    }
+
     pub fn rebuild(&self, linear_deflection: f64) -> RebuildOutput {
         self.rebuild_impl(None, linear_deflection, true, None)
     }
@@ -486,6 +633,8 @@ impl PartDocument {
             .unwrap_or(eval_features.len())
             .min(eval_features.len());
 
+        let has_pre_errors = pre_diagnostics.iter().any(FeatureDiagnostic::is_error);
+
         let dag_branch_hashes = compute_dag_branch_hashes(
             &eval_features[..limit],
             &blocked_features,
@@ -502,6 +651,40 @@ impl PartDocument {
                     staged.commit_into(c);
                 }
                 return out;
+            }
+        }
+
+        let part_disk_cache_eligible = !geometry_stale
+            && !has_pre_errors
+            && limit > 0
+            && !crate::disk_cache::is_disk_cache_disabled()
+            && is_eligible_for_part_disk_cache(&eval_features[..limit]);
+
+        // Persistent SHA-256 `PartRebuild` disk cache fast path for standalone `rebuild()` (`cache: None`).
+        let standalone_part_cache_key =
+            if cache.is_none() && part_disk_cache_eligible && !is_cancelled() {
+                compute_part_rebuild_cache_key_from_eval(
+                    self,
+                    &eval_features[..limit],
+                    &resolved_parameters,
+                    linear_deflection,
+                )
+            } else {
+                None
+            };
+        if let Some(ref key) = standalone_part_cache_key {
+            let cache_dir = crate::disk_cache::default_part_rebuild_cache_dir();
+            if let Some(hit) =
+                crate::disk_cache::load_cached_part_rebuild(&cache_dir, key, linear_deflection)
+            {
+                return self.build_output_from_disk_cache_hit(
+                    hit,
+                    resolved_parameters,
+                    dag,
+                    limit,
+                    materialize_owned_mesh,
+                    t0,
+                );
             }
         }
 
@@ -553,6 +736,40 @@ impl PartDocument {
                 {
                     k += 1;
                 }
+
+                // Cold `RebuildCache` fast path for complex multi-feature parts (e.g. GUI open on
+                // 33-feature `futterkoerper`): consult persistent `PartRebuild` disk cache and seed
+                // the terminal in-memory cache slot + `final_artifacts` for O(1) subsequent hits.
+                if k == 0 && c.chain_hashes.is_empty() && part_disk_cache_eligible {
+                    if let Some(key) = compute_part_rebuild_cache_key_from_eval(
+                        self,
+                        &eval_features[..limit],
+                        &resolved_parameters,
+                        linear_deflection,
+                    ) {
+                        let cache_dir = crate::disk_cache::default_part_rebuild_cache_dir();
+                        if let Some(hit) = crate::disk_cache::load_cached_part_rebuild(
+                            &cache_dir,
+                            &key,
+                            linear_deflection,
+                        ) {
+                            let out = self.build_output_from_disk_cache_hit_and_warm_cache(
+                                hit,
+                                c,
+                                &eval_features[..limit],
+                                &chain_hashes[..limit],
+                                linear_deflection,
+                                resolved_parameters,
+                                dag,
+                                limit,
+                                materialize_owned_mesh,
+                                t0,
+                            );
+                            return out;
+                        }
+                    }
+                }
+
                 c.chain_hashes.truncate(k);
                 c.entries.truncate(k);
 
@@ -903,7 +1120,7 @@ impl PartDocument {
             None
         };
 
-        let (mesh_arc_opt, mesh, mass_props, geometry_audit) =
+        let (mut mesh_arc_opt, mut mesh, mass_props, geometry_audit) =
             if let Some((m_arc, mp, ga)) = cached_hit {
                 let m_owned = if materialize_owned_mesh {
                     (*m_arc).clone()
@@ -952,7 +1169,7 @@ impl PartDocument {
                 } else {
                     RenderMesh::default()
                 };
-                if let (Some(c), Some(fin_ch)) = (cache, final_chain_hash) {
+                if let (Some(c), Some(fin_ch)) = (cache.as_deref_mut(), final_chain_hash) {
                     if !has_errors {
                         let est_b = crate::eval::estimate_mesh_bytes(&m_arc);
                         c.final_artifacts = Some(crate::eval::CachedFinalArtifacts {
@@ -972,7 +1189,7 @@ impl PartDocument {
                 }
                 (Some(m_arc), m_owned, mp, ga)
             } else {
-                if let Some(c) = cache {
+                if let Some(c) = cache.as_deref_mut() {
                     c.final_artifacts = None;
                 }
                 (None, RenderMesh::default(), MassProperties::default(), None)
@@ -1054,8 +1271,112 @@ impl PartDocument {
         }
         resolved_planes.extend(state.resolved_user_planes);
 
-        let detected_threads = recognize_threads_from_mesh(&mesh, &state.explicit_threads);
         let detected_knurls = state.detected_knurls;
+
+        // Persist clean, error-free builds of eligible multi-feature parts into the content-addressed
+        // SHA-256 `PartRebuild` disk cache, and canonicalize the returned `(solid, mesh)` from the
+        // written `.pbrep` via live authoritative tessellation so cold and warm builds share
+        // bit-exact `canonical_brep_sha256()` AND unforgeable in-process `TessellationProvenance`.
+        if !cancelled && !has_errors && part_disk_cache_eligible {
+            // Only persist synchronously on cold full builds (`reused_features == 0`) so interactive
+            // incremental warm-cache edits never incur OCCT export/import + disk I/O latency.
+            let should_persist = standalone_part_cache_key.is_some()
+                || (reused_features == 0 && evaluated_features > 0);
+            if should_persist {
+                let mut reimported_canon: Option<(BrepSolid, RenderMesh)> = None;
+                if let (Some(ref solid), Some(ref m_arc)) = (&state.current_solid, &mesh_arc_opt) {
+                    let key_opt = standalone_part_cache_key.or_else(|| {
+                        compute_part_rebuild_cache_key_from_eval(
+                            self,
+                            &eval_features[..limit],
+                            &resolved_parameters,
+                            linear_deflection,
+                        )
+                    });
+                    if let Some(ref key) = key_opt {
+                        let user_planes: Vec<ResolvedRefPlane> = resolved_planes
+                            .iter()
+                            .filter(|p| !p.is_standard)
+                            .cloned()
+                            .collect();
+                        let payload = crate::disk_cache::PartRebuildCachePayload {
+                            solid,
+                            mesh: m_arc.as_ref(),
+                            mass_props,
+                            resolved_parameters: &resolved_parameters,
+                            explicit_threads: &state.explicit_threads,
+                            detected_knurls: &detected_knurls,
+                            tnp_registry: &state.tnp_registry,
+                            ref_planes: &user_planes,
+                            reference_geometry: &state.ref_geometry,
+                            diagnostics: &state.diagnostics,
+                            sketch_reports: &state.sketch_reports,
+                            feature_timings: &feature_timings,
+                            geometry_audit: geometry_audit.as_ref(),
+                            last_operation_quality: last_operation_quality.as_ref(),
+                            last_heal_report: state.last_heal_report.as_ref(),
+                            step_import_reports: &state.step_import_reports,
+                            surface_continuity_reports: &state.surface_continuity_reports,
+                            last_face_count: state.last_face_count,
+                            last_edge_count: state.last_edge_count,
+                        };
+                        let cache_dir = crate::disk_cache::default_part_rebuild_cache_dir();
+                        if crate::disk_cache::store_cached_part_rebuild(
+                            &cache_dir,
+                            key,
+                            linear_deflection,
+                            &payload,
+                        )
+                        .is_ok()
+                        {
+                            let (brep_path, _, _) =
+                                crate::disk_cache::part_rebuild_cache_file_paths(&cache_dir, key);
+                            if let Ok(canon) = BrepSolid::import_brep(&brep_path) {
+                                let canon_mesh =
+                                    match canon.tessellate_authoritative(linear_deflection, 0.25) {
+                                        Ok(auth) => auth.into_parts().0,
+                                        Err(_) => canon.tessellate(linear_deflection, 0.25),
+                                    };
+                                if !canon_mesh.positions.is_empty()
+                                    && !canon_mesh.indices.is_empty()
+                                    && canon
+                                        .lookup_authoritative_tessellation_provenance(&canon_mesh)
+                                        .is_some()
+                                {
+                                    reimported_canon = Some((canon, canon_mesh));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some((canon, canon_mesh)) = reimported_canon {
+                    let canon_arc = std::sync::Arc::new(canon_mesh);
+                    if materialize_owned_mesh {
+                        mesh = (*canon_arc).clone();
+                    }
+                    mesh_arc_opt = Some(std::sync::Arc::clone(&canon_arc));
+                    if let Some(c) = cache {
+                        if let Some(Some(term)) =
+                            limit.checked_sub(1).and_then(|idx| c.entries.get_mut(idx))
+                        {
+                            if let Ok(dup) = canon.deep_copy() {
+                                term.state.current_solid = Some(dup);
+                            }
+                        }
+                        if let Some(ref mut fa) = c.final_artifacts {
+                            fa.mesh = std::sync::Arc::clone(&canon_arc);
+                            fa.estimated_bytes = crate::eval::estimate_mesh_bytes(&canon_arc);
+                        }
+                    }
+                    state.current_solid = Some(canon);
+                }
+            }
+        }
+
+        let detected_threads = recognize_threads_from_mesh(
+            mesh_arc_opt.as_deref().unwrap_or(&mesh),
+            &state.explicit_threads,
+        );
 
         RebuildOutput {
             solid: state.current_solid,
@@ -1124,6 +1445,7 @@ impl PartDocument {
             .rollback_count
             .unwrap_or(eval_features.len())
             .min(eval_features.len());
+        let has_pre_errors = pre_diagnostics.iter().any(FeatureDiagnostic::is_error);
         let dag_branch_hashes = compute_dag_branch_hashes(
             &eval_features[..limit],
             &blocked_features,
@@ -1230,6 +1552,59 @@ impl PartDocument {
         {
             k += 1;
         }
+
+        // Cold staged/cancellable open fast path for complex multi-feature parts (e.g. Desktop GUI
+        // async `file_loader` opening `futterkoerper`): always checked AFTER pre-cancel guard above
+        // and re-checked immediately after disk load so cancellation never commits stale cache state!
+        let part_disk_cache_eligible = !geometry_stale
+            && !has_pre_errors
+            && limit > 0
+            && !crate::disk_cache::is_disk_cache_disabled()
+            && is_eligible_for_part_disk_cache(&eval_features[..limit]);
+        if k == 0 && base_cache.chain_hashes.is_empty() && part_disk_cache_eligible {
+            if let Some(key) = compute_part_rebuild_cache_key_from_eval(
+                self,
+                &eval_features[..limit],
+                &resolved_parameters,
+                linear_deflection,
+            ) {
+                let cache_dir = crate::disk_cache::default_part_rebuild_cache_dir();
+                if let Some(hit) =
+                    crate::disk_cache::load_cached_part_rebuild(&cache_dir, &key, linear_deflection)
+                {
+                    if is_cancelled() {
+                        return make_cancelled(
+                            EvalState::new(
+                                self.tnp_face_refs.clone(),
+                                self.tnp_edge_refs.clone(),
+                                self.pattern_threads.clone(),
+                            ),
+                            Vec::new(),
+                            0,
+                            0,
+                            0,
+                            resolved_parameters,
+                            dag,
+                            blocked_feature_ids,
+                            geometry_stale,
+                            staged,
+                        );
+                    }
+                    return self.build_staged_output_from_disk_cache_hit(
+                        hit,
+                        staged,
+                        &chain_hashes[..limit],
+                        linear_deflection,
+                        resolved_parameters,
+                        dag,
+                        limit,
+                        materialize_owned_mesh,
+                        t0,
+                    );
+                }
+            }
+        }
+
         staged.truncate_prefix = k;
 
         let max_resume = k.min(limit);
@@ -1405,10 +1780,10 @@ impl PartDocument {
                                 let est_b = cloned.estimated_memory_bytes();
                                 staged.append_entries.push((
                                     ch,
-                                    CacheEntry {
+                                    Some(CacheEntry {
                                         state: cloned,
                                         estimated_bytes: est_b,
-                                    },
+                                    }),
                                 ));
                                 virtual_len += 1;
                             }
@@ -1513,7 +1888,7 @@ impl PartDocument {
             })
         };
 
-        let (mesh_arc_opt, mesh, mass_props, geometry_audit) =
+        let (mut mesh_arc_opt, mut mesh, mass_props, geometry_audit) =
             if let Some((m_arc, mp, ga)) = cached_hit {
                 let m_owned = if materialize_owned_mesh {
                     (*m_arc).clone()
@@ -1660,8 +2035,100 @@ impl PartDocument {
         }
         resolved_planes.extend(state.resolved_user_planes);
 
-        let detected_threads = recognize_threads_from_mesh(&mesh, &state.explicit_threads);
         let detected_knurls = state.detected_knurls;
+
+        if !is_cancelled()
+            && !has_errors
+            && start == 0
+            && evaluated_features > 0
+            && part_disk_cache_eligible
+        {
+            let mut reimported_canon: Option<(BrepSolid, RenderMesh)> = None;
+            if let (Some(ref solid), Some(ref m_arc)) = (&state.current_solid, &mesh_arc_opt) {
+                if let Some(key) = compute_part_rebuild_cache_key_from_eval(
+                    self,
+                    &eval_features[..limit],
+                    &resolved_parameters,
+                    linear_deflection,
+                ) {
+                    let user_planes: Vec<ResolvedRefPlane> = resolved_planes
+                        .iter()
+                        .filter(|p| !p.is_standard)
+                        .cloned()
+                        .collect();
+                    let payload = crate::disk_cache::PartRebuildCachePayload {
+                        solid,
+                        mesh: m_arc.as_ref(),
+                        mass_props,
+                        resolved_parameters: &resolved_parameters,
+                        explicit_threads: &state.explicit_threads,
+                        detected_knurls: &detected_knurls,
+                        tnp_registry: &state.tnp_registry,
+                        ref_planes: &user_planes,
+                        reference_geometry: &state.ref_geometry,
+                        diagnostics: &state.diagnostics,
+                        sketch_reports: &state.sketch_reports,
+                        feature_timings: &feature_timings,
+                        geometry_audit: geometry_audit.as_ref(),
+                        last_operation_quality: last_operation_quality.as_ref(),
+                        last_heal_report: state.last_heal_report.as_ref(),
+                        step_import_reports: &state.step_import_reports,
+                        surface_continuity_reports: &state.surface_continuity_reports,
+                        last_face_count: state.last_face_count,
+                        last_edge_count: state.last_edge_count,
+                    };
+                    let cache_dir = crate::disk_cache::default_part_rebuild_cache_dir();
+                    if crate::disk_cache::store_cached_part_rebuild(
+                        &cache_dir,
+                        &key,
+                        linear_deflection,
+                        &payload,
+                    )
+                    .is_ok()
+                    {
+                        let (brep_path, _, _) =
+                            crate::disk_cache::part_rebuild_cache_file_paths(&cache_dir, &key);
+                        if let Ok(canon) = BrepSolid::import_brep(&brep_path) {
+                            let canon_mesh =
+                                match canon.tessellate_authoritative(linear_deflection, 0.25) {
+                                    Ok(auth) => auth.into_parts().0,
+                                    Err(_) => canon.tessellate(linear_deflection, 0.25),
+                                };
+                            if !canon_mesh.positions.is_empty()
+                                && !canon_mesh.indices.is_empty()
+                                && canon
+                                    .lookup_authoritative_tessellation_provenance(&canon_mesh)
+                                    .is_some()
+                            {
+                                reimported_canon = Some((canon, canon_mesh));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((canon, canon_mesh)) = reimported_canon {
+                let canon_arc = std::sync::Arc::new(canon_mesh);
+                if materialize_owned_mesh {
+                    mesh = (*canon_arc).clone();
+                }
+                mesh_arc_opt = Some(std::sync::Arc::clone(&canon_arc));
+                if let Some((_, Some(term))) = staged.append_entries.last_mut() {
+                    if let Ok(dup) = canon.deep_copy() {
+                        term.state.current_solid = Some(dup);
+                    }
+                }
+                if let Some(ref mut fa) = staged.final_artifacts {
+                    fa.mesh = std::sync::Arc::clone(&canon_arc);
+                    fa.estimated_bytes = crate::eval::estimate_mesh_bytes(&canon_arc);
+                }
+                state.current_solid = Some(canon);
+            }
+        }
+
+        let detected_threads = recognize_threads_from_mesh(
+            mesh_arc_opt.as_deref().unwrap_or(&mesh),
+            &state.explicit_threads,
+        );
 
         (
             RebuildOutput {
@@ -1695,6 +2162,347 @@ impl PartDocument {
             },
             staged,
         )
+    }
+
+    fn build_output_from_disk_cache_hit(
+        &self,
+        mut hit: crate::disk_cache::CachedPartRebuildEntry,
+        resolved_parameters: HashMap<String, f64>,
+        dag: DependencyGraph,
+        limit: usize,
+        materialize_owned_mesh: bool,
+        t0: Instant,
+    ) -> RebuildOutput {
+        let mass_props = hit.mass_props;
+        let link_audit = self.audit_linked_cad_sources_from_parts(Some((
+            true,
+            mass_props,
+            &hit.step_import_reports,
+        )));
+        let mass_grams = if self.has_verified_material() && link_audit.effective_material_verified {
+            (mass_props.volume_mm3 / 1000.0) * self.material.density_g_cm3()
+        } else {
+            0.0
+        };
+
+        for up in &mut hit.ref_planes {
+            if let Some(fid) = up.feature_id {
+                if let Some(f) = self.features.iter().find(|n| n.id == fid) {
+                    up.name = f.name.clone();
+                }
+            }
+        }
+        for rg in &mut hit.reference_geometry {
+            let (rg_id, rg_name) = match rg {
+                crate::eval::RefGeometry::Plane { id, name, .. }
+                | crate::eval::RefGeometry::Axis { id, name, .. }
+                | crate::eval::RefGeometry::Point { id, name, .. } => (*id, name),
+            };
+            if let Some(f) = self.features.iter().find(|n| n.id == rg_id) {
+                *rg_name = f.name.clone();
+            }
+        }
+
+        let mut resolved_planes = Vec::with_capacity(6 + hit.ref_planes.len());
+        for bp in BasePlane::ALL_SIX {
+            resolved_planes.push(ResolvedRefPlane {
+                feature_id: None,
+                base_plane: Some(bp),
+                name: bp.label().to_string(),
+                frame: bp.frame(),
+                visible: self.standard_plane_visibility[bp.index()],
+                color: bp.color(),
+                is_standard: true,
+            });
+        }
+        resolved_planes.extend(hit.ref_planes);
+
+        let m_arc = std::sync::Arc::new(hit.mesh);
+        let mesh = if materialize_owned_mesh {
+            (*m_arc).clone()
+        } else {
+            RenderMesh::default()
+        };
+        let detected_threads = recognize_threads_from_mesh(&m_arc, &hit.explicit_threads);
+        for ft in &mut hit.feature_timings {
+            ft.elapsed_ms = 0.0;
+            ft.from_cache = true;
+        }
+
+        RebuildOutput {
+            solid: Some(hit.solid),
+            mesh,
+            mesh_arc: Some(m_arc),
+            mass_props,
+            mass_grams,
+            diagnostics: hit.diagnostics,
+            sketch_reports: hit.sketch_reports,
+            reference_geometry: hit.reference_geometry,
+            resolved_planes,
+            resolved_parameters,
+            dag,
+            detected_threads,
+            detected_knurls: hit.detected_knurls,
+            feature_timings: hit.feature_timings,
+            geometry_audit: hit.geometry_audit,
+            last_operation_quality: hit.last_operation_quality,
+            last_heal_report: hit.last_heal_report,
+            step_import_reports: hit.step_import_reports,
+            surface_continuity_reports: hit.surface_continuity_reports,
+            tnp_registry: hit.tnp_registry,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            reused_features: limit,
+            evaluated_features: 0,
+            selective_cache_hits: 0,
+            blocked_feature_ids: Vec::new(),
+            geometry_stale: false,
+            cancelled: false,
+        }
+    }
+
+    fn is_trailing_non_solid_ref_feature(feat: &FeatureNode) -> bool {
+        feat.suppressed
+            || matches!(
+                feat.kind,
+                FeatureKind::RefPlane { .. }
+                    | FeatureKind::RefAxis { .. }
+                    | FeatureKind::RefPoint { .. }
+            )
+    }
+
+    fn strip_trailing_ref_ids(st: &mut EvalState, stripped_ids: &HashSet<FeatureId>) {
+        if stripped_ids.is_empty() {
+            return;
+        }
+        st.ref_planes.retain(|fid, _| !stripped_ids.contains(fid));
+        st.resolved_user_planes
+            .retain(|rp| !rp.feature_id.is_some_and(|fid| stripped_ids.contains(&fid)));
+        st.ref_geometry.retain(|rg| {
+            let rg_id = match rg {
+                crate::eval::RefGeometry::Plane { id, .. }
+                | crate::eval::RefGeometry::Axis { id, .. }
+                | crate::eval::RefGeometry::Point { id, .. } => *id,
+            };
+            !stripped_ids.contains(&rg_id)
+        });
+    }
+
+    fn reconstruct_terminal_eval_state_from_hit(
+        &self,
+        hit: &crate::disk_cache::CachedPartRebuildEntry,
+        solid_ch: u64,
+    ) -> Option<EvalState> {
+        let cloned_solid = hit.solid.deep_copy().ok()?;
+        let mut st = EvalState::new(
+            self.tnp_face_refs.clone(),
+            self.tnp_edge_refs.clone(),
+            self.pattern_threads.clone(),
+        );
+        st.current_solid = Some(cloned_solid);
+        st.explicit_threads = hit.explicit_threads.clone();
+        st.detected_knurls = hit.detected_knurls.clone();
+        st.tnp_registry = hit.tnp_registry.clone();
+        st.resolved_user_planes = hit.ref_planes.clone();
+        for rp in &hit.ref_planes {
+            if let Some(fid) = rp.feature_id {
+                st.ref_planes.insert(fid, rp.frame);
+            }
+        }
+        st.ref_geometry = hit.reference_geometry.clone();
+        st.diagnostics = hit.diagnostics.clone();
+        st.sketch_reports = hit.sketch_reports.clone();
+        st.step_import_reports = hit.step_import_reports.clone();
+        st.surface_continuity_reports = hit.surface_continuity_reports.clone();
+        st.last_operation_quality = hit.last_operation_quality.clone();
+        st.last_heal_report = hit.last_heal_report.clone();
+        st.last_face_count = hit.last_face_count;
+        st.last_edge_count = hit.last_edge_count;
+        st.solid_generation = 1;
+        st.last_solid_chain_hash = solid_ch;
+        Some(st)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_output_from_disk_cache_hit_and_warm_cache(
+        &self,
+        hit: crate::disk_cache::CachedPartRebuildEntry,
+        cache: &mut RebuildCache,
+        eval_features: &[FeatureNode],
+        chain_hashes: &[Option<u64>],
+        linear_deflection: f64,
+        resolved_parameters: HashMap<String, f64>,
+        dag: DependencyGraph,
+        limit: usize,
+        materialize_owned_mesh: bool,
+        t0: Instant,
+    ) -> RebuildOutput {
+        let mut trailing_start = limit;
+        while trailing_start > 0
+            && Self::is_trailing_non_solid_ref_feature(&eval_features[trailing_start - 1])
+        {
+            trailing_start -= 1;
+        }
+        let all_hashes: Option<Vec<u64>> = chain_hashes.iter().copied().collect();
+        let terminal_state = all_hashes.as_ref().and_then(|hs| {
+            let fin_ch = *hs.last()?;
+            let solid_ch = if trailing_start > 0 {
+                hs[trailing_start - 1]
+            } else {
+                fin_ch
+            };
+            self.reconstruct_terminal_eval_state_from_hit(&hit, solid_ch)
+                .map(|st| (hs.clone(), fin_ch, solid_ch, st))
+        });
+
+        let out = self.build_output_from_disk_cache_hit(
+            hit,
+            resolved_parameters,
+            dag,
+            limit,
+            materialize_owned_mesh,
+            t0,
+        );
+
+        if let (Some((hs, fin_ch, solid_ch, st)), Some(ref m_arc)) = (terminal_state, &out.mesh_arc)
+        {
+            if limit <= MAX_CACHE_ENTRIES {
+                cache.clear();
+                let pre_last_slot = if trailing_start < limit && limit >= 2 {
+                    let mut ids = HashSet::new();
+                    ids.insert(eval_features[limit - 1].id);
+                    st.try_clone().ok().map(|mut cloned| {
+                        Self::strip_trailing_ref_ids(&mut cloned, &ids);
+                        let est = cloned.estimated_memory_bytes();
+                        (
+                            limit - 2,
+                            CacheEntry {
+                                state: cloned,
+                                estimated_bytes: est,
+                            },
+                        )
+                    })
+                } else {
+                    None
+                };
+                let pre_trailing_slot =
+                    if trailing_start > 0 && limit >= 2 && trailing_start < limit - 1 {
+                        let ids: HashSet<FeatureId> = eval_features[trailing_start..limit]
+                            .iter()
+                            .map(|f| f.id)
+                            .collect();
+                        st.try_clone().ok().map(|mut cloned| {
+                            Self::strip_trailing_ref_ids(&mut cloned, &ids);
+                            let est = cloned.estimated_memory_bytes();
+                            (
+                                trailing_start - 1,
+                                CacheEntry {
+                                    state: cloned,
+                                    estimated_bytes: est,
+                                },
+                            )
+                        })
+                    } else {
+                        None
+                    };
+                let est_state = st.estimated_memory_bytes();
+                let mut pre_last_opt = pre_last_slot;
+                let mut pre_trailing_opt = pre_trailing_slot;
+                let mut terminal_opt = Some(CacheEntry {
+                    state: st,
+                    estimated_bytes: est_state,
+                });
+                for (idx, ch) in hs.into_iter().enumerate() {
+                    cache.chain_hashes.push(ch);
+                    if idx + 1 == limit {
+                        cache.entries.push(terminal_opt.take());
+                    } else if pre_last_opt.as_ref().is_some_and(|(s, _)| *s == idx) {
+                        cache.entries.push(pre_last_opt.take().map(|(_, e)| e));
+                    } else if pre_trailing_opt.as_ref().is_some_and(|(s, _)| *s == idx) {
+                        cache.entries.push(pre_trailing_opt.take().map(|(_, e)| e));
+                    } else {
+                        cache.entries.push(None);
+                    }
+                }
+                let est_mesh = crate::eval::estimate_mesh_bytes(m_arc);
+                cache.final_artifacts = Some(crate::eval::CachedFinalArtifacts {
+                    chain_hash: fin_ch,
+                    solid_chain_hash: solid_ch,
+                    solid_generation: 1,
+                    deflection_bits: linear_deflection.to_bits(),
+                    mesh: std::sync::Arc::clone(m_arc),
+                    mass_props: out.mass_props,
+                    geometry_audit: out.geometry_audit.clone(),
+                    estimated_bytes: est_mesh,
+                });
+                cache.enforce_memory_budget();
+            }
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_staged_output_from_disk_cache_hit(
+        &self,
+        hit: crate::disk_cache::CachedPartRebuildEntry,
+        mut staged: crate::eval::StagedCacheCommit,
+        chain_hashes: &[Option<u64>],
+        linear_deflection: f64,
+        resolved_parameters: HashMap<String, f64>,
+        dag: DependencyGraph,
+        limit: usize,
+        materialize_owned_mesh: bool,
+        t0: Instant,
+    ) -> (RebuildOutput, crate::eval::StagedCacheCommit) {
+        let all_hashes: Option<Vec<u64>> = chain_hashes.iter().copied().collect();
+        let terminal_state = all_hashes.as_ref().and_then(|hs| {
+            let fin_ch = *hs.last()?;
+            self.reconstruct_terminal_eval_state_from_hit(&hit, fin_ch)
+                .map(|st| (hs.clone(), fin_ch, st))
+        });
+
+        let out = self.build_output_from_disk_cache_hit(
+            hit,
+            resolved_parameters,
+            dag,
+            limit,
+            materialize_owned_mesh,
+            t0,
+        );
+
+        if let (Some((hs, fin_ch, st)), Some(ref m_arc)) = (terminal_state, &out.mesh_arc) {
+            if limit <= MAX_CACHE_ENTRIES {
+                staged.clear_first = true;
+                staged.truncate_prefix = 0;
+                let est_state = st.estimated_memory_bytes();
+                for (idx, ch) in hs.into_iter().enumerate() {
+                    if idx + 1 == limit {
+                        staged.append_entries.push((
+                            ch,
+                            Some(CacheEntry {
+                                state: st,
+                                estimated_bytes: est_state,
+                            }),
+                        ));
+                        break;
+                    } else {
+                        staged.append_entries.push((ch, None));
+                    }
+                }
+                let est_mesh = crate::eval::estimate_mesh_bytes(m_arc);
+                staged.update_final_artifacts = true;
+                staged.final_artifacts = Some(crate::eval::CachedFinalArtifacts {
+                    chain_hash: fin_ch,
+                    solid_chain_hash: fin_ch,
+                    solid_generation: 1,
+                    deflection_bits: linear_deflection.to_bits(),
+                    mesh: std::sync::Arc::clone(m_arc),
+                    mass_props: out.mass_props,
+                    geometry_audit: out.geometry_audit.clone(),
+                    estimated_bytes: est_mesh,
+                });
+            }
+        }
+        (out, staged)
     }
 }
 

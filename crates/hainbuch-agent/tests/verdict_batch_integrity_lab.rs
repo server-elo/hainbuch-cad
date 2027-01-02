@@ -587,7 +587,8 @@ fn cli_cam_and_batch_block_unsafe_nc_export_preserve_sentinels_and_keep_diagnost
     let ws_str = ws.path().to_string_lossy().to_string();
     ws.copy_dn110("flange.hcad");
 
-    // 1. Holder-collision part (flange Ø110x18 + tall hub Ø56x72 = 90 mm)
+    // 1. Holder-collision part (flange Ø110x18 + ultra-tall hub Ø56x190 = 208 mm,
+    //    exceeding the 180 mm maximum extended-reach tool stickout while staying inside DMU 50 Z travel)
     ws.write_json(
         "build_tall.json",
         &json!([
@@ -595,7 +596,7 @@ fn cli_cam_and_batch_block_unsafe_nc_export_preserve_sentinels_and_keep_diagnost
             { "tool": "cad_add_sketch", "args": { "name": "Flange", "plane": "top", "entities": [{ "type": "circle", "cx": 0.0, "cy": 0.0, "radius": 55.0 }] } },
             { "tool": "cad_add_feature", "args": { "type": "extrude_boss", "sketch_id": 1, "depth_mm": 18.0 } },
             { "tool": "cad_add_sketch", "args": { "name": "Hub", "plane": "top", "offset_mm": 18.0, "entities": [{ "type": "circle", "cx": 0.0, "cy": 0.0, "radius": 28.0 }] } },
-            { "tool": "cad_add_feature", "args": { "type": "extrude_boss", "sketch_id": 3, "depth_mm": 72.0 } },
+            { "tool": "cad_add_feature", "args": { "type": "extrude_boss", "sketch_id": 3, "depth_mm": 190.0 } },
             { "tool": "cad_save", "args": { "path": "tall_hub.hcad" } }
         ]),
     );

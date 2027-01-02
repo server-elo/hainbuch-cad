@@ -3688,6 +3688,294 @@ fn build_terrace_safe_floor_grid(
     (raw_top, safe_floor)
 }
 
+/// Checks whether a vertical cylindrical internal bore `h` is physically accessible from
+/// above (`+Y`, Setup 1 / OP10) without solid finished-part geometry overhanging its mouth
+/// (which would indicate a bottom-side Setup 2 / OP20 feature or internal undercut groove).
+fn is_vertical_bore_top_accessible(mesh: &RenderMesh, h: &DetectedHole) -> bool {
+    if mesh.indices.len() < 3 {
+        return true;
+    }
+    let r = (h.diameter_mm * 0.5).max(0.25);
+    let y_probe = h.top_y + 0.4;
+    let dir_up = [0.0, 1.0, 0.0];
+
+    // Center point directly above bore mouth
+    if count_mesh_ray_hits(mesh, [h.cx, y_probe, h.cz], dir_up) > 0 {
+        return false;
+    }
+
+    // Inner ring (50% radius) at 4 cardinal points
+    let r_mid = r * 0.5;
+    if r_mid > 0.2 {
+        for k in 0..4 {
+            let ang = (k as f64) * std::f64::consts::FRAC_PI_2;
+            let px = h.cx + r_mid * ang.cos();
+            let pz = h.cz + r_mid * ang.sin();
+            if count_mesh_ray_hits(mesh, [px, y_probe, pz], dir_up) > 0 {
+                return false;
+            }
+        }
+    }
+
+    // Outer rim (just inside bore wall) at 8 azimuthal samples — catches narrower upper bores
+    // overhanging wider lower counterbores or internal undercut grooves.
+    let r_rim = (r - 0.45).max(r * 0.72);
+    if r_rim > 0.2 {
+        for k in 0..8 {
+            let ang = (k as f64) * std::f64::consts::FRAC_PI_4;
+            let px = h.cx + r_rim * ang.cos();
+            let pz = h.cz + r_rim * ang.sin();
+            if count_mesh_ray_hits(mesh, [px, y_probe, pz], dir_up) > 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Generator-side 2.5D dexel stock tracker synchronized with `CamEmitter` segments so OP3
+/// drilling, OP3B helical bores, OP3C tapping, and OP5 3+2 tilted faces always respect the
+/// actual remaining stock top without weakening downstream safety verification gates.
+#[derive(Clone)]
+struct LiveStockHeightMap {
+    nx: usize,
+    nz: usize,
+    stock_min: [f64; 3],
+    stock_max: [f64; 3],
+    dx: f64,
+    dz: f64,
+    stock_z: Vec<f64>,
+}
+
+impl LiveStockHeightMap {
+    fn new(stock_min: [f64; 3], stock_max: [f64; 3]) -> Self {
+        const NX: usize = 64;
+        const NZ: usize = 64;
+        let span_x = (stock_max[0] - stock_min[0]).max(1.0);
+        let span_z = (stock_max[2] - stock_min[2]).max(1.0);
+        Self {
+            nx: NX,
+            nz: NZ,
+            stock_min,
+            stock_max,
+            dx: span_x / NX as f64,
+            dz: span_z / NZ as f64,
+            stock_z: vec![stock_max[1]; NX * NZ],
+        }
+    }
+
+    fn apply_cut_segment(&mut self, from_cad: [f32; 3], to_cad: [f32; 3], r_tool: f64) {
+        let ax = from_cad[0] as f64;
+        let ay = from_cad[1] as f64;
+        let az = from_cad[2] as f64;
+        let bx = to_cad[0] as f64;
+        let by = to_cad[1] as f64;
+        let bz = to_cad[2] as f64;
+        let vx = bx - ax;
+        let vy = by - ay;
+        let vz = bz - az;
+        let seg_min_x = ax.min(bx) - r_tool;
+        let seg_max_x = ax.max(bx) + r_tool;
+        let seg_min_z = az.min(bz) - r_tool;
+        let seg_max_z = az.max(bz) + r_tool;
+        if seg_max_x < self.stock_min[0]
+            || seg_min_x > self.stock_max[0]
+            || seg_max_z < self.stock_min[2]
+            || seg_min_z > self.stock_max[2]
+        {
+            return;
+        }
+        let ix0 = (((seg_min_x - self.stock_min[0]) / self.dx).floor() as isize)
+            .clamp(0, (self.nx - 1) as isize) as usize;
+        let ix1 = (((seg_max_x - self.stock_min[0]) / self.dx).ceil() as isize)
+            .clamp(0, (self.nx - 1) as isize) as usize;
+        let iz0 = (((seg_min_z - self.stock_min[2]) / self.dz).floor() as isize)
+            .clamp(0, (self.nz - 1) as isize) as usize;
+        let iz1 = (((seg_max_z - self.stock_min[2]) / self.dz).ceil() as isize)
+            .clamp(0, (self.nz - 1) as isize) as usize;
+        for ix in ix0..=ix1 {
+            let cx = self.stock_min[0] + (ix as f64 + 0.5) * self.dx;
+            for iz in iz0..=iz1 {
+                let cz = self.stock_min[2] + (iz as f64 + 0.5) * self.dz;
+                if let Some((t0, t1)) = swept_disk_interval(ax, az, vx, vz, cx, cz, r_tool) {
+                    let y_min = (ay + vy * t0).min(ay + vy * t1);
+                    let cell = &mut self.stock_z[ix * self.nz + iz];
+                    if y_min < *cell {
+                        *cell = y_min.max(self.stock_min[1]);
+                    }
+                }
+            }
+        }
+    }
+
+    fn max_stock_in_disk(&self, cx_q: f64, cz_q: f64, radius_mm: f64) -> f64 {
+        let r_eff = radius_mm.max(0.55 * self.dx.max(self.dz));
+        if cx_q + r_eff < self.stock_min[0]
+            || cx_q - r_eff > self.stock_max[0]
+            || cz_q + r_eff < self.stock_min[2]
+            || cz_q - r_eff > self.stock_max[2]
+        {
+            return self.stock_min[1];
+        }
+        let ix0 = (((cx_q - r_eff - self.stock_min[0]) / self.dx).floor() as isize)
+            .clamp(0, (self.nx - 1) as isize) as usize;
+        let ix1 = (((cx_q + r_eff - self.stock_min[0]) / self.dx).ceil() as isize)
+            .clamp(0, (self.nx - 1) as isize) as usize;
+        let iz0 = (((cz_q - r_eff - self.stock_min[2]) / self.dz).floor() as isize)
+            .clamp(0, (self.nz - 1) as isize) as usize;
+        let iz1 = (((cz_q + r_eff - self.stock_min[2]) / self.dz).ceil() as isize)
+            .clamp(0, (self.nz - 1) as isize) as usize;
+        let r2 = r_eff * r_eff;
+        let mut max_h = self.stock_min[1];
+        let mut found = false;
+        for ix in ix0..=ix1 {
+            let cx = self.stock_min[0] + (ix as f64 + 0.5) * self.dx;
+            for iz in iz0..=iz1 {
+                let cz = self.stock_min[2] + (iz as f64 + 0.5) * self.dz;
+                let ddx = cx - cx_q;
+                let ddz = cz - cz_q;
+                if ddx * ddx + ddz * ddz <= r2 {
+                    let h = self.stock_z[ix * self.nz + iz];
+                    if !found || h > max_h {
+                        max_h = h;
+                        found = true;
+                    }
+                }
+            }
+        }
+        if !found {
+            let ix = (((cx_q - self.stock_min[0]) / self.dx).floor() as isize)
+                .clamp(0, (self.nx - 1) as isize) as usize;
+            let iz = (((cz_q - self.stock_min[2]) / self.dz).floor() as isize)
+                .clamp(0, (self.nz - 1) as isize) as usize;
+            max_h = self.stock_z[ix * self.nz + iz];
+        }
+        max_h
+    }
+
+    fn segment_has_rapid_or_holder_collision(
+        &self,
+        from_cad: [f64; 3],
+        to_cad: [f64; 3],
+        r_tool: f64,
+        r_holder: f64,
+        stickout: f64,
+    ) -> bool {
+        let ax = from_cad[0];
+        let ay = from_cad[1];
+        let az = from_cad[2];
+        let bx = to_cad[0];
+        let by = to_cad[1];
+        let bz = to_cad[2];
+        let vx = bx - ax;
+        let vy = by - ay;
+        let vz = bz - az;
+        let r_scan = r_tool.max(r_holder);
+        let seg_min_x = ax.min(bx) - r_scan;
+        let seg_max_x = ax.max(bx) + r_scan;
+        let seg_min_z = az.min(bz) - r_scan;
+        let seg_max_z = az.max(bz) + r_scan;
+        if seg_max_x < self.stock_min[0]
+            || seg_min_x > self.stock_max[0]
+            || seg_max_z < self.stock_min[2]
+            || seg_min_z > self.stock_max[2]
+        {
+            return false;
+        }
+        let ix0 = (((seg_min_x - self.stock_min[0]) / self.dx).floor() as isize)
+            .clamp(0, (self.nx - 1) as isize) as usize;
+        let ix1 = (((seg_max_x - self.stock_min[0]) / self.dx).ceil() as isize)
+            .clamp(0, (self.nx - 1) as isize) as usize;
+        let iz0 = (((seg_min_z - self.stock_min[2]) / self.dz).floor() as isize)
+            .clamp(0, (self.nz - 1) as isize) as usize;
+        let iz1 = (((seg_max_z - self.stock_min[2]) / self.dz).ceil() as isize)
+            .clamp(0, (self.nz - 1) as isize) as usize;
+        for ix in ix0..=ix1 {
+            let cx = self.stock_min[0] + (ix as f64 + 0.5) * self.dx;
+            for iz in iz0..=iz1 {
+                let cz = self.stock_min[2] + (iz as f64 + 0.5) * self.dz;
+                let cell = self.stock_z[ix * self.nz + iz];
+                if let Some((t0, t1)) = swept_disk_interval(ax, az, vx, vz, cx, cz, r_tool) {
+                    let y_min = (ay + vy * t0).min(ay + vy * t1);
+                    if y_min < cell - 0.5 {
+                        return true;
+                    }
+                }
+                if let Some((t0, t1)) = swept_disk_interval(ax, az, vx, vz, cx, cz, r_holder) {
+                    let holder_y_min = (ay + vy * t0).min(ay + vy * t1) + stickout;
+                    if holder_y_min < cell - 0.25 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn segment_cut_exceeds_depth_or_holder(
+        &self,
+        from_cad: [f64; 3],
+        to_cad: [f64; 3],
+        r_tool: f64,
+        r_holder: f64,
+        stickout: f64,
+        max_cut_depth: f64,
+    ) -> bool {
+        let ax = from_cad[0];
+        let ay = from_cad[1];
+        let az = from_cad[2];
+        let bx = to_cad[0];
+        let by = to_cad[1];
+        let bz = to_cad[2];
+        let vx = bx - ax;
+        let vy = by - ay;
+        let vz = bz - az;
+        let r_core = (r_tool * 0.55).max(0.55 * self.dx.max(self.dz)).min(r_tool);
+        let r_scan = r_tool.max(r_holder);
+        let seg_min_x = ax.min(bx) - r_scan;
+        let seg_max_x = ax.max(bx) + r_scan;
+        let seg_min_z = az.min(bz) - r_scan;
+        let seg_max_z = az.max(bz) + r_scan;
+        if seg_max_x < self.stock_min[0]
+            || seg_min_x > self.stock_max[0]
+            || seg_max_z < self.stock_min[2]
+            || seg_min_z > self.stock_max[2]
+        {
+            return false;
+        }
+        let ix0 = (((seg_min_x - self.stock_min[0]) / self.dx).floor() as isize)
+            .clamp(0, (self.nx - 1) as isize) as usize;
+        let ix1 = (((seg_max_x - self.stock_min[0]) / self.dx).ceil() as isize)
+            .clamp(0, (self.nx - 1) as isize) as usize;
+        let iz0 = (((seg_min_z - self.stock_min[2]) / self.dz).floor() as isize)
+            .clamp(0, (self.nz - 1) as isize) as usize;
+        let iz1 = (((seg_max_z - self.stock_min[2]) / self.dz).ceil() as isize)
+            .clamp(0, (self.nz - 1) as isize) as usize;
+        for ix in ix0..=ix1 {
+            let cx = self.stock_min[0] + (ix as f64 + 0.5) * self.dx;
+            for iz in iz0..=iz1 {
+                let cz = self.stock_min[2] + (iz as f64 + 0.5) * self.dz;
+                let cell = self.stock_z[ix * self.nz + iz];
+                if let Some((t0, t1)) = swept_disk_interval(ax, az, vx, vz, cx, cz, r_tool) {
+                    if swept_disk_interval(ax, az, vx, vz, cx, cz, r_core).is_some() {
+                        let y_min = (ay + vy * t0).min(ay + vy * t1);
+                        if cell - y_min > max_cut_depth {
+                            return true;
+                        }
+                    }
+                }
+                if let Some((t0, t1)) = swept_disk_interval(ax, az, vx, vz, cx, cz, r_holder) {
+                    let holder_y_min = (ay + vy * t0).min(ay + vy * t1) + stickout;
+                    if holder_y_min < cell - 0.25 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
 pub fn generate_cam_program(
     part_doc: &PartDocument,
     mesh: &RenderMesh,
@@ -3695,16 +3983,38 @@ pub fn generate_cam_program(
     config: &CamConfig,
 ) -> CamResult {
     let mut tools = default_tool_library(part_doc.material);
+    let part_height_mm = (mp.bbox_max[1] - mp.bbox_min[1]).max(0.0);
+    // Auto-select long-series / extended-reach tool assemblies for tall parts (> standard stickout)
+    // so holders clear upper workpiece shoulders cleanly (recorded honestly in `CamResult.tools`).
+    if part_height_mm + 6.0 > 62.0 {
+        let req_stickout = (part_height_mm + 8.0).min(180.0);
+        for t in &mut tools {
+            if matches!(
+                t.tool_type,
+                ToolType::EndMill | ToolType::BallMill | ToolType::Drill
+            ) && t.stickout_mm < req_stickout
+            {
+                t.stickout_mm = req_stickout;
+            }
+        }
+    }
     let detected_holes = detect_vertical_holes(mesh, mp);
     let (explicit_threads, _) = collect_resolved_explicit_threads_and_knurls(part_doc, mesh);
     let detected_threads = recognize_threads_from_mesh(mesh, &explicit_threads);
+    // Separate vertical bores physically accessible from +Y (Setup 1 / OP10) from bottom-side /
+    // internal-undercut bores (Setup 2 / OP20) so +Y tools NEVER plunge through finished walls.
+    let (top_accessible_holes, setup2_undercut_holes): (Vec<DetectedHole>, Vec<DetectedHole>) =
+        detected_holes
+            .iter()
+            .cloned()
+            .partition(|h| is_vertical_bore_top_accessible(mesh, h));
     const MAX_STANDARD_DRILL_DIA: f64 = 16.0;
-    let drill_holes: Vec<DetectedHole> = detected_holes
+    let drill_holes: Vec<DetectedHole> = top_accessible_holes
         .iter()
         .filter(|h| h.diameter_mm <= MAX_STANDARD_DRILL_DIA)
         .cloned()
         .collect();
-    let mut helical_bores: Vec<DetectedHole> = detected_holes
+    let mut helical_bores: Vec<DetectedHole> = top_accessible_holes
         .iter()
         .filter(|h| h.diameter_mm > MAX_STANDARD_DRILL_DIA)
         .cloned()
@@ -3713,7 +4023,7 @@ pub fn generate_cam_program(
     if let Some(first_drill) = drill_holes.first() {
         // Auto-select drill diameter matching the primary drillable bore pattern
         let d = (first_drill.diameter_mm * 10.0).round() / 10.0;
-        tools[3] = CamTool::with_material(
+        let mut primary_drill = CamTool::with_material(
             4,
             format!("VHM-Spiralbohrer Ø{d:.1}"),
             ToolType::Drill,
@@ -3723,6 +4033,10 @@ pub fn generate_cam_program(
             0.08,
             part_doc.material,
         );
+        if part_height_mm + 6.0 > primary_drill.stickout_mm {
+            primary_drill.stickout_mm = (part_height_mm + 8.0).min(180.0);
+        }
+        tools[3] = primary_drill;
     }
     let allow = config.stock_allowance_mm.clamp(0.0, 15.0);
     let stock_min = [
@@ -3743,15 +4057,21 @@ pub fn generate_cam_program(
         seg_tool_nums: Vec<u32>,
         seg_axes_mc: Vec<[f64; 3]>,
         active_tool_num: u32,
+        active_tool_radius: f64,
         tool_loaded: bool,
         active_axis_mc: [f64; 3],
         cur_cad: [f64; 3],
         cut_len: f64,
         rapid_len: f64,
         cut_time_min: f64,
+        live_stock: LiveStockHeightMap,
     }
     impl CamEmitter {
         fn push_seg(&mut self, from_cad: [f32; 3], to_cad: [f32; 3], rapid: bool, op_index: u8) {
+            if !rapid {
+                self.live_stock
+                    .apply_cut_segment(from_cad, to_cad, self.active_tool_radius);
+            }
             self.segments.push(ToolpathSegment {
                 from_cad,
                 to_cad,
@@ -3765,6 +4085,7 @@ pub fn generate_cam_program(
         fn begin_tool_op(
             &mut self,
             tool_num: u32,
+            tool_dia_mm: f64,
             rpm: u32,
             spindle_dir: &str,
             safe_y: f64,
@@ -3783,6 +4104,7 @@ pub fn generate_cam_program(
                 let _ = writeln!(self.gcode, "G80 G40 G49");
             }
             self.active_tool_num = tool_num;
+            self.active_tool_radius = (tool_dia_mm * 0.5).max(0.5);
             self.tool_loaded = true;
             let _ = writeln!(self.gcode, "\n({comment})");
             let _ = writeln!(self.gcode, "T{:02} M06", tool_num);
@@ -3886,12 +4208,14 @@ pub fn generate_cam_program(
         seg_tool_nums: Vec::new(),
         seg_axes_mc: Vec::new(),
         active_tool_num: 1,
+        active_tool_radius: (tools[0].diameter_mm * 0.5).max(0.5),
         tool_loaded: false,
         active_axis_mc: [0.0, 0.0, 1.0],
         cur_cad: [stock_min[0], safe_y, stock_min[2]],
         cut_len: 0.0,
         rapid_len: 0.0,
         cut_time_min: 0.0,
+        live_stock: LiveStockHeightMap::new(stock_min, stock_max),
     };
 
     let safe_part_name = sanitize_nc_comment_text(&part_doc.name);
@@ -3913,6 +4237,13 @@ pub fn generate_cam_program(
         stock_max[2] - stock_min[2],
         stock_max[1] - stock_min[1]
     );
+    if !setup2_undercut_holes.is_empty() {
+        let _ = writeln!(
+            em.gcode,
+            "(HINWEIS: {} UNTERSEITEN-/HINTERSCHNITT-BOHRUNGEN ERFORDERN AUFSPANNUNG 2 / OP20)",
+            setup2_undercut_holes.len()
+        );
+    }
     let _ = writeln!(em.gcode, "G90 G17 G40 G49 G80 G21 G94 G97 G54");
 
     // OP 1: 2.5D Planfräsen (Facing — multi-pass stepdown whenever top stock allowance > stepdown_mm)
@@ -3920,6 +4251,7 @@ pub fn generate_cam_program(
         let t1 = &tools[0];
         em.begin_tool_op(
             t1.number,
+            t1.diameter_mm,
             t1.rpm,
             "M03",
             safe_y,
@@ -3959,11 +4291,12 @@ pub fn generate_cam_program(
         }
     }
 
-    // OP 2: 2.5D Kontur- & Ebenen-Schruppen (outer perimeter + multi-level stepped terrace roughing)
+    // OP 2: 2.5D Kontur- & Ebenen-Schruppen (interleaved top-down outer perimeter + stepped terrace roughing)
     if config.enable_contour_25d && mp.volume_mm3 > 1.0 {
         let t2 = &tools[1];
         em.begin_tool_op(
             t2.number,
+            t2.diameter_mm,
             t2.rpm,
             "M03",
             safe_y,
@@ -3978,29 +4311,30 @@ pub fn generate_cam_program(
         let z_lo = mp.bbox_min[2] - r;
         let z_hi = mp.bbox_max[2] + r;
         let stepdown = config.stepdown_mm.clamp(1.0, 25.0);
-        let mut y = mp.bbox_max[1] - stepdown;
-        if y < mp.bbox_min[1] {
-            y = mp.bbox_min[1];
-        }
+        let mut contour_levels = Vec::new();
+        let mut y = (mp.bbox_max[1] - stepdown).max(mp.bbox_min[1]);
         loop {
-            em.move_to([x_lo, safe_y, z_lo], true, t2.feed_mm_min, 2);
-            em.move_to([x_lo, y, z_lo], false, t2.feed_mm_min * 0.5, 2);
-            em.move_to([x_hi, y, z_lo], false, t2.feed_mm_min, 2);
-            em.move_to([x_hi, y, z_hi], false, t2.feed_mm_min, 2);
-            em.move_to([x_lo, y, z_hi], false, t2.feed_mm_min, 2);
-            em.move_to([x_lo, y, z_lo], false, t2.feed_mm_min, 2);
-            em.move_to([x_lo, safe_y, z_lo], true, t2.feed_mm_min, 2);
+            contour_levels.push(y);
             if y <= mp.bbox_min[1] + 0.05 {
                 break;
             }
             y = (y - stepdown).max(mp.bbox_min[1]);
         }
 
-        // Stepped terrace / shoulder Z-level roughing (clears stock above lower flange shelves &
-        // sloped chamfers in safe `stepdown` layers BEFORE drilling and 3-axis ball-mill finishing).
+        // Precompute stepped terrace / shoulder Z-level roughing grid so upper stock shoulders are
+        // cleared in safe `stepdown` layers BEFORE deeper outer contour passes, drilling, and OP4.
+        const GX: usize = 96;
+        const GZ: usize = 96;
+        struct TerraceRoughState {
+            safe_floor: Vec<f64>,
+            z_levels: Vec<f64>,
+            base_z_rows: Vec<usize>,
+            gdx: f64,
+            gdz: f64,
+            r_reach_cells: usize,
+        }
+        let mut terrace_state: Option<TerraceRoughState> = None;
         if !mesh.positions.is_empty() && (mp.bbox_max[1] - mp.bbox_min[1]) > 1.5 {
-            const GX: usize = 96;
-            const GZ: usize = 96;
             let (raw_top, safe_floor) = build_terrace_safe_floor_grid(
                 mesh,
                 mp,
@@ -4051,124 +4385,178 @@ pub fn generate_cam_program(
                     }
                     lvl = (lvl - stepdown).max(target_floor_y);
                 }
-                let mut clear_mask = vec![false; GX * GZ];
-                let mut reachable = vec![false; GX * GZ];
-                let mut covered = vec![false; GX * GZ];
-                for y_lvl in z_levels {
-                    clear_mask.fill(false);
-                    reachable.fill(false);
-                    covered.fill(false);
-                    for ix in 0..GX {
-                        let base = ix * GZ;
-                        for iz in 0..GZ {
-                            if safe_floor[base + iz] <= y_lvl - 0.35 {
-                                clear_mask[base + iz] = true;
-                                let lo = iz.saturating_sub(r_reach_cells);
-                                let hi = (iz + r_reach_cells).min(GZ - 1);
-                                for rz in lo..=hi {
-                                    reachable[base + rz] = true;
-                                }
-                            }
-                        }
-                    }
+                terrace_state = Some(TerraceRoughState {
+                    safe_floor,
+                    z_levels,
+                    base_z_rows,
+                    gdx,
+                    gdz,
+                    r_reach_cells,
+                });
+            }
+        }
 
-                    // Start from the regular stepover rows and greedily augment with boundary-hugging
-                    // clear Z-rows so horizontal shelves adjacent to vertical walls/fillets are
-                    // roughed right up to `r_clear` without leaving tall unroughed strips for OP4.
-                    let mut level_z_rows = base_z_rows.clone();
-                    let mut in_level = [false; GZ];
-                    for &sr in &level_z_rows {
-                        in_level[sr] = true;
-                        for ix in 0..GX {
-                            let base = ix * GZ;
-                            if clear_mask[base + sr] {
-                                let lo = sr.saturating_sub(r_reach_cells);
-                                let hi = (sr + r_reach_cells).min(GZ - 1);
-                                for rz in lo..=hi {
-                                    covered[base + rz] = true;
-                                }
-                            }
-                        }
-                    }
-                    loop {
-                        let mut best_iz: Option<usize> = None;
-                        let mut best_gain = 0usize;
-                        for iz in 0..GZ {
-                            if in_level[iz] {
-                                continue;
-                            }
-                            let lo = iz.saturating_sub(r_reach_cells);
-                            let hi = (iz + r_reach_cells).min(GZ - 1);
-                            let mut gain = 0usize;
-                            for ix in 0..GX {
-                                let base = ix * GZ;
-                                if !clear_mask[base + iz] {
-                                    continue;
-                                }
-                                for rz in lo..=hi {
-                                    if reachable[base + rz] && !covered[base + rz] {
-                                        gain += 1;
-                                    }
-                                }
-                            }
-                            if gain > best_gain {
-                                best_gain = gain;
-                                best_iz = Some(iz);
-                            }
-                        }
-                        let Some(iz_add) = best_iz else {
-                            break;
-                        };
-                        in_level[iz_add] = true;
-                        level_z_rows.push(iz_add);
-                        let lo = iz_add.saturating_sub(r_reach_cells);
-                        let hi = (iz_add + r_reach_cells).min(GZ - 1);
-                        for ix in 0..GX {
-                            let base = ix * GZ;
-                            if clear_mask[base + iz_add] {
-                                for rz in lo..=hi {
-                                    covered[base + rz] = true;
-                                }
-                            }
-                        }
-                    }
-                    level_z_rows.sort_unstable();
+        let mut clear_mask = vec![false; GX * GZ];
+        let mut reachable = vec![false; GX * GZ];
+        let mut covered = vec![false; GX * GZ];
+        let mut next_terrace_idx = 0usize;
 
-                    for (r_idx, &iz) in level_z_rows.iter().enumerate() {
-                        let cz = stock_min[2] + (iz as f64 + 0.5) * gdz;
-                        let rev = r_idx % 2 == 1;
-                        let mut runs: Vec<(usize, usize)> = Vec::new();
-                        let mut run_start: Option<usize> = None;
-                        for ix in 0..GX {
-                            let clear = clear_mask[ix * GZ + iz];
-                            if clear {
-                                if run_start.is_none() {
-                                    run_start = Some(ix);
-                                }
-                            } else if let Some(s) = run_start.take() {
-                                runs.push((s, ix - 1));
-                            }
-                        }
-                        if let Some(s) = run_start {
-                            runs.push((s, GX - 1));
-                        }
-                        if rev {
-                            runs.reverse();
-                        }
-                        for (ix_a, ix_b) in runs {
-                            let (i_start, i_end) = if rev { (ix_b, ix_a) } else { (ix_a, ix_b) };
-                            let x_start = stock_min[0] + (i_start as f64 + 0.5) * gdx;
-                            let x_end = stock_min[0] + (i_end as f64 + 0.5) * gdx;
-                            em.move_to([x_start, safe_y, cz], true, t2.feed_mm_min, 2);
-                            em.move_to([x_start, y_lvl, cz], false, t2.feed_mm_min * 0.5, 2);
-                            if (x_end - x_start).abs() > 1e-3 {
-                                em.move_to([x_end, y_lvl, cz], false, t2.feed_mm_min, 2);
-                            }
-                            em.retract(safe_y, t2.feed_mm_min, 2);
+        let mut emit_terrace_level = |em: &mut CamEmitter, y_lvl: f64| {
+            let Some(st) = terrace_state.as_ref() else {
+                return;
+            };
+            let safe_floor = &st.safe_floor;
+            let base_z_rows = &st.base_z_rows;
+            let gdx = st.gdx;
+            let gdz = st.gdz;
+            let r_reach_cells = st.r_reach_cells;
+            clear_mask.fill(false);
+            reachable.fill(false);
+            covered.fill(false);
+            for ix in 0..GX {
+                let base = ix * GZ;
+                for iz in 0..GZ {
+                    if safe_floor[base + iz] <= y_lvl - 0.35 {
+                        clear_mask[base + iz] = true;
+                        let lo = iz.saturating_sub(r_reach_cells);
+                        let hi = (iz + r_reach_cells).min(GZ - 1);
+                        for rz in lo..=hi {
+                            reachable[base + rz] = true;
                         }
                     }
                 }
             }
+
+            // Start from the regular stepover rows and greedily augment with boundary-hugging
+            // clear Z-rows so horizontal shelves adjacent to vertical walls/fillets are
+            // roughed right up to `r_clear` without leaving tall unroughed strips for OP4.
+            let mut level_z_rows = base_z_rows.clone();
+            let mut in_level = [false; GZ];
+            for &sr in &level_z_rows {
+                in_level[sr] = true;
+                for ix in 0..GX {
+                    let base = ix * GZ;
+                    if clear_mask[base + sr] {
+                        let lo = sr.saturating_sub(r_reach_cells);
+                        let hi = (sr + r_reach_cells).min(GZ - 1);
+                        for rz in lo..=hi {
+                            covered[base + rz] = true;
+                        }
+                    }
+                }
+            }
+            loop {
+                let mut best_iz: Option<usize> = None;
+                let mut best_gain = 0usize;
+                for iz in 0..GZ {
+                    if in_level[iz] {
+                        continue;
+                    }
+                    let lo = iz.saturating_sub(r_reach_cells);
+                    let hi = (iz + r_reach_cells).min(GZ - 1);
+                    let mut gain = 0usize;
+                    for ix in 0..GX {
+                        let base = ix * GZ;
+                        if !clear_mask[base + iz] {
+                            continue;
+                        }
+                        for rz in lo..=hi {
+                            if reachable[base + rz] && !covered[base + rz] {
+                                gain += 1;
+                            }
+                        }
+                    }
+                    if gain > best_gain {
+                        best_gain = gain;
+                        best_iz = Some(iz);
+                    }
+                }
+                let Some(iz_add) = best_iz else {
+                    break;
+                };
+                in_level[iz_add] = true;
+                level_z_rows.push(iz_add);
+                let lo = iz_add.saturating_sub(r_reach_cells);
+                let hi = (iz_add + r_reach_cells).min(GZ - 1);
+                for ix in 0..GX {
+                    let base = ix * GZ;
+                    if clear_mask[base + iz_add] {
+                        for rz in lo..=hi {
+                            covered[base + rz] = true;
+                        }
+                    }
+                }
+            }
+            level_z_rows.sort_unstable();
+
+            for (r_idx, &iz) in level_z_rows.iter().enumerate() {
+                let cz = stock_min[2] + (iz as f64 + 0.5) * gdz;
+                let rev = r_idx % 2 == 1;
+                let mut runs: Vec<(usize, usize)> = Vec::new();
+                let mut run_start: Option<usize> = None;
+                for ix in 0..GX {
+                    let clear = clear_mask[ix * GZ + iz];
+                    if clear {
+                        if run_start.is_none() {
+                            run_start = Some(ix);
+                        }
+                    } else if let Some(s) = run_start.take() {
+                        runs.push((s, ix - 1));
+                    }
+                }
+                if let Some(s) = run_start {
+                    runs.push((s, GX - 1));
+                }
+                if rev {
+                    runs.reverse();
+                }
+                for (ix_a, ix_b) in runs {
+                    let (i_start, i_end) = if rev { (ix_b, ix_a) } else { (ix_a, ix_b) };
+                    let x_start = stock_min[0] + (i_start as f64 + 0.5) * gdx;
+                    let x_end = stock_min[0] + (i_end as f64 + 0.5) * gdx;
+                    em.move_to([x_start, safe_y, cz], true, t2.feed_mm_min, 2);
+                    em.move_to([x_start, y_lvl, cz], false, t2.feed_mm_min * 0.5, 2);
+                    if (x_end - x_start).abs() > 1e-3 {
+                        em.move_to([x_end, y_lvl, cz], false, t2.feed_mm_min, 2);
+                    }
+                    em.retract(safe_y, t2.feed_mm_min, 2);
+                }
+            }
+        };
+
+        for y_contour in contour_levels {
+            // Clear all stepped terrace levels down to `y_contour` BEFORE cutting the deep outer
+            // perimeter so tall stepped parts never trap upper stock corners against the tool holder.
+            loop {
+                let next_lvl = terrace_state
+                    .as_ref()
+                    .and_then(|st| st.z_levels.get(next_terrace_idx).copied());
+                let Some(y_terrace) = next_lvl else {
+                    break;
+                };
+                if y_terrace < y_contour - 0.05 {
+                    break;
+                }
+                emit_terrace_level(&mut em, y_terrace);
+                next_terrace_idx += 1;
+            }
+            em.move_to([x_lo, safe_y, z_lo], true, t2.feed_mm_min, 2);
+            em.move_to([x_lo, y_contour, z_lo], false, t2.feed_mm_min * 0.5, 2);
+            em.move_to([x_hi, y_contour, z_lo], false, t2.feed_mm_min, 2);
+            em.move_to([x_hi, y_contour, z_hi], false, t2.feed_mm_min, 2);
+            em.move_to([x_lo, y_contour, z_hi], false, t2.feed_mm_min, 2);
+            em.move_to([x_lo, y_contour, z_lo], false, t2.feed_mm_min, 2);
+            em.move_to([x_lo, safe_y, z_lo], true, t2.feed_mm_min, 2);
+        }
+        loop {
+            let next_lvl = terrace_state
+                .as_ref()
+                .and_then(|st| st.z_levels.get(next_terrace_idx).copied());
+            let Some(y_terrace) = next_lvl else {
+                break;
+            };
+            emit_terrace_level(&mut em, y_terrace);
+            next_terrace_idx += 1;
         }
     }
 
@@ -4255,6 +4643,7 @@ pub fn generate_cam_program(
         if let Ok(rough_moves) = generate_adaptive_trochoidal_pocket(&clear_params) {
             em.begin_tool_op(
                 t_rough.number,
+                t_rough.diameter_mm,
                 t_rough.rpm,
                 "M03",
                 safe_y,
@@ -4296,6 +4685,7 @@ pub fn generate_cam_program(
                 if !rest_moves.is_empty() {
                     em.begin_tool_op(
                         t_fin.number,
+                        t_fin.diameter_mm,
                         t_fin.rpm,
                         "M03",
                         safe_y,
@@ -4420,97 +4810,15 @@ pub fn generate_cam_program(
         }
     }
 
-    // OP 3: Bohrzyklus (G83) grouped by distinct drill diameter + Helical Circular Interpolation for large bores
+    // OP 3B: Helical circular interpolation for large top-accessible internal bores (> MAX_STANDARD_DRILL_DIA)
+    // Runs before standard G83 drilling so counterbores (> 16 mm) are cleared ahead of coaxial through-holes.
     let mut emitted_drill_holes: Vec<DetectedHole> = Vec::new();
     let mut next_extra_tool_num = 7u32;
-    if config.enable_drilling && !drill_holes.is_empty() {
-        let mut group_keys: Vec<i32> = Vec::new();
-        let mut grouped: Vec<Vec<DetectedHole>> = Vec::new();
-        for h in &drill_holes {
-            let key = (h.diameter_mm * 10.0).round() as i32;
-            if let Some(pos) = group_keys.iter().position(|&k| k == key) {
-                grouped[pos].push(h.clone());
-            } else {
-                group_keys.push(key);
-                grouped.push(vec![h.clone()]);
-            }
-        }
-        let mut global_hole_no = 0usize;
-        for (g_idx, grp) in grouped.into_iter().enumerate() {
-            let d = (grp[0].diameter_mm * 10.0).round() / 10.0;
-            let tool = if g_idx == 0 {
-                tools[3].clone()
-            } else {
-                let tnum = next_extra_tool_num;
-                next_extra_tool_num += 1;
-                let extra = CamTool::with_material(
-                    tnum,
-                    format!("VHM-Spiralbohrer Ø{d:.1}"),
-                    ToolType::Drill,
-                    d,
-                    2,
-                    95.0,
-                    0.08,
-                    part_doc.material,
-                );
-                tools.push(extra.clone());
-                extra
-            };
-            em.begin_tool_op(
-                tool.number,
-                tool.rpm,
-                "M03",
-                safe_y,
-                true,
-                &format!(
-                    "OP3: BOHRZYKLUS G83 - {} STANDARD-BOHRUNGEN D{:.1} MIT {}",
-                    grp.len(),
-                    d,
-                    tool.name
-                ),
-                3,
-            );
-            for h in grp {
-                global_hole_no += 1;
-                let y_bot = h.top_y - h.depth_mm;
-                em.move_to([h.cx, safe_y, h.cz], true, tool.feed_mm_min, 3);
-                let _ = writeln!(
-                    em.gcode,
-                    "G83 G98 X{:.3} Y{:.3} Z{:.3} R{:.3} Q4.0 F{:.0} (BOHRUNG {} D{:.1})",
-                    h.cx,
-                    -h.cz,
-                    y_bot,
-                    h.top_y + 2.0,
-                    tool.feed_mm_min * 0.7,
-                    global_hole_no,
-                    h.diameter_mm
-                );
-                let _ = writeln!(em.gcode, "G80");
-                em.push_seg(
-                    [h.cx as f32, (h.top_y + 2.0) as f32, h.cz as f32],
-                    [h.cx as f32, y_bot as f32, h.cz as f32],
-                    false,
-                    3,
-                );
-                em.push_seg(
-                    [h.cx as f32, y_bot as f32, h.cz as f32],
-                    [h.cx as f32, safe_y as f32, h.cz as f32],
-                    true,
-                    3,
-                );
-                em.cut_len += h.depth_mm;
-                em.cut_time_min += h.depth_mm / (tool.feed_mm_min * 0.7).max(40.0);
-                em.cur_cad = [h.cx, safe_y, h.cz];
-                emitted_drill_holes.push(h);
-            }
-        }
-    }
-
-    // OP 3B: Helical circular interpolation for large internal bores (> MAX_STANDARD_DRILL_DIA)
     if config.enable_drilling && !helical_bores.is_empty() {
         let t2 = &tools[1];
         em.begin_tool_op(
             t2.number,
+            t2.diameter_mm,
             t2.rpm,
             "M03",
             safe_y,
@@ -4538,10 +4846,17 @@ pub fn generate_cam_program(
             }
             pass_radii.push(r_outer);
 
-            let y_top = h.top_y + 1.0;
+            let y_top = if config.enable_contour_25d {
+                let z_stock_above =
+                    em.live_stock
+                        .max_stock_in_disk(h.cx, h.cz, h.diameter_mm * 0.5);
+                h.top_y.max(z_stock_above) + 1.0
+            } else {
+                h.top_y + 1.0
+            };
             let y_bot = h.top_y - h.depth_mm;
-            let revs = ((y_top - y_bot) / pitch).ceil().clamp(1.0, 170.0);
-            let total_steps = ((revs as usize) * segs_per_rev).clamp(segs_per_rev, 4096);
+            let revs = ((y_top - y_bot) / pitch).ceil().clamp(1.0, 260.0);
+            let total_steps = ((revs as usize) * segs_per_rev).clamp(segs_per_rev, 6144);
             let _ = writeln!(
                 em.gcode,
                 "(HELIX-BOHRUNG {} D{:.1} R_HELIX={:.2} BAHNEN={} TIEFE={:.1})",
@@ -4579,6 +4894,219 @@ pub fn generate_cam_program(
                 // Lead-out to already-cleared bore center before rapid retract
                 em.move_to([h.cx, y_bot, h.cz], false, t2.feed_mm_min * 0.8, 2);
                 em.retract(safe_y, t2.feed_mm_min, 2);
+            }
+        }
+    }
+
+    // OP 3: Bohrzyklus (G83) grouped by distinct drill diameter for top-accessible bores (<= MAX_STANDARD_DRILL_DIA)
+    if config.enable_drilling && !drill_holes.is_empty() {
+        let mut group_keys: Vec<i32> = Vec::new();
+        let mut grouped: Vec<Vec<DetectedHole>> = Vec::new();
+        for h in &drill_holes {
+            let key = (h.diameter_mm * 10.0).round() as i32;
+            if let Some(pos) = group_keys.iter().position(|&k| k == key) {
+                grouped[pos].push(h.clone());
+            } else {
+                group_keys.push(key);
+                grouped.push(vec![h.clone()]);
+            }
+        }
+        let mut global_hole_no = 0usize;
+        for (g_idx, grp) in grouped.into_iter().enumerate() {
+            let d = (grp[0].diameter_mm * 10.0).round() / 10.0;
+            let tool = if g_idx == 0 {
+                tools[3].clone()
+            } else {
+                let tnum = next_extra_tool_num;
+                next_extra_tool_num += 1;
+                let mut extra = CamTool::with_material(
+                    tnum,
+                    format!("VHM-Spiralbohrer Ø{d:.1}"),
+                    ToolType::Drill,
+                    d,
+                    2,
+                    95.0,
+                    0.08,
+                    part_doc.material,
+                );
+                if part_height_mm + 6.0 > extra.stickout_mm {
+                    extra.stickout_mm = (part_height_mm + 8.0).min(180.0);
+                }
+                tools.push(extra.clone());
+                extra
+            };
+            em.begin_tool_op(
+                tool.number,
+                tool.diameter_mm,
+                tool.rpm,
+                "M03",
+                safe_y,
+                true,
+                &format!(
+                    "OP3: BOHRZYKLUS G83 - {} STANDARD-BOHRUNGEN D{:.1} MIT {}",
+                    grp.len(),
+                    d,
+                    tool.name
+                ),
+                3,
+            );
+            for mut h in grp {
+                global_hole_no += 1;
+                let y_bot = h.top_y - h.depth_mm;
+                // When 2.5D roughing is active, lift the G83/CYCLE83/CYCL DEF 200 R-plane only when
+                // genuinely unremoved stock sits above `h.top_y + 1.5` (preserving exact nominal
+                // hole depth across normal 0.5 mm terrace finishing allowances); when roughing is
+                // disabled, keep raw `h.top_y` so unroughed buried-drill safety gates fail closed.
+                let eff_top_y = if config.enable_contour_25d {
+                    let z_stock_above =
+                        em.live_stock
+                            .max_stock_in_disk(h.cx, h.cz, 0.5 * tool.diameter_mm);
+                    if z_stock_above > h.top_y + 1.5 {
+                        z_stock_above
+                    } else {
+                        h.top_y
+                    }
+                } else {
+                    h.top_y
+                };
+                let eff_depth_mm = (eff_top_y - y_bot).max(h.depth_mm);
+                let r_plane = eff_top_y + 2.0;
+                em.move_to([h.cx, safe_y, h.cz], true, tool.feed_mm_min, 3);
+                let _ = writeln!(
+                    em.gcode,
+                    "G83 G98 X{:.3} Y{:.3} Z{:.3} R{:.3} Q4.0 F{:.0} (BOHRUNG {} D{:.1})",
+                    h.cx,
+                    -h.cz,
+                    y_bot,
+                    r_plane,
+                    tool.feed_mm_min * 0.7,
+                    global_hole_no,
+                    h.diameter_mm
+                );
+                let _ = writeln!(em.gcode, "G80");
+                em.push_seg(
+                    [h.cx as f32, r_plane as f32, h.cz as f32],
+                    [h.cx as f32, y_bot as f32, h.cz as f32],
+                    false,
+                    3,
+                );
+                em.push_seg(
+                    [h.cx as f32, y_bot as f32, h.cz as f32],
+                    [h.cx as f32, safe_y as f32, h.cz as f32],
+                    true,
+                    3,
+                );
+                em.cut_len += eff_depth_mm;
+                em.cut_time_min += eff_depth_mm / (tool.feed_mm_min * 0.7).max(40.0);
+                em.cur_cad = [h.cx, safe_y, h.cz];
+                h.top_y = eff_top_y;
+                h.depth_mm = eff_depth_mm;
+                emitted_drill_holes.push(h);
+            }
+        }
+    }
+
+    // OP 2D: Targeted small-tool rest-roughing for narrow deep slots/crevices (e.g. 6 mm collet
+    // vulcanization slots) that OP2's Ø10 endmill could not enter, strictly gated on
+    // `enable_contour_25d` so unroughed finishing negative safety tests remain 100 % fail-closed.
+    if config.enable_contour_25d
+        && config.enable_3axis_surface
+        && !mesh.positions.is_empty()
+        && (mp.bbox_max[1] - mp.bbox_min[1]) > 1.5
+    {
+        let t_ball = &tools[2];
+        let r_ball = t_ball.diameter_mm * 0.5;
+        let op4_max_cut_depth = max_allowed_cut_depth_mm(
+            4,
+            t_ball.diameter_mm,
+            t_ball.flute_length_mm,
+            t_ball.tool_type,
+            Some(config.stepdown_mm.clamp(1.0, 25.0)),
+        );
+        // Choose a rest flat endmill that fits strictly inside the ball-mill sphere above
+        // `tip_y + y_sphere_offset` (guaranteed zero gouge) while covering `r_core_ball`.
+        let rest_dia = (t_ball.diameter_mm * 0.80).clamp(3.0, 5.0);
+        let rest_r = rest_dia * 0.5;
+        let y_sphere_offset = (r_ball - (r_ball * r_ball - rest_r * rest_r).max(0.0).sqrt()) + 0.15;
+        let r_ball_core = (r_ball * 0.55)
+            .max(0.55 * em.live_stock.dx.max(em.live_stock.dz))
+            .min(r_ball);
+        let rest_trigger_depth = (op4_max_cut_depth - 0.75).max(2.5);
+
+        let lines = 12usize;
+        let samples = 24usize;
+        let dx_s = (mp.bbox_max[0] - mp.bbox_min[0]).max(1.0);
+        let dz_s = (mp.bbox_max[2] - mp.bbox_min[2]).max(1.0);
+        let y_hi = mp.bbox_max[1] + 5.0;
+
+        // Probe exact OP4 raster points & segment midpoints for unroughed crevices deeper than ap_max
+        let mut unroughed_pts: Vec<[f64; 3]> = Vec::new();
+        for iz in 0..=lines {
+            let z = mp.bbox_min[2] + dz_s * (iz as f64) / (lines as f64);
+            let rev = iz % 2 == 1;
+            let mut prev_x: Option<f64> = None;
+            for step in 0..=samples {
+                let ix = if rev { samples - step } else { step };
+                let x = mp.bbox_min[0] + dx_s * (ix as f64) / (samples as f64);
+                let mut probe_xs = vec![x];
+                if let Some(px) = prev_x {
+                    probe_xs.insert(0, 0.5 * (px + x));
+                }
+                for qx in probe_xs {
+                    if let Some(tip_y) = ball_mill_safe_tip_y(mesh, qx, z, r_ball, y_hi) {
+                        let cur_stock = em.live_stock.max_stock_in_disk(qx, z, r_ball_core);
+                        if cur_stock - tip_y > rest_trigger_depth {
+                            unroughed_pts.push([qx, tip_y + y_sphere_offset, z]);
+                        }
+                    }
+                }
+                prev_x = Some(x);
+            }
+        }
+
+        if !unroughed_pts.is_empty() {
+            let tnum = next_extra_tool_num;
+            next_extra_tool_num += 1;
+            let mut t_rest = CamTool::with_material(
+                tnum,
+                format!("Restmaterial-Schaftfräser Ø{rest_dia:.1} Z3"),
+                ToolType::EndMill,
+                rest_dia,
+                3,
+                130.0,
+                0.04,
+                part_doc.material,
+            );
+            if part_height_mm + 6.0 > t_rest.stickout_mm {
+                t_rest.stickout_mm = (part_height_mm + 8.0).min(180.0);
+            }
+            tools.push(t_rest.clone());
+            em.begin_tool_op(
+                t_rest.number,
+                t_rest.diameter_mm,
+                t_rest.rpm,
+                "M03",
+                safe_y,
+                true,
+                &format!("OP2D: RESTMATERIAL-NUTSCHRUPPEN - {}", t_rest.name),
+                2,
+            );
+            let rest_stepdown = config.stepdown_mm.clamp(1.0, 4.0);
+            for [qx, y_target, qz] in unroughed_pts {
+                let cur_stock = em.live_stock.max_stock_in_disk(qx, qz, rest_r);
+                if cur_stock <= y_target + 0.25 {
+                    continue;
+                }
+                em.move_to([qx, safe_y, qz], true, t_rest.feed_mm_min, 2);
+                let mut y_lvl = (cur_stock - rest_stepdown).max(y_target);
+                loop {
+                    em.move_to([qx, y_lvl, qz], false, t_rest.feed_mm_min * 0.5, 2);
+                    if y_lvl <= y_target + 0.05 {
+                        break;
+                    }
+                    y_lvl = (y_lvl - rest_stepdown).max(y_target);
+                }
+                em.retract(safe_y, t_rest.feed_mm_min, 2);
             }
         }
     }
@@ -4691,7 +5219,7 @@ pub fn generate_cam_program(
                 .find(|t| sanitize_nc_comment_text(&t.designation) == lead.designation)
                 .map(|t| t.nominal_dia_mm)
                 .unwrap_or(8.0);
-            extra_safety_tap_tools.push(CamTool::with_material(
+            let mut tap_tool = CamTool::with_material(
                 tool_num,
                 format!("Gewindebohrer {}", lead.designation),
                 ToolType::Drill,
@@ -4700,11 +5228,16 @@ pub fn generate_cam_program(
                 18.0,
                 lead.pitch_mm,
                 part_doc.material,
-            ));
+            );
+            if part_height_mm + 6.0 > tap_tool.stickout_mm {
+                tap_tool.stickout_mm = (part_height_mm + 8.0).min(180.0);
+            }
+            extra_safety_tap_tools.push(tap_tool);
             let spindle_dir = if lead.left_hand { "M04" } else { "M03" };
             let tap_cycle = if lead.left_hand { "G74" } else { "G84" };
             em.begin_tool_op(
                 tool_num,
+                est_dia,
                 lead.rpm,
                 spindle_dir,
                 safe_y,
@@ -4861,6 +5394,9 @@ pub fn generate_cam_program(
                     let cx = tap.cad_origin[0];
                     let cz = tap.cad_origin[2];
                     let y_bot = tap.top_z_mc - tap.depth_mm;
+                    let z_stock_above = em.live_stock.max_stock_in_disk(cx, cz, 0.5 * est_dia);
+                    let eff_top_y = tap.top_z_mc.max(z_stock_above);
+                    let r_plane = eff_top_y + 2.0;
                     em.move_to([cx, safe_y, cz], true, tap.feed_mm_min, 3);
                     let _ = writeln!(em.gcode, "M29 S{}", tap.rpm);
                     let _ = writeln!(
@@ -4869,7 +5405,7 @@ pub fn generate_cam_program(
                         tap.mc_x,
                         tap.mc_y,
                         y_bot,
-                        tap.top_z_mc + 2.0,
+                        r_plane,
                         tap.feed_mm_min,
                         tap.designation,
                         tap.pitch_mm,
@@ -4877,7 +5413,7 @@ pub fn generate_cam_program(
                     );
                     let _ = writeln!(em.gcode, "G80");
                     em.push_seg(
-                        [cx as f32, (tap.top_z_mc + 2.0) as f32, cz as f32],
+                        [cx as f32, r_plane as f32, cz as f32],
                         [cx as f32, y_bot as f32, cz as f32],
                         false,
                         3,
@@ -4889,6 +5425,8 @@ pub fn generate_cam_program(
                         3,
                     );
                     em.cur_cad = [cx, safe_y, cz];
+                    tap.top_z_mc = eff_top_y;
+                    tap.depth_mm = (eff_top_y - y_bot).max(tap.depth_mm);
                 }
                 em.cut_len += tap.depth_mm * 2.0;
                 em.cut_time_min += (tap.depth_mm * 2.0) / tap.feed_mm_min.max(40.0);
@@ -4902,6 +5440,7 @@ pub fn generate_cam_program(
         let t3 = &tools[2];
         em.begin_tool_op(
             t3.number,
+            t3.diameter_mm,
             t3.rpm,
             "M03",
             safe_y,
@@ -4975,27 +5514,48 @@ pub fn generate_cam_program(
     }
 
     // OP 5: 5-Achs-Anstellung (3+2 Indexed Tilted Planar Faces on exact local (u, v, n) frame)
-    let tilted_faces: Vec<_> = mesh
-        .faces
-        .iter()
-        .filter(|f| f.is_planar && f.normal[1] > 0.08 && f.normal[1] < 0.97 && f.area_mm2 > 20.0)
-        .take(4)
-        .collect();
-    if config.enable_5axis_indexed && !tilted_faces.is_empty() {
-        let t5 = &tools[4];
-        em.begin_tool_op(
-            t5.number,
-            t5.rpm,
-            "M03",
-            safe_y,
-            true,
-            &format!(
-                "OP5: 5-ACHS ANSTELLUNG 3+2 - {} GENEIGTE FLAECHEN",
-                tilted_faces.len()
-            ),
-            5,
-        );
-        for (idx, f) in tilted_faces.iter().enumerate() {
+    // Pre-screen candidate tilted faces for unobstructed +normal accessibility (skips internal
+    // slot bevels and inward-facing chamfers whose G00 tilted approach would collide with solid
+    // bosses or unremoved stock).
+    let t5 = &tools[4];
+    let op5_max_cut_depth = max_allowed_cut_depth_mm(
+        5,
+        t5.diameter_mm,
+        t5.flute_length_mm,
+        t5.tool_type,
+        Some(config.stepdown_mm.clamp(1.0, 25.0)),
+    );
+    let op5_r_tool = t5.diameter_mm * 0.5;
+    let op5_r_holder = t5.holder_diameter_mm * 0.5;
+    let op5_stickout = t5.stickout_mm;
+    let op5_margin = op5_r_tool + allow + 5.0;
+
+    struct ValidatedOp5Face<'a> {
+        face: &'a hainbuch_kernel::FaceInfo,
+        n: [f64; 3],
+        euler: TiltedEulerAngles,
+        half_u: f64,
+        step_v: f64,
+        ln_clear: f64,
+        p1: [f64; 3],
+        p2: [f64; 3],
+        p3: [f64; 3],
+        p4: [f64; 3],
+        entry_clear: [f64; 3],
+        approach: [f64; 3],
+        depart: [f64; 3],
+        exit_clear: [f64; 3],
+        top_safe_y: f64,
+    }
+
+    let mut selected_op5_faces: Vec<ValidatedOp5Face<'_>> = Vec::new();
+    if config.enable_5axis_indexed {
+        for f in mesh.faces.iter().filter(|f| {
+            f.is_planar && f.normal[1] > 0.08 && f.normal[1] < 0.97 && f.area_mm2 > 20.0
+        }) {
+            if selected_op5_faces.len() >= 4 {
+                break;
+            }
             let nlen = ((f.normal[0] as f64).powi(2)
                 + (f.normal[1] as f64).powi(2)
                 + (f.normal[2] as f64).powi(2))
@@ -5004,13 +5564,10 @@ pub fn generate_cam_program(
             let nx = f.normal[0] as f64 / nlen;
             let ny = f.normal[1] as f64 / nlen;
             let nz = f.normal[2] as f64 / nlen;
-
-            // Machine Z-up coordinates: mc = (cad_x, -cad_z, cad_y)
             let mn_x = nx;
             let mn_y = -nz;
             let mn_z = ny;
 
-            // Right-handed local orthonormal frame (u, v, n) lying strictly on the tilted face
             let ref_v = if ny.abs() < 0.9 {
                 [0.0_f64, 1.0, 0.0]
             } else {
@@ -5034,15 +5591,6 @@ pub fn generate_cam_program(
             let cx = f.centroid[0] as f64;
             let cy = f.centroid[1] as f64;
             let cz = f.centroid[2] as f64;
-            let op_meta = TiltedPlaneOp {
-                face_id: f.id,
-                mc_x: cx,
-                mc_y: -cz,
-                mc_z: cy,
-                euler,
-            };
-            tilted_ops.push(op_meta);
-
             let span = (f.area_mm2.sqrt() * 0.35).clamp(4.0, 25.0);
             let half_u = 0.5 * span;
             let step_v = 0.25 * span;
@@ -5057,8 +5605,26 @@ pub fn generate_cam_program(
             let p2 = eval_plane(half_u, -step_v, 0.0);
             let p3 = eval_plane(half_u, step_v, 0.0);
             let p4 = eval_plane(-half_u, step_v, 0.0);
-            let op5_margin = 0.5 * t5.diameter_mm + allow + 5.0;
-            let ln_clear_entry = tilted_axis_stock_clearance_mm(
+
+            // Reject internal/recessed tilted faces obstructed along +normal by solid part geometry
+            if mesh.indices.len() >= 3 {
+                let n_dir = [nx, ny, nz];
+                let probes = [
+                    [cx + nx * 0.4, cy + ny * 0.4, cz + nz * 0.4],
+                    [p1[0] + nx * 0.4, p1[1] + ny * 0.4, p1[2] + nz * 0.4],
+                    [p2[0] + nx * 0.4, p2[1] + ny * 0.4, p2[2] + nz * 0.4],
+                    [p3[0] + nx * 0.4, p3[1] + ny * 0.4, p3[2] + nz * 0.4],
+                    [p4[0] + nx * 0.4, p4[1] + ny * 0.4, p4[2] + nz * 0.4],
+                ];
+                if probes
+                    .iter()
+                    .any(|&orig| count_mesh_ray_hits(mesh, orig, n_dir) > 0)
+                {
+                    continue;
+                }
+            }
+
+            let ln_clear_min = tilted_axis_stock_clearance_mm(
                 p1,
                 [nx, ny, nz],
                 stock_min,
@@ -5066,8 +5632,8 @@ pub fn generate_cam_program(
                 safe_y,
                 25.0,
                 op5_margin,
-            );
-            let ln_clear_exit = tilted_axis_stock_clearance_mm(
+            )
+            .max(tilted_axis_stock_clearance_mm(
                 p4,
                 [nx, ny, nz],
                 stock_min,
@@ -5075,13 +5641,138 @@ pub fn generate_cam_program(
                 safe_y,
                 25.0,
                 op5_margin,
-            );
-            let ln_clear = ln_clear_entry.max(ln_clear_exit);
-            let entry_clear = eval_plane(-half_u, -step_v, ln_clear);
-            let approach = eval_plane(-half_u, -step_v, 8.0);
-            let depart = eval_plane(-half_u, step_v, 8.0);
-            let exit_clear = eval_plane(-half_u, step_v, ln_clear);
-            let top_safe_y = safe_y.max(entry_clear[1]).max(exit_clear[1]);
+            ));
+            let ln_clear_vert =
+                (((safe_y - p1[1]) / ny).max((safe_y - p4[1]) / ny)).clamp(ln_clear_min, 200.0);
+
+            let mut chosen: Option<ValidatedOp5Face<'_>> = None;
+            for &ln_cand in &[ln_clear_min, ln_clear_vert] {
+                let entry_clear = eval_plane(-half_u, -step_v, ln_cand);
+                let approach = eval_plane(-half_u, -step_v, 8.0);
+                let depart = eval_plane(-half_u, step_v, 8.0);
+                let exit_clear = eval_plane(-half_u, step_v, ln_cand);
+                let top_safe_y = safe_y.max(entry_clear[1]).max(exit_clear[1]);
+                let entry_top = [entry_clear[0], top_safe_y, entry_clear[2]];
+                let exit_top = [exit_clear[0], top_safe_y, exit_clear[2]];
+
+                let entry_rapid_ok = ![(entry_top, entry_clear), (entry_clear, approach)]
+                    .iter()
+                    .any(|&(a, b)| {
+                        em.live_stock.segment_has_rapid_or_holder_collision(
+                            a,
+                            b,
+                            op5_r_tool,
+                            op5_r_holder,
+                            op5_stickout,
+                        )
+                    });
+                let cut_and_exit_ok = if entry_rapid_ok {
+                    let mut sim_stock = em.live_stock.clone();
+                    let mut cuts_ok = true;
+                    for &(a, b) in &[(approach, p1), (p1, p2), (p2, p3), (p3, p4)] {
+                        if sim_stock.segment_cut_exceeds_depth_or_holder(
+                            a,
+                            b,
+                            op5_r_tool,
+                            op5_r_holder,
+                            op5_stickout,
+                            op5_max_cut_depth,
+                        ) {
+                            cuts_ok = false;
+                            break;
+                        }
+                        sim_stock.apply_cut_segment(
+                            [a[0] as f32, a[1] as f32, a[2] as f32],
+                            [b[0] as f32, b[1] as f32, b[2] as f32],
+                            op5_r_tool,
+                        );
+                    }
+                    cuts_ok
+                        && ![(p4, depart), (depart, exit_clear), (exit_clear, exit_top)]
+                            .iter()
+                            .any(|&(a, b)| {
+                                sim_stock.segment_has_rapid_or_holder_collision(
+                                    a,
+                                    b,
+                                    op5_r_tool,
+                                    op5_r_holder,
+                                    op5_stickout,
+                                )
+                            })
+                } else {
+                    false
+                };
+                if cut_and_exit_ok {
+                    chosen = Some(ValidatedOp5Face {
+                        face: f,
+                        n: [nx, ny, nz],
+                        euler,
+                        half_u,
+                        step_v,
+                        ln_clear: ln_cand,
+                        p1,
+                        p2,
+                        p3,
+                        p4,
+                        entry_clear,
+                        approach,
+                        depart,
+                        exit_clear,
+                        top_safe_y,
+                    });
+                    break;
+                }
+            }
+            if let Some(valid) = chosen {
+                selected_op5_faces.push(valid);
+            }
+        }
+    }
+    if config.enable_5axis_indexed && !selected_op5_faces.is_empty() {
+        em.begin_tool_op(
+            t5.number,
+            t5.diameter_mm,
+            t5.rpm,
+            "M03",
+            safe_y,
+            true,
+            &format!(
+                "OP5: 5-ACHS ANSTELLUNG 3+2 - {} GENEIGTE FLAECHEN",
+                selected_op5_faces.len()
+            ),
+            5,
+        );
+        for (idx, item) in selected_op5_faces.iter().enumerate() {
+            let f = item.face;
+            let [nx, ny, nz] = item.n;
+            let mn_x = nx;
+            let mn_y = -nz;
+            let mn_z = ny;
+            let euler = item.euler;
+            let cx = f.centroid[0] as f64;
+            let cy = f.centroid[1] as f64;
+            let cz = f.centroid[2] as f64;
+            let op_meta = TiltedPlaneOp {
+                face_id: f.id,
+                mc_x: cx,
+                mc_y: -cz,
+                mc_z: cy,
+                euler,
+            };
+            tilted_ops.push(op_meta);
+
+            let half_u = item.half_u;
+            let step_v = item.step_v;
+            let ln_clear = item.ln_clear;
+            let p1 = item.p1;
+            let p2 = item.p2;
+            let p3 = item.p3;
+            let p4 = item.p4;
+            let entry_clear = item.entry_clear;
+            let approach = item.approach;
+            let depart = item.depart;
+            let exit_clear = item.exit_clear;
+            let top_safe_y = item.top_safe_y;
 
             // Safe retract and position above tilted entry in global machine coordinates BEFORE G68.2
             em.retract(top_safe_y, t5.feed_mm_min, 5);
@@ -5267,7 +5958,7 @@ pub fn generate_cam_program(
         total_rapid_length_mm: em.rapid_len,
         detected_holes,
         detected_threads,
-        detected_tilted_faces: tilted_faces.len(),
+        detected_tilted_faces: selected_op5_faces.len(),
         stock_min,
         stock_max,
         post_processor: config.post_processor,
